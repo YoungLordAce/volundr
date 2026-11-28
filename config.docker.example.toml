@@ -55,6 +55,7 @@ ctr_keys = [
 zarchive = ["/app/tools/wiiu/zarchive", "/usr/local/bin/zarchive", "/usr/bin/zarchive", "zarchive"]
 cdecrypt = ["/app/tools/wiiu/cdecrypt", "/usr/local/bin/cdecrypt", "/usr/bin/cdecrypt", "cdecrypt"]
 pkg2zip = ["/app/tools/psvita/pkg2zip", "/usr/local/bin/pkg2zip", "/usr/bin/pkg2zip", "pkg2zip"]
+xdelta3 = ["/app/tools/xdelta3/xdelta3", "/usr/local/bin/xdelta3", "/usr/bin/xdelta3", "xdelta3"]
 
 [conversion]
 psx_multidisc_pbp = true

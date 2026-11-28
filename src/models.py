@@ -156,6 +156,7 @@ class BinaryPaths:
     zarchive: Path | None = None
     cdecrypt: Path | None = None
     pkg2zip: Path | None = None
+    xdelta3: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)

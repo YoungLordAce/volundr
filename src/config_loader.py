@@ -17,6 +17,7 @@ from src.constants import (
     DEFAULT_CTR_KEY_RELPATHS,
     DEFAULT_CTR_SEEDDB_RELPATHS,
     DEFAULT_SWITCH_KEY_RELPATHS,
+    DEFAULT_XDELTA3_RELPATHS,
 )
 from src.models import (
     ArchivePolicy,
@@ -82,6 +83,7 @@ DEFAULT_PATH_LOOKUP_NAMES: dict[str, tuple[str, ...]] = {
     "zarchive": ("zarchive",),
     "cdecrypt": ("cdecrypt", "CDecrypt"),
     "pkg2zip": ("pkg2zip",),
+    "xdelta3": ("xdelta3",),
 }
 
 
@@ -502,6 +504,14 @@ def load_config(
         pkg2zip=resolve_binary(
             "pkg2zip",
             _as_str_list(plat_bins.get("pkg2zip"), f"binaries.{platform_key}.pkg2zip"),
+            project_root,
+        ),
+        xdelta3=resolve_binary(
+            "xdelta3",
+            [
+                *_as_str_list(plat_bins.get("xdelta3"), f"binaries.{platform_key}.xdelta3"),
+                *DEFAULT_XDELTA3_RELPATHS,
+            ],
             project_root,
         ),
     )

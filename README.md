@@ -12,7 +12,10 @@ Völundr identifies consoles via binary headers, converts games to their optimal
 ![Völundr Desktop GUI — Watch & Activity](docs/assets/gui-watch.png)
 
 <details>
-<summary><strong>More Screenshots (Doctor & Tools, Settings, Setup Wizard, & CLI)</strong></summary>
+<summary><strong>More Screenshots (ROM Patcher, Doctor & Tools, Settings, Setup Wizard, & CLI)</strong></summary>
+
+#### ROM Patcher
+![Völundr Desktop GUI — ROM Patcher](docs/assets/gui-patcher.png)
 
 #### Doctor & Tools
 ![Völundr Desktop GUI — Doctor & Tools](docs/assets/gui-doctor.png)
@@ -91,6 +94,7 @@ python setup_volundr.py          # Interactive setup (add --dry-run to preview)
 | `python main.py gui [--minimized]` | Launch the Desktop GUI (`--autowatch` / `--no-autowatch` overrides startup mode) |
 | `python main.py watch` | Continuously monitor `./drop` and ingest dropped ROMs automatically |
 | `python main.py scan [--dry-run]` | One-shot pass over everything currently in `./drop` |
+| `python main.py patch <rom> <patch> [--output <dir>]` | Apply a ROM patch (`.ips`/`.bps`/`.ups`/`.ppf`/`.xdelta`) and forge to library (or save to folder) |
 | `python main.py inspect <path...>` | Read-only preview showing detected system and planned action |
 | `python main.py process <path...> [--dry-run]` | Ingest specific file(s) or folder(s) directly |
 | `python main.py doctor` | Check Python deps, external tools, disk space, and `library_root` write access |
@@ -112,6 +116,7 @@ Völundr checks both your system `PATH` and `./tools/` automatically. Cartridge 
 | **ZArchive** *(optional)* | Wii U Loadiine → `.wua` | [ZArchive Releases](https://github.com/Exzap/ZArchive/releases) | **Win:** `tools/wiiu/zarchive.exe`<br>**Linux:** `tools/wiiu/zarchive` or `PATH` |
 | **CDecrypt** *(optional)* | Wii U encrypted WUP/NUS | [CDecrypt Releases](https://github.com/VitaSmith/cdecrypt/releases) | **Win:** `tools/wiiu/cdecrypt.exe`<br>**Linux:** `tools/wiiu/cdecrypt` or `PATH` |
 | **pkg2zip** *(optional)* | PS Vita `.pkg` → Vita3K `.zip` | [pkg2zip Releases](https://github.com/lusid1/pkg2zip/releases) | **Win:** `tools/psvita/pkg2zip.exe`<br>**Linux:** `tools/psvita/pkg2zip` or `PATH` |
+| **xdelta3** *(optional)* | ROM Patcher `.xdelta` / `.vcdiff` patches *(IPS/BPS/UPS/PPF built-in)* | [jmacd/xdelta Releases](https://github.com/jmacd/xdelta/releases) | **Win:** `tools/xdelta3/xdelta3.exe`<br>**Linux:** `xdelta` / `xdelta3` on `PATH` |
 
 </details>
 

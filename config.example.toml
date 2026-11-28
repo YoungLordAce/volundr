@@ -94,6 +94,7 @@ ctr_keys = [
 zarchive = ["./tools/wiiu/zarchive.exe"]
 cdecrypt = ["./tools/wiiu/cdecrypt.exe"]
 pkg2zip = ["./tools/psvita/pkg2zip.exe"]
+xdelta3 = ["./tools/xdelta3/xdelta3.exe", "xdelta3"]
 
 [binaries.linux]
 # Example package install (Fedora): `sudo dnf install 7zip mame-tools dolphin-emu-tool dotnet-runtime-10.0`
@@ -135,6 +136,7 @@ ctr_keys = [
 zarchive = ["./tools/wiiu/zarchive", "zarchive", "/usr/local/bin/zarchive", "/usr/bin/zarchive"]
 cdecrypt = ["./tools/wiiu/cdecrypt", "cdecrypt", "/usr/local/bin/cdecrypt", "/usr/bin/cdecrypt"]
 pkg2zip = ["./tools/psvita/pkg2zip", "pkg2zip", "/usr/local/bin/pkg2zip", "/usr/bin/pkg2zip"]
+xdelta3 = ["./tools/xdelta3/xdelta3", "xdelta3", "/usr/local/bin/xdelta3", "/usr/bin/xdelta3"]
 
 # ==============================================================================
 # Format Conversion & Frontend Options (Sensible Defaults — Optional to Edit)

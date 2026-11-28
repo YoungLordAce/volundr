@@ -409,10 +409,13 @@ def extract_archive_to_staging(
     inspection: ArchiveInspection,
     config: PipelineConfig,
     job_id: str | None = None,
+    *,
+    target_dir: Path | None = None,
 ) -> Path:
     """
     Step 3 of `archive_handler`:
-    Extract a non-arcade archive into `.staging/<job_uuid>/` and return the job directory.
+    Extract a non-arcade archive into `.staging/<job_uuid>/` (or `target_dir` if provided)
+    and return the extraction directory.
     """
     if inspection.is_arcade:
         raise ArchiveError(
@@ -420,11 +423,12 @@ def extract_archive_to_staging(
             f"(detected as `{inspection.arcade_system_id}`). Pass raw archive directly to router."
         )
 
-    validate_safe_entries(inspection.entries, config.paths.staging_dir)
+    active_job_id = job_id or uuid.uuid4().hex[:12]
+    job_dir = target_dir if target_dir is not None else (config.paths.staging_dir / active_job_id)
+
+    validate_safe_entries(inspection.entries, job_dir)
     check_staging_space(inspection.total_uncompressed_bytes, config)
 
-    active_job_id = job_id or uuid.uuid4().hex[:12]
-    job_dir = config.paths.staging_dir / active_job_id
     job_dir.mkdir(parents=True, exist_ok=True)
 
     seven_zip = config.binaries.seven_zip

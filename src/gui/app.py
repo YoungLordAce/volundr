@@ -48,6 +48,7 @@ from src.config_loader import (
     save_basic_settings,
 )
 from src.gui.dialogs import AdvancedSettingsDialog, UpdateDialog
+from src.gui.patcher_tab import PatcherTab
 from src.gui.setup_wizard import SetupWizardDialog
 from src.gui.theme import DARK_STYLESHEET, StatusIndicator, build_app_icon
 from src.gui.updater import UpdateCheckResult, check_for_updates
@@ -206,6 +207,10 @@ class VolundrMainWindow(QMainWindow):
 
         self._tabs = QTabWidget()
         self._tabs.addTab(self._build_watch_tab(), "Forge && Activity")
+        self._patcher_tab = PatcherTab(self.config, parent=self)
+        self._patcher_tab.outcome_received.connect(self._on_outcome_received)
+        self._patcher_tab.log_event.connect(self._append_log)
+        self._tabs.addTab(self._patcher_tab, "ROM Patcher")
         self._tabs.addTab(self._build_doctor_tab(), "Doctor && Tools")
         self._tabs.addTab(self._build_settings_tab(), "Settings")
         body_layout.addWidget(self._tabs)
@@ -730,6 +735,7 @@ class VolundrMainWindow(QMainWindow):
 
         self.config = reloaded
         ensure_local_directories(self.config)
+        self._patcher_tab.set_config(self.config)
         self._populate_settings_from_config()
         self._refresh_info_strip()
         self._lbl_settings_status.setText(status_note)

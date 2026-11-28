@@ -57,6 +57,7 @@ TOOL_GROUPS: tuple[tuple[str, str, str], ...] = (
     ("switch", "NSC_Builder / nsz", "Nintendo Switch -> merged .xci & .nsz decompression"),
     ("wiiu", "ZArchive & CDecrypt", "Nintendo Wii U -> .wua packing & NUS decryption"),
     ("psvita", "pkg2zip", "PlayStation Vita -> .pkg to Vita3K .zip"),
+    ("xdelta", "xdelta3", "ROM Patcher -> apply .xdelta / .vcdiff disc & NDS patches"),
 )
 
 ALL_TOOL_IDS: tuple[str, ...] = tuple(item[0] for item in TOOL_GROUPS)
@@ -797,6 +798,35 @@ def _install_psvita(project_root: Path, platform_key: str, arch: str, force: boo
     )
 
 
+def _install_xdelta(project_root: Path, platform_key: str, arch: str, force: bool, dry_run: bool) -> ToolStepResult:
+    if platform_key != "windows":
+        existing = (project_root / "tools" / "xdelta3" / "xdelta3") if (project_root / "tools" / "xdelta3" / "xdelta3").is_file() else (
+            Path(w) if (w := shutil.which("xdelta3")) else None
+        )
+        if existing is not None and not force:
+            return ToolStepResult("xdelta", "skipped", f"Already installed: {existing}")
+        pkg_info = _detect_linux_pkg_manager()
+        pkg_name = "xdelta" if (pkg_info and pkg_info[0] == "dnf") else "xdelta3"
+        return ToolStepResult("xdelta", "manual", f"On Linux, install `{pkg_name}` via your package manager")
+
+    if arch == "arm64":
+        patterns = (r"xdelta3.*win.*arm64.*\.zip$", r"xdelta3.*win.*x86_64.*\.zip$", r"xdelta3.*win.*\.exe$")
+    else:
+        patterns = (r"xdelta3.*win.*x86_64.*\.zip$", r"xdelta3.*win.*64.*\.zip$", r"xdelta3.*win.*\.zip$", r"xdelta3.*64.*\.exe$")
+
+    return _install_simple_github_win_tool(
+        tool_id="xdelta",
+        repo="jmacd/xdelta",
+        exe_name="xdelta3.exe",
+        dest_file=project_root / "tools" / "xdelta3" / "xdelta3.exe",
+        asset_patterns=patterns,
+        exclude_patterns=(r"linux", r"mac", r"darwin", r"source"),
+        platform_key=platform_key,
+        force=force,
+        dry_run=dry_run,
+    )
+
+
 def _install_switch(project_root: Path, platform_key: str, arch: str, force: bool, dry_run: bool) -> ToolStepResult:
     _ = arch
     if platform_key == "windows":
@@ -896,6 +926,7 @@ def install_selected_tools(
         "switch": _install_switch,
         "wiiu": _install_wiiu,
         "psvita": _install_psvita,
+        "xdelta": _install_xdelta,
     }
 
     for tid in ordered:

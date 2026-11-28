@@ -5,6 +5,11 @@ from __future__ import annotations
 # Supported archive container extensions (`archive_handler.py`)
 SUPPORTED_ARCHIVE_EXTENSIONS: frozenset[str] = frozenset({".zip", ".7z", ".rar"})
 
+# Supported ROM patch formats (`patcher.py`)
+PATCH_EXTENSIONS: frozenset[str] = frozenset({
+    ".ips", ".bps", ".ups", ".ppf", ".xdelta", ".xdelta3", ".vcdiff",
+})
+
 # CD subchannel / descriptor sidecar extensions grouped with primary disc tracks
 CD_SUBCHANNEL_EXTENSIONS: frozenset[str] = frozenset({
     ".sub", ".ccd", ".mds", ".sbi", ".lsd",
@@ -90,6 +95,12 @@ DEFAULT_SWITCH_KEY_RELPATHS: tuple[str, ...] = (
     "./tools/nscb/prod.keys",
     "./tools/switch/prod.keys",
     "~/.switch/prod.keys",
+)
+
+# Default candidate paths for optional `xdelta3` ROM patching binary
+DEFAULT_XDELTA3_RELPATHS: tuple[str, ...] = (
+    "./tools/xdelta3/xdelta3.exe",
+    "./tools/xdelta3/xdelta3",
 )
 
 # Platform subfolder names created by ROMarr/Gamarr (e.g. `drop/switch/Game.xci`).

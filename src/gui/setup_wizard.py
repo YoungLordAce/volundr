@@ -129,6 +129,13 @@ def detect_tool_install_status(project_root: Path, platform_key: str) -> dict[st
         has_p2z = bool(shutil.which("pkg2zip"))
     status["psvita"] = ("installed", "Installed") if has_p2z else ("missing", "Missing")
 
+    # xdelta3
+    if platform_key == "windows":
+        has_xd = (project_root / "tools" / "xdelta3" / "xdelta3.exe").is_file() or bool(shutil.which("xdelta3"))
+    else:
+        has_xd = (project_root / "tools" / "xdelta3" / "xdelta3").is_file() or bool(shutil.which("xdelta3"))
+    status["xdelta"] = ("installed", "Installed") if has_xd else ("missing", "Missing")
+
     return status
 
 

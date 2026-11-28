@@ -37,6 +37,14 @@ Double-click **`Start Volundr.bat`** in your `volundr` folder. On first run it a
 - **Recent Activity & Live Event Log:** Track every routed, skipped, deferred, or quarantined item alongside a real-time dark console log.
 - **System Tray:** Closing the window optionally minimizes Völundr to the system tray (with a live green/amber status dot on the tray icon, desktop notifications, and a right-click quick menu).
 
+### ROM Patcher
+Apply fan translations, bugfixes, and ROM hacks directly without touching the drop folder or modifying your originals:
+- **Built-in Formats:** **IPS / IPS32**, **BPS**, **UPS**, and streaming **PPF (v1/v2/v3)** work out of the box with live CRC32 verification (and automatic 512-byte SNES copier header mismatch detection).
+- **Disc & NDS Patches:** Supports **`.xdelta` / `.xdelta3` / `.vcdiff`** via optional `xdelta3` (installable right from the Setup Wizard).
+- **Archive & Library-Source Support:** Drag-and-drop raw ROMs, `.zip`/`.7z`/`.rar` archives (including multi-patch archives), or even already-forged `.chd` / `.rvz` games straight from your library — Völundr unpacks in `.staging/`, applies the patch, and either **Forges & Routes to Library** or saves to a folder you choose.
+
+![Völundr Desktop GUI — ROM Patcher](assets/gui-patcher.png)
+
 ### Doctor & Tools
 Run non-blocking read-only diagnostics on your Python dependencies, disk space, NAS write/atomic-rename permissions, external CLI tools, and console keys—with a one-click **Open `tools/` Folder** shortcut and live **Refresh Diagnostics**.
 

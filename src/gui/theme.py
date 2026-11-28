@@ -28,7 +28,7 @@ QMainWindow, QWidget {
     font-size: 13px;
 }
 
-QLabel, QCheckBox {
+QLabel, QCheckBox, QRadioButton {
     background-color: transparent;
 }
 
@@ -333,6 +333,31 @@ QCheckBox::indicator:checked {
 QCheckBox::indicator:checked:hover {
     background-color: #2563eb;
     border-color: #2563eb;
+}
+
+QRadioButton {
+    spacing: 8px;
+    color: #d6deee;
+}
+
+QRadioButton::indicator {
+    width: 14px;
+    height: 14px;
+    border-radius: 8px;
+    border: 2px solid #47536e;
+    background-color: #10141c;
+}
+
+QRadioButton::indicator:hover {
+    border-color: #60a5fa;
+}
+
+QRadioButton::indicator:checked {
+    width: 10px;
+    height: 10px;
+    border-radius: 8px;
+    border: 4px solid #3b82f6;
+    background-color: #f4f7ff;
 }
 
 QGroupBox {

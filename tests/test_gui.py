@@ -209,11 +209,18 @@ class GuiAndSettingsTests(unittest.TestCase):
                 # Default launch (`auto_watch=None`) must start Paused unless enabled in Settings
                 win = VolundrMainWindow(cfg, auto_watch=None)
                 try:
-                    self.assertEqual(win._tabs.count(), 3)
+                    self.assertEqual(win._tabs.count(), 4)
                     self.assertEqual(win._edit_library_root.text(), str(lib_dir))
                     self.assertFalse(win._watching)
                     self.assertFalse(win._chk_auto_watch.isChecked())
                     self.assertEqual(win._status_indicator.text(), "Paused")
+
+                    # Verify ROM Patcher tab constructs cleanly and toggles destination mode
+                    self.assertTrue(win._patcher_tab._radio_forge.isChecked())
+                    win._patcher_tab._radio_save.setChecked(True)
+                    self.assertEqual(win._patcher_tab._btn_apply.text(), "Save Patched ROM")
+                    win._patcher_tab._radio_forge.setChecked(True)
+                    self.assertEqual(win._patcher_tab._btn_apply.text(), "Forge Patched ROM")
 
                     # Verify auto-watch & tray preferences persist cleanly across restarts
                     win._chk_auto_watch.setChecked(True)

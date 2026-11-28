@@ -19,6 +19,7 @@ Völundr automatically resolves CLI tools from both your system `PATH` and the l
 | **ZArchive** *(optional)* | **Wii U** Loadiine folders → `.wua` *(falls back to clean folders if absent)* | [Exzap/ZArchive Releases](https://github.com/Exzap/ZArchive/releases) | **Win:** `tools/wiiu/zarchive.exe`<br>**Linux:** `tools/wiiu/zarchive` or `PATH` *(pre-built in Docker)* |
 | **CDecrypt** *(optional)* | **Wii U** encrypted WUP/NUS (`title.tmd`) decryption | [VitaSmith/cdecrypt Releases](https://github.com/VitaSmith/cdecrypt/releases) | **Win:** `tools/wiiu/cdecrypt.exe`<br>**Linux:** `tools/wiiu/cdecrypt` or `PATH` *(pre-built in Docker)* |
 | **pkg2zip** *(optional)* | **PS Vita** Sony `.pkg` → Vita3K-installable `.zip` | [lusid1/pkg2zip Releases](https://github.com/lusid1/pkg2zip/releases) | **Win:** `tools/psvita/pkg2zip.exe`<br>**Linux:** `tools/psvita/pkg2zip` or `PATH` *(pre-built in Docker)* |
+| **xdelta3** *(optional)* | **ROM Patcher** `.xdelta` / `.vcdiff` patches *(IPS/BPS/UPS/PPF are built-in)* | [jmacd/xdelta Releases](https://github.com/jmacd/xdelta/releases) | **Win:** `tools/xdelta3/xdelta3.exe`<br>**Linux:** install `xdelta` / `xdelta3` on `PATH` *(pre-installed in Docker)* |
 
 *Cartridge systems (**NES, SNES, N64, GBA, NDS**) and **Arcade** sets (**CPS1/2/3, Neo Geo, FBNeo**) work out of the box — just 7-Zip if they arrive inside `.7z`/`.rar` archives.*
 

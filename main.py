@@ -180,6 +180,7 @@ def collect_doctor_checks(config: PipelineConfig) -> list[tuple[str, str, str, s
         ("zarchive (Wii U .wua)", config.binaries.zarchive, "Optional: packs Wii U Loadiine folders into .wua"),
         ("cdecrypt (Wii U NUS)", config.binaries.cdecrypt, "Optional: required to decrypt encrypted Wii U WUP/NUS packages"),
         ("pkg2zip (PS Vita .pkg)", config.binaries.pkg2zip, "Optional: unpacks Sony .pkg + work.bin/zRIF into Vita3K .zip"),
+        ("xdelta3 (ROM Patches)", config.binaries.xdelta3, "Optional: applies .xdelta / .vcdiff disc & NDS ROM patches (IPS/BPS/UPS/PPF work built-in)"),
     ]
     for label, path_val, purpose in tool_specs:
         if path_val is not None:
@@ -792,6 +793,43 @@ def build_parser() -> argparse.ArgumentParser:
         help="Ignore files already sitting in watch_dir at startup (only process newly dropped items)",
     )
 
+    # ROM Patcher (IPS, BPS, UPS, PPF, xdelta3)
+    patch_parser = subparsers.add_parser(
+        "patch",
+        help="Apply a ROM patch (.ips/.bps/.ups/.ppf/.xdelta) non-destructively and forge/save the result",
+    )
+    patch_parser.add_argument(
+        "rom",
+        type=Path,
+        help="Base ROM file (raw ROM, .zip/.7z/.rar archive, or library .chd/.rvz)",
+    )
+    patch_parser.add_argument(
+        "patch_file",
+        type=Path,
+        help="Patch file (.ips/.bps/.ups/.ppf/.xdelta/.vcdiff) or archive containing patch file(s)",
+    )
+    patch_parser.add_argument(
+        "--name",
+        default=None,
+        help="Custom output filename stem (default: derived from patch filename)",
+    )
+    patch_parser.add_argument(
+        "--patch-entry",
+        default=None,
+        help="Specific inner patch filename when `patch_file` is an archive with multiple patches",
+    )
+    patch_parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Save the patched ROM into this directory instead of forging & routing to library_root",
+    )
+    patch_parser.add_argument(
+        "--ignore-checksum",
+        action="store_true",
+        help="Apply patch even if source/target CRC32 does not match (force)",
+    )
+
     # Desktop UI + System Tray (optional PySide6)
     gui_parser = subparsers.add_parser(
         "gui",
@@ -815,6 +853,43 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     return parser
+
+
+def run_patch(
+    rom_path: Path,
+    patch_path: Path,
+    config: PipelineConfig,
+    *,
+    output_name: str | None = None,
+    inner_patch_entry: str | None = None,
+    output_dir: Path | None = None,
+    ignore_checksum: bool = False,
+) -> int:
+    """CLI handler for `python main.py patch <rom> <patch> [--name ...] [--output ...]`."""
+    from src.patcher import PatchError, patch_and_route
+
+    route_to_library = output_dir is None
+    try:
+        res = patch_and_route(
+            rom_path,
+            patch_path,
+            config,
+            output_name=output_name,
+            inner_patch_entry=inner_patch_entry,
+            route_to_library=route_to_library,
+            output_dir=output_dir,
+            ignore_checksum=ignore_checksum,
+            on_log=lambda msg: print(f"  {msg}"),
+        )
+    except (PatchError, ArchiveError, ConversionError, RoutingError) as exc:
+        print(f"[PATCH ERROR] {exc}", file=sys.stderr)
+        return 1
+
+    if res.routing_outcome is not None:
+        _render_routing_outcome(res.routing_outcome)
+    else:
+        print(f"[OK] {res.summary}")
+    return 0
 
 
 def run_gui(
@@ -895,6 +970,16 @@ def main(argv: list[str] | None = None) -> int:
         return run_watch(
             config,
             scan_existing=not args.no_backlog,
+        )
+    if command == "patch":
+        return run_patch(
+            args.rom,
+            args.patch_file,
+            config,
+            output_name=args.name,
+            inner_patch_entry=args.patch_entry,
+            output_dir=args.output,
+            ignore_checksum=args.ignore_checksum,
         )
 
     parser.print_help()

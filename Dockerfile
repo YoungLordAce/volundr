@@ -84,6 +84,7 @@ RUN dnf install -y \
         dolphin-emu-tool \
         dotnet-runtime-10.0 \
         libzstd \
+        xdelta \
         curl \
         tar \
         ca-certificates \
