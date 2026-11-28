@@ -34,12 +34,7 @@ from src.runner import SubprocessExecutionError, run_capture, run_streaming
 
 _CHUNK_SIZE = 4 * 1024 * 1024  # 4 MiB streaming chunks
 _VCDIFF_MAGIC = b"\xd6\xc3\xc4\x00"
-_GENERIC_PATCH_STEMS = frozenset({
-    "patch", "rompatch", "english", "translation", "hack", "fix", "redux",
-    "headered", "unheadered", "noheader", "header", "apply", "delta",
-    "xdelta", "bps", "ips", "ups", "ppf",
-})
-_GENERIC_PATCH_RE = re.compile(r"^(?:v?\d+(?:\.\d+)*[a-z]?|patch[\s_-]*\d*)$", re.IGNORECASE)
+_PATCHED_TAG_RE = re.compile(r"\s*\(patched\)\s*$", re.IGNORECASE)
 
 
 class PatchFormat(str, Enum):
@@ -104,30 +99,22 @@ def compute_file_crc32(file_path: Path, *, skip_bytes: int = 0) -> int:
 
 def suggest_patched_output_name(
     rom_path: Path,
-    patch_path: Path,
+    patch_path: Path | None = None,
     inner_patch_entry: str | None = None,
+    *,
+    append_patched_tag: bool = True,
 ) -> str:
     """
-    Derive a clean default output stem from the patch filename (falling back to
-    `<rom_stem> (Patched)` if the patch filename is generic like `patch.bps`).
+    Derive the default output stem from the Base ROM filename, optionally appending
+    ` (Patched)` (default `True`, idempotent if already present).
     """
-    rom_stem = sanitize_rom_stem(rom_path.stem)
-    patch_name = PurePosixPath(inner_patch_entry).name if inner_patch_entry else patch_path.name
-    patch_stem = sanitize_rom_stem(Path(patch_name).stem)
-
-    if (
-        not patch_stem
-        or patch_stem.lower() in _GENERIC_PATCH_STEMS
-        or _GENERIC_PATCH_RE.match(patch_stem)
-    ):
-        # If the patch came from a named zip (e.g. `Mother 3 English v1.3.zip` -> `patch.ups`), use the zip stem!
-        if inner_patch_entry:
-            arc_stem = sanitize_rom_stem(patch_path.stem)
-            if arc_stem and arc_stem.lower() not in _GENERIC_PATCH_STEMS:
-                return arc_stem
-        return f"{rom_stem} (Patched)"
-
-    return patch_stem
+    del patch_path, inner_patch_entry
+    rom_stem = sanitize_rom_stem(rom_path.stem) or "Patched ROM"
+    if not append_patched_tag:
+        return rom_stem
+    if _PATCHED_TAG_RE.search(rom_stem):
+        return rom_stem
+    return f"{rom_stem} (Patched)"
 
 
 # ------------------------------------------------------------------------------
@@ -703,6 +690,7 @@ def patch_and_route(
     config: PipelineConfig,
     *,
     output_name: str | None = None,
+    append_patched_tag: bool = True,
     inner_patch_entry: str | None = None,
     route_to_library: bool = True,
     output_dir: Path | None = None,
@@ -730,10 +718,12 @@ def patch_and_route(
         raise PatchError("An output folder must be selected when not routing to the library.")
 
     clean_name = sanitize_rom_stem(
-        output_name.strip() if output_name and output_name.strip() else suggest_patched_output_name(src_rom, src_patch, inner_patch_entry)
+        output_name.strip()
+        if output_name and output_name.strip()
+        else suggest_patched_output_name(src_rom, append_patched_tag=append_patched_tag)
     )
     if not clean_name:
-        clean_name = f"{sanitize_rom_stem(src_rom.stem)} (Patched)"
+        clean_name = suggest_patched_output_name(src_rom, append_patched_tag=append_patched_tag)
 
     with StagingJobDir(config) as job_dir:
         job_dir.mkdir(parents=True, exist_ok=True)

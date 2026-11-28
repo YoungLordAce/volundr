@@ -207,7 +207,7 @@ class VolundrMainWindow(QMainWindow):
 
         self._tabs = QTabWidget()
         self._tabs.addTab(self._build_watch_tab(), "Forge && Activity")
-        self._patcher_tab = PatcherTab(self.config, parent=self)
+        self._patcher_tab = PatcherTab(self.config, settings=self._ui_settings, parent=self)
         self._patcher_tab.outcome_received.connect(self._on_outcome_received)
         self._patcher_tab.log_event.connect(self._append_log)
         self._tabs.addTab(self._patcher_tab, "ROM Patcher")

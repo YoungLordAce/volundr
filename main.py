@@ -811,7 +811,12 @@ def build_parser() -> argparse.ArgumentParser:
     patch_parser.add_argument(
         "--name",
         default=None,
-        help="Custom output filename stem (default: derived from patch filename)",
+        help='Custom output filename stem (default: "<base ROM name> (Patched)")',
+    )
+    patch_parser.add_argument(
+        "--no-patched-tag",
+        action="store_true",
+        help='Keep exact base ROM filename instead of appending " (Patched)" when --name is omitted',
     )
     patch_parser.add_argument(
         "--patch-entry",
@@ -861,6 +866,7 @@ def run_patch(
     config: PipelineConfig,
     *,
     output_name: str | None = None,
+    append_patched_tag: bool = True,
     inner_patch_entry: str | None = None,
     output_dir: Path | None = None,
     ignore_checksum: bool = False,
@@ -875,6 +881,7 @@ def run_patch(
             patch_path,
             config,
             output_name=output_name,
+            append_patched_tag=append_patched_tag,
             inner_patch_entry=inner_patch_entry,
             route_to_library=route_to_library,
             output_dir=output_dir,
@@ -977,6 +984,7 @@ def main(argv: list[str] | None = None) -> int:
             args.patch_file,
             config,
             output_name=args.name,
+            append_patched_tag=not args.no_patched_tag,
             inner_patch_entry=args.patch_entry,
             output_dir=args.output,
             ignore_checksum=args.ignore_checksum,

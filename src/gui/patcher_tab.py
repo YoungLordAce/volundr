@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+import re
 import threading
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QSettings, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -43,6 +44,20 @@ from src.patcher import (
 
 def _now_hms() -> str:
     return datetime.now().strftime("%H:%M:%S")
+
+
+_TRAILING_PATCHED_RE = re.compile(r"\s*\(patched\)\s*$", re.IGNORECASE)
+
+
+def _read_bool_setting(settings: QSettings, key: str, default: bool) -> bool:
+    val = settings.value(key, default)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    if isinstance(val, (int, float)):
+        return bool(val)
+    return default
 
 
 class _FileDropLineEdit(QLineEdit):
@@ -86,9 +101,16 @@ class PatcherTab(QWidget):
     outcome_received = Signal(object)  # RoutingOutcome emitted when forged into library
     log_event = Signal(str)            # Optional summary line for Forge & Activity log
 
-    def __init__(self, config: PipelineConfig, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        config: PipelineConfig,
+        *,
+        settings: QSettings | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.config = config
+        self._settings = settings or QSettings("Volundr", "VolundrGUI")
         self._busy = False
         self._inspect_seq = 0
         self._user_edited_name = False
@@ -166,10 +188,23 @@ class PatcherTab(QWidget):
         out_form = QFormLayout(out_group)
         out_form.setSpacing(8)
 
+        name_row = QHBoxLayout()
+        name_row.setSpacing(10)
         self._edit_output_name = QLineEdit()
-        self._edit_output_name.setPlaceholderText("Auto-filled from patch name (editable)")
+        self._edit_output_name.setPlaceholderText("Auto-filled from base ROM name (editable)")
         self._edit_output_name.textEdited.connect(self._on_output_name_edited)
-        out_form.addRow("Output Name:", self._edit_output_name)
+        name_row.addWidget(self._edit_output_name, stretch=1)
+
+        self._chk_append_patched = QCheckBox('Append "(Patched)"')
+        self._chk_append_patched.setToolTip(
+            'Append " (Patched)" to the base ROM filename so your original ROM stays separate'
+        )
+        self._chk_append_patched.setChecked(
+            _read_bool_setting(self._settings, "patcher/append_patched_tag", True)
+        )
+        self._chk_append_patched.toggled.connect(self._on_append_patched_toggled)
+        name_row.addWidget(self._chk_append_patched)
+        out_form.addRow("Output Name:", name_row)
 
         dest_box = QVBoxLayout()
         dest_box.setSpacing(6)
@@ -272,6 +307,23 @@ class PatcherTab(QWidget):
     def _on_output_name_edited(self, text: str) -> None:
         self._user_edited_name = bool(text.strip())
 
+    def _on_append_patched_toggled(self, checked: bool) -> None:
+        self._settings.setValue("patcher/append_patched_tag", checked)
+        self._settings.sync()
+        if not self._user_edited_name:
+            self._refresh_suggested_name()
+            return
+        current = self._edit_output_name.text().strip()
+        if not current:
+            return
+        if checked:
+            if not _TRAILING_PATCHED_RE.search(current):
+                self._edit_output_name.setText(f"{current} (Patched)")
+        else:
+            stripped = _TRAILING_PATCHED_RE.sub("", current).strip()
+            if stripped:
+                self._edit_output_name.setText(stripped)
+
     def _on_inputs_changed(self) -> None:
         self._refresh_suggested_name()
         self._schedule_inspection()
@@ -289,13 +341,12 @@ class PatcherTab(QWidget):
         if self._user_edited_name:
             return
         rom_txt = self._edit_rom.text().strip()
-        patch_txt = self._edit_patch.text().strip()
-        if not rom_txt or not patch_txt:
+        if not rom_txt:
+            self._edit_output_name.clear()
             return
         suggested = suggest_patched_output_name(
             Path(rom_txt),
-            Path(patch_txt),
-            self._selected_inner_patch(),
+            append_patched_tag=self._chk_append_patched.isChecked(),
         )
         self._edit_output_name.setText(suggested)
 
@@ -409,13 +460,6 @@ class PatcherTab(QWidget):
         else:
             self._lbl_inner_patch.setVisible(False)
             self._combo_inner_patch.setVisible(False)
-            if len(inner_entries) == 1 and not self._user_edited_name:
-                rom_txt = self._edit_rom.text().strip()
-                patch_txt = self._edit_patch.text().strip()
-                if rom_txt and patch_txt:
-                    self._edit_output_name.setText(
-                        suggest_patched_output_name(Path(rom_txt), Path(patch_txt), inner_entries[0])
-                    )
 
     # --------------------------------------------------------------------------
     # Apply Patch Execution
@@ -426,6 +470,7 @@ class PatcherTab(QWidget):
         self._edit_patch.setEnabled(not busy)
         self._combo_inner_patch.setEnabled(not busy)
         self._edit_output_name.setEnabled(not busy)
+        self._chk_append_patched.setEnabled(not busy)
         self._radio_forge.setEnabled(not busy)
         self._radio_save.setEnabled(not busy)
         self._chk_ignore_crc.setEnabled(not busy)
@@ -472,6 +517,7 @@ class PatcherTab(QWidget):
             out_dir = Path(out_dir_txt)
 
         out_name = self._edit_output_name.text().strip() or None
+        append_patched = self._chk_append_patched.isChecked()
         inner_entry = self._selected_inner_patch()
         ignore_crc = self._chk_ignore_crc.isChecked()
         cfg_snap = self.config
@@ -488,6 +534,7 @@ class PatcherTab(QWidget):
                     Path(patch_txt),
                     cfg_snap,
                     output_name=out_name,
+                    append_patched_tag=append_patched,
                     inner_patch_entry=inner_entry,
                     route_to_library=route_to_library,
                     output_dir=out_dir,

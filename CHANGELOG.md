@@ -7,7 +7,7 @@ Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATC
 
 ### Added
 - **Built-In ROM Patcher (`ROM Patcher` GUI Tab & `main.py patch` CLI):** Non-destructive ROM patching supporting **IPS / IPS32**, **BPS**, **UPS**, and streaming **PPF (v1/v2/v3)** in pure Python (with live CRC32 verification and SNES 512-byte copier header detection), plus optional **`xdelta3`** (`.xdelta` / `.xdelta3` / `.vcdiff`) auto-installed via `setup_volundr.py` / Setup Wizard and checked in Doctor & Tools.
-- **Direct Archive & Library Disc Patching:** Select archived base ROMs or multi-patch archives (`.zip`/`.7z`/`.rar`), or patch compressed **`.chd` / `.rvz`** games straight from your existing ROM library (transparently unpacked in `.staging/`, patched, and either forged & routed straight into your library or saved to a chosen folder while leaving originals untouched).
+- **Direct Archive & Library Disc Patching:** Select archived base ROMs or multi-patch archives (`.zip`/`.7z`/`.rar`), or patch compressed **`.chd` / `.rvz`** games straight from your existing ROM library (transparently unpacked in `.staging/`, patched, defaulted to `<Base ROM> (Patched)` with a toggleable/persistent `Append "(Patched)"` option, and either forged & routed straight into your library or saved to a chosen folder while leaving originals untouched).
 
 ## [0.3.1] - 2026-11-28
 
