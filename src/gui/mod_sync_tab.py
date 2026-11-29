@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -126,9 +127,10 @@ class ModSyncTab(QWidget):
 
         # 1. System & Repository Source Group
         src_group = QGroupBox("System && Mod Repository")
+        src_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         src_form = QFormLayout(src_group)
-        src_form.setContentsMargins(10, 8, 10, 8)
-        src_form.setSpacing(6)
+        src_form.setContentsMargins(10, 10, 10, 10)
+        src_form.setSpacing(8)
 
         sys_row = QHBoxLayout()
         sys_row.setSpacing(10)
@@ -209,9 +211,10 @@ class ModSyncTab(QWidget):
 
         # 4. Destination & Extraction Options
         dest_group = QGroupBox("Destination && Extraction Options")
+        dest_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         dest_form = QFormLayout(dest_group)
-        dest_form.setContentsMargins(10, 8, 10, 8)
-        dest_form.setSpacing(6)
+        dest_form.setContentsMargins(10, 10, 10, 10)
+        dest_form.setSpacing(8)
 
         dest_row = QHBoxLayout()
         dest_row.setSpacing(8)
@@ -249,9 +252,10 @@ class ModSyncTab(QWidget):
         self._combo_layout.currentIndexChanged.connect(self._save_preferences)
         opt_row.addWidget(self._combo_layout, stretch=1)
 
-        self._chk_skip_ultrawide = QCheckBox("Skip ultrawide-only mods (21:9 / 32:9)")
+        self._chk_skip_ultrawide = QCheckBox("Skip non-16:9 / ultrawide mods (21:9, 32:9, 16:10)")
         self._chk_skip_ultrawide.setToolTip(
-            "Skip 21:9 / 32:9 ultrawide subfolders while keeping FPS, resolution, and graphics mods (ideal for 16:9 handhelds)"
+            "Skip ultrawide and non-16:9 subfolders (21:9, 32:9, 20:9, 16:10, 2580x1080, 3440x1440, etc.) "
+            "while keeping 16:9 resolution, FPS, and graphics mods"
         )
         self._chk_skip_ultrawide.setChecked(
             _read_bool_setting(self._settings, "mod_sync/skip_ultrawide", False)

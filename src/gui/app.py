@@ -112,8 +112,8 @@ class VolundrMainWindow(QMainWindow):
 
         self.setWindowTitle(f"Völundr v{__version__} — Automatic ROM Forge")
         self.setWindowIcon(self._icon_app)
-        self.resize(980, 680)
-        self.setMinimumSize(780, 520)
+        self.resize(1080, 780)
+        self.setMinimumSize(900, 680)
 
         self._build_ui()
         self._setup_tray()

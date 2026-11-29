@@ -129,11 +129,18 @@ class ModSyncTests(unittest.TestCase):
             (sw_dir / "Metroid Dread [010093801237C000].xci").write_bytes(b"FAKE")
             (sw_dir / "13 Sentinels [01003FC01670C000].xci").write_bytes(b"FAKE")
 
-            # Fake Fl4sh9174 zip packs
+            # Fake Fl4sh9174 zip packs (including nested zip like Sonic x Shadow Generations + raw WxH ultrawide)
+            inner_sonic_zip = _make_zip_bytes({
+                "[60FPS v1.0.1]/exefs/1.0.1.pchtxt": b"@enabled\n00000000 1F2003D5\n",
+                "[2580x1080 V1.0.1]/exefs/1.0.1.pchtxt": b"@enabled\n00000004 1F2003D5\n",
+                "[2560x1440 v1.0.1]/exefs/1.0.1.pchtxt": b"@enabled\n00000008 1F2003D5\n",
+                "[16.10 Ultrawide v1.0.1]/exefs/1.0.1.pchtxt": b"@enabled\n0000000C 1F2003D5\n",
+            })
             dread_zip = _make_zip_bytes({
                 "Mod info.txt": b"Metroid Dread mods",
                 "[60 FPS]/exefs/1.0.0.pchtxt": b"@enabled\n00000000 1F2003D5\n",
                 "[21.9 Ultrawide]/exefs/1.0.0.pchtxt": b"@enabled\n00000004 1F2003D5\n",
+                "SubGame [010093801237C001].zip": inner_sonic_zip,
             })
             sentinels_uw_only_zip = _make_zip_bytes({
                 "Mod info.txt": b"Ultrawide only",
@@ -202,6 +209,13 @@ class ModSyncTests(unittest.TestCase):
             dread_dir = dest_dir / "Metroid Dread [010093801237C000]"
             self.assertTrue((dread_dir / "[60 FPS]" / "exefs" / "1.0.0.pchtxt").is_file())
             self.assertFalse((dread_dir / "[21.9 Ultrawide]").exists())
+            # Nested zip must be extracted, non-16:9 `2580x1080` & `16.10` pruned, 16:9 `2560x1440` & `60FPS` kept
+            nested_dir = dread_dir / "SubGame [010093801237C001]"
+            self.assertTrue((nested_dir / "[60FPS v1.0.1]" / "exefs" / "1.0.1.pchtxt").is_file())
+            self.assertTrue((nested_dir / "[2560x1440 v1.0.1]" / "exefs" / "1.0.1.pchtxt").is_file())
+            self.assertFalse((nested_dir / "[2580x1080 V1.0.1]").exists())
+            self.assertFalse((nested_dir / "[16.10 Ultrawide v1.0.1]").exists())
+            self.assertFalse((dread_dir / "SubGame [010093801237C001].zip").exists())
             self.assertFalse((dest_dir / "13 Sentinels [01003FC01670C000]").exists())
             self.assertTrue((dest_dir / MANIFEST_FILENAME).is_file())
 

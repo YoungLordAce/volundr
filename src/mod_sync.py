@@ -59,9 +59,12 @@ _HFS0_TIK_RE = re.compile(r"(01[0-9A-Fa-f]{14})[0-9A-Fa-f]{16}\.tik", re.IGNOREC
 _HFS0_XML_TID_RE = re.compile(rb"<Id>\s*0x(01[0-9A-Fa-f]{14})\s*</Id>", re.IGNORECASE)
 
 _ULTRAWIDE_FOLDER_RE = re.compile(
-    r"(?:21\s*[.:x_\-/]\s*9|32\s*[.:x_\-/]\s*9|48\s*[.:x_\-/]\s*9|\bultrawide\b|\bsuperwide\b)",
+    r"(?:(?:16\s*[.:x_\-/]\s*10|18\s*[.:x_\-/]\s*9|19\.5\s*[.:x_\-/]\s*9|"
+    r"20\s*[.:x_\-/]\s*9|21\s*[.:x_\-/]\s*9|32\s*[.:x_\-/]\s*9|48\s*[.:x_\-/]\s*9)|"
+    r"\bultrawide\b|\bsuperwide\b)",
     re.IGNORECASE,
 )
+_RESOLUTION_WH_RE = re.compile(r"(?<!\d)(\d{3,5})\s*[xX×]\s*(\d{3,5})(?!\d)")
 _SWITCH_TITLE_STRIP_RE = re.compile(
     r"\s*(?:\[[^\]]+\]|\(\s*\d+\s*G(?:\s*\+\s*\d+\s*[UD])*\s*\)|\(\s*v\d+(?:\.\d+)*\s*\))",
     re.IGNORECASE,
@@ -675,7 +678,50 @@ def match_repo_mods(
 # Extraction, Eden/Azahar Normalization & Atomic Sync
 # ------------------------------------------------------------------------------
 def _is_ultrawide_only_name(name: str) -> bool:
-    return bool(_ULTRAWIDE_FOLDER_RE.search(name))
+    """
+    Return True if a mod folder name explicitly targets ultrawide / non-16:9 aspect ratios
+    (`21:9`, `32:9`, `20:9`, `16:10`, `Ultrawide`) OR specifies a pixel resolution (`WxH`)
+    whose aspect ratio is outside standard 16:9 (e.g. `2580x1080`, `3440x1440`, `1920x804`,
+    `1920x1200`), while preserving standard 16:9 resolutions (`1920x1080`, `2560x1440`,
+    `3840x2160`, `7680x4320`, `2208x1240`).
+    """
+    if _ULTRAWIDE_FOLDER_RE.search(name):
+        return True
+    for m in _RESOLUTION_WH_RE.finditer(name):
+        w, h = int(m.group(1)), int(m.group(2))
+        if w >= 640 and h >= 360:
+            ratio = w / h
+            # Standard 16:9 is 1.778 (tolerance 1.68..1.88 keeps 16:9 variants like 2208x1240)
+            if ratio >= 1.88 or ratio <= 1.68:
+                return True
+    return False
+
+
+def _extract_nested_archives(stage_dir: Path, config: PipelineConfig, *, max_depth: int = 2) -> None:
+    """
+    Recursively extract nested `.zip`/`.rar`/`.7z` files inside `stage_dir`
+    (e.g. `SONIC X SHADOW GENERATIONS` bundling `Shadow Generations.zip` + `Sonic Generations.zip`)
+    into subfolders named after each archive stem, removing the intermediate archive file.
+    """
+    for _depth in range(max_depth):
+        nested = sorted(
+            p for p in stage_dir.rglob("*")
+            if p.is_file() and p.suffix.lower() in (".zip", ".rar", ".7z")
+        )
+        if not nested:
+            break
+        for arc_path in nested:
+            stem = sanitize_rom_stem(arc_path.stem) or "Mod"
+            target_dir = arc_path.parent / stem
+            if target_dir.exists():
+                target_dir = arc_path.parent / f"{stem}_extracted"
+            if arc_path.suffix.lower() == ".zip":
+                _safe_extract_zip(arc_path, target_dir)
+            else:
+                insp = inspect_archive(arc_path, config)
+                extract_archive_to_staging(insp, config, target_dir=target_dir)
+            _strip_single_wrapper_dir(target_dir)
+            arc_path.unlink(missing_ok=True)
 
 
 def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
@@ -746,12 +792,22 @@ def _normalize_switch_exefs_layout(game_stage_dir: Path) -> None:
 
 
 def _prune_ultrawide_subfolders(game_stage_dir: Path) -> list[str]:
-    """Remove top-level (or nested mod-level) ultrawide-only directories inside `game_stage_dir`."""
+    """Recursively remove ultrawide / non-16:9 mod directories inside `game_stage_dir`."""
     removed: list[str] = []
-    for child in sorted(game_stage_dir.iterdir(), key=lambda p: p.name.lower()):
-        if child.is_dir() and _is_ultrawide_only_name(child.name):
-            shutil.rmtree(child, ignore_errors=True)
-            removed.append(child.name)
+    # Walk deepest-first so nested game packs (e.g. Sonic x Shadow Generations) are pruned cleanly
+    all_dirs = sorted(
+        (p for p in game_stage_dir.rglob("*") if p.is_dir()),
+        key=lambda p: len(p.parts),
+        reverse=True,
+    )
+    for folder in all_dirs:
+        if not folder.exists():
+            continue
+        if folder.name.lower() in ("exefs", "romfs", "cheats", "atmosphere", "contents"):
+            continue
+        if _is_ultrawide_only_name(folder.name):
+            shutil.rmtree(folder, ignore_errors=True)
+            removed.append(folder.name)
     return removed
 
 
@@ -856,10 +912,13 @@ def _stage_single_game_mods(
             out_file.parent.mkdir(parents=True, exist_ok=True)
             out_file.write_bytes(payload)
 
+    # Extract any nested archives inside community multi-game packs (e.g. Sonic x Shadow Generations)
+    _extract_nested_archives(stage_dir, config)
+
     # Remove macOS junk if present inside community archives
-    macosx_dir = stage_dir / "__MACOSX"
-    if macosx_dir.exists():
-        shutil.rmtree(macosx_dir, ignore_errors=True)
+    for macosx_dir in list(stage_dir.rglob("__MACOSX")):
+        if macosx_dir.is_dir():
+            shutil.rmtree(macosx_dir, ignore_errors=True)
 
     if match.system_id == "switch":
         _normalize_switch_exefs_layout(stage_dir)
