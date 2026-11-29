@@ -102,11 +102,11 @@ def suggest_patched_output_name(
     patch_path: Path | None = None,
     inner_patch_entry: str | None = None,
     *,
-    append_patched_tag: bool = True,
+    append_patched_tag: bool = False,
 ) -> str:
     """
     Derive the default output stem from the Base ROM filename, optionally appending
-    ` (Patched)` (default `True`, idempotent if already present).
+    ` (Patched)` (default `False`, idempotent if already present).
     """
     del patch_path, inner_patch_entry
     rom_stem = sanitize_rom_stem(rom_path.stem) or "Patched ROM"
@@ -690,7 +690,7 @@ def patch_and_route(
     config: PipelineConfig,
     *,
     output_name: str | None = None,
-    append_patched_tag: bool = True,
+    append_patched_tag: bool = False,
     inner_patch_entry: str | None = None,
     route_to_library: bool = True,
     output_dir: Path | None = None,

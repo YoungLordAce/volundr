@@ -254,14 +254,14 @@ class RomPatcherTests(unittest.TestCase):
             self.assertEqual(len(entries), 2)
             self.assertIn("Mother 3 (English v1.3).bps", entries)
 
-            # Default output name preserves base ROM name with optional ` (Patched)` suffix
+            # Default output name preserves base ROM name with optional ` (Patched)` suffix (off by default)
             self.assertEqual(
                 suggest_patched_output_name(rom_zip, patch_zip, "Mother 3 (English v1.3).bps"),
-                "Mother 3 (Japan) (Patched)",
+                "Mother 3 (Japan)",
             )
             self.assertEqual(
-                suggest_patched_output_name(rom_zip, root / "patch.bps", append_patched_tag=False),
-                "Mother 3 (Japan)",
+                suggest_patched_output_name(rom_zip, root / "patch.bps", append_patched_tag=True),
+                "Mother 3 (Japan) (Patched)",
             )
             self.assertEqual(
                 suggest_patched_output_name(root / "Mother 3 (Japan) (Patched).gba", append_patched_tag=True),
@@ -277,7 +277,7 @@ class RomPatcherTests(unittest.TestCase):
                 route_to_library=True,
             )
             self.assertIsNotNone(res_forge.routing_outcome)
-            routed_gba = cfg.paths.library_root / "gba" / "Mother 3 (Japan) (Patched).gba"
+            routed_gba = cfg.paths.library_root / "gba" / "Mother 3 (Japan).gba"
             self.assertTrue(routed_gba.is_file())
             self.assertEqual(routed_gba.read_bytes(), patched_gba)
             # Originals must remain completely untouched

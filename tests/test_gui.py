@@ -217,24 +217,24 @@ class GuiAndSettingsTests(unittest.TestCase):
 
                     # Verify ROM Patcher tab constructs cleanly, toggles destination & (Patched) option
                     self.assertTrue(win._patcher_tab._radio_forge.isChecked())
-                    self.assertTrue(win._patcher_tab._chk_append_patched.isChecked())
+                    self.assertFalse(win._patcher_tab._chk_append_patched.isChecked())
                     win._patcher_tab._edit_rom.setText(str(root / "Kingdom Hearts Final Mix.chd"))
                     self.assertEqual(
                         win._patcher_tab._edit_output_name.text(),
-                        "Kingdom Hearts Final Mix (Patched)",
-                    )
-                    win._patcher_tab._chk_append_patched.setChecked(False)
-                    self.assertEqual(
-                        win._patcher_tab._edit_output_name.text(),
                         "Kingdom Hearts Final Mix",
-                    )
-                    self.assertFalse(
-                        VolundrMainWindow._read_bool_setting(isolated_settings, "patcher/append_patched_tag", True)
                     )
                     win._patcher_tab._chk_append_patched.setChecked(True)
                     self.assertEqual(
                         win._patcher_tab._edit_output_name.text(),
                         "Kingdom Hearts Final Mix (Patched)",
+                    )
+                    self.assertTrue(
+                        VolundrMainWindow._read_bool_setting(isolated_settings, "patcher/append_patched_tag", False)
+                    )
+                    win._patcher_tab._chk_append_patched.setChecked(False)
+                    self.assertEqual(
+                        win._patcher_tab._edit_output_name.text(),
+                        "Kingdom Hearts Final Mix",
                     )
                     win._patcher_tab._radio_save.setChecked(True)
                     self.assertEqual(win._patcher_tab._btn_apply.text(), "Save Patched ROM")

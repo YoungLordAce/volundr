@@ -41,7 +41,7 @@ Double-click **`Start Volundr.bat`** in your `volundr` folder. On first run it a
 Apply fan translations, bugfixes, and ROM hacks directly without touching the drop folder or modifying your originals:
 - **Built-in Formats:** **IPS / IPS32**, **BPS**, **UPS**, and streaming **PPF (v1/v2/v3)** work out of the box with live CRC32 verification (and automatic 512-byte SNES copier header mismatch detection).
 - **Disc & NDS Patches:** Supports **`.xdelta` / `.xdelta3` / `.vcdiff`** via optional `xdelta3` (installable right from the Setup Wizard).
-- **Archive & Library-Source Support:** Drag-and-drop raw ROMs, `.zip`/`.7z`/`.rar` archives (including multi-patch archives), or even already-forged `.chd` / `.rvz` games straight from your library — Völundr unpacks in `.staging/`, applies the patch, names the output from your base ROM with an optional **`Append "(Patched)"`** toggle (editable before forging), and either **Forges & Routes to Library** or saves to a folder you choose.
+- **Archive & Library-Source Support:** Drag-and-drop raw ROMs, `.zip`/`.7z`/`.rar` archives (including multi-patch archives), or even already-forged `.chd` / `.rvz` games straight from your library — Völundr unpacks in `.staging/`, applies the patch, keeps your base ROM filename by default (for seamless atomic in-place updates without rescraping, with an opt-in **`Append "(Patched)"`** toggle when you want to keep both), and either **Forges & Routes to Library** or saves to a folder you choose.
 
 ![Völundr Desktop GUI — ROM Patcher](assets/gui-patcher.png)
 

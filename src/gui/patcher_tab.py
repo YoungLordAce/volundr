@@ -184,7 +184,7 @@ class PatcherTab(QWidget):
         layout.addWidget(self._lbl_inspect)
 
         # 2. Output & Forging Destination Group
-        out_group = QGroupBox("Output && Destination (Originals Are Never Modified)")
+        out_group = QGroupBox("Output && Destination")
         out_form = QFormLayout(out_group)
         out_form.setSpacing(8)
 
@@ -197,10 +197,11 @@ class PatcherTab(QWidget):
 
         self._chk_append_patched = QCheckBox('Append "(Patched)"')
         self._chk_append_patched.setToolTip(
-            'Append " (Patched)" to the base ROM filename so your original ROM stays separate'
+            'Append " (Patched)" to keep the patched copy separate from the original; '
+            'leave unchecked to replace atomically in-place without rescraping'
         )
         self._chk_append_patched.setChecked(
-            _read_bool_setting(self._settings, "patcher/append_patched_tag", True)
+            _read_bool_setting(self._settings, "patcher/append_patched_tag", False)
         )
         self._chk_append_patched.toggled.connect(self._on_append_patched_toggled)
         name_row.addWidget(self._chk_append_patched)
