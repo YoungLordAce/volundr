@@ -215,19 +215,30 @@ class GuiAndSettingsTests(unittest.TestCase):
                     self.assertFalse(win._chk_auto_watch.isChecked())
                     self.assertEqual(win._status_indicator.text(), "Paused")
 
-                    # Verify Mod Sync tab defaults to Switch + `_mods` and persists options
+                    # Verify Mod Sync tab defaults to Switch + `_mods` and persists custom folder per system
                     mt = win._mod_sync_tab
                     self.assertTrue(mt._edit_dest.text().endswith("_mods"))
+                    self.assertFalse(mt._btn_reset_dest.isEnabled())
                     self.assertEqual(mt._edit_repo.text(), "Fl4sh9174/Switch-Emulator-Ultrawide-FPS-Mods")
                     self.assertFalse(mt._chk_skip_ultrawide.isChecked())
                     mt._chk_skip_ultrawide.setChecked(True)
                     self.assertTrue(
                         VolundrMainWindow._read_bool_setting(isolated_settings, "mod_sync/skip_ultrawide", False)
                     )
-                    mt._combo_system.setCurrentIndex(1)  # Nintendo 3DS
+                    custom_sw_dest = str(root / "custom_eden_load")
+                    mt._edit_dest.setText(custom_sw_dest)
+                    mt._on_dest_edited(custom_sw_dest)
+                    self.assertTrue(mt._btn_reset_dest.isEnabled())
+                    mt._combo_system.setCurrentIndex(1)  # Nintendo 3DS keeps its own default `_mods`
                     self.assertEqual(mt._edit_repo.text(), "Reshiban/60FPS-AR-CHEATS-3DS")
                     self.assertIn("3ds", mt._edit_dest.text().lower())
-                    mt._combo_system.setCurrentIndex(0)  # Back to Switch
+                    self.assertFalse(mt._btn_reset_dest.isEnabled())
+                    mt._combo_system.setCurrentIndex(0)  # Back to Switch restores saved custom path
+                    self.assertEqual(mt._edit_dest.text(), custom_sw_dest)
+                    self.assertTrue(mt._btn_reset_dest.isEnabled())
+                    mt._reset_default_destination()
+                    self.assertTrue(mt._edit_dest.text().endswith("_mods"))
+                    self.assertFalse(mt._btn_reset_dest.isEnabled())
 
                     # Verify ROM Patcher tab constructs cleanly, toggles destination & (Patched) option
                     self.assertTrue(win._patcher_tab._radio_forge.isChecked())

@@ -109,13 +109,12 @@ class ModSyncTab(QWidget):
 
         self._build_ui()
         self._populate_presets_for_current_system()
-        self._reset_default_destination()
+        self._load_destination_for_current_system()
 
     def set_config(self, config: PipelineConfig) -> None:
         """Refresh active `PipelineConfig` (e.g. after Settings save)."""
         self.config = config
-        if not self._custom_dest_edited:
-            self._reset_default_destination()
+        self._load_destination_for_current_system()
 
     # --------------------------------------------------------------------------
     # UI Construction
@@ -220,24 +219,24 @@ class ModSyncTab(QWidget):
         dest_row.setSpacing(8)
         self._edit_dest = QLineEdit()
         self._edit_dest.setToolTip(
-            "Defaults to <library_root>/<system>/_mods so it stays separate from any local Mods folder on your handheld"
+            "Defaults to <library_root>/<system>/_mods; custom folders are remembered per system"
         )
-        self._edit_dest.textEdited.connect(lambda _t: setattr(self, "_custom_dest_edited", True))
+        self._edit_dest.textEdited.connect(self._on_dest_edited)
         dest_row.addWidget(self._edit_dest, stretch=1)
 
         self._btn_browse_dest = QPushButton("Browse...")
         self._btn_browse_dest.clicked.connect(self._browse_dest)
         dest_row.addWidget(self._btn_browse_dest)
 
-        self._btn_reset_dest = QPushButton("Default _mods")
-        self._btn_reset_dest.setObjectName("CompactBtn")
-        self._btn_reset_dest.clicked.connect(self._reset_default_destination)
-        dest_row.addWidget(self._btn_reset_dest)
-
         self._btn_open_dest = QPushButton("Open")
-        self._btn_open_dest.setObjectName("CompactBtn")
+        self._btn_open_dest.setToolTip("Open the current Sync Folder in Explorer / Files")
         self._btn_open_dest.clicked.connect(self._open_dest_folder)
         dest_row.addWidget(self._btn_open_dest)
+
+        self._btn_reset_dest = QPushButton("Reset")
+        self._btn_reset_dest.setToolTip("Reset Sync Folder back to default (<library_root>/<system>/_mods)")
+        self._btn_reset_dest.clicked.connect(self._reset_default_destination)
+        dest_row.addWidget(self._btn_reset_dest)
         dest_form.addRow("Sync Folder:", dest_row)
 
         opt_row = QHBoxLayout()
@@ -320,8 +319,7 @@ class ModSyncTab(QWidget):
 
     def _on_system_changed(self) -> None:
         self._populate_presets_for_current_system()
-        self._custom_dest_edited = False
-        self._reset_default_destination()
+        self._load_destination_for_current_system()
         self._matches = []
         self._table.setRowCount(0)
         self._btn_sync.setEnabled(False)
@@ -331,16 +329,54 @@ class ModSyncTab(QWidget):
         if slug:
             self._edit_repo.setText(slug)
 
+    def _dest_setting_key(self, sys_id: str | None = None) -> str:
+        return f"mod_sync/dest_dir/{sys_id or self._current_system()}"
+
+    def _is_using_default_dest(self) -> bool:
+        current = self._edit_dest.text().strip()
+        default = str(default_mods_dir(self.config, self._current_system()))
+        if not current:
+            return True
+        return Path(current) == Path(default)
+
+    def _sync_reset_button_state(self) -> None:
+        self._btn_reset_dest.setEnabled(not self._busy and not self._is_using_default_dest())
+
+    def _load_destination_for_current_system(self) -> None:
+        saved = str(self._settings.value(self._dest_setting_key(), "") or "").strip()
+        if saved:
+            self._custom_dest_edited = True
+            self._edit_dest.setText(saved)
+        else:
+            self._custom_dest_edited = False
+            self._edit_dest.setText(str(default_mods_dir(self.config, self._current_system())))
+        self._sync_reset_button_state()
+
+    def _on_dest_edited(self, text: str) -> None:
+        cleaned = text.strip()
+        key = self._dest_setting_key()
+        if not cleaned or self._is_using_default_dest():
+            self._custom_dest_edited = False
+            self._settings.remove(key)
+        else:
+            self._custom_dest_edited = True
+            self._settings.setValue(key, cleaned)
+        self._settings.sync()
+        self._sync_reset_button_state()
+
     def _reset_default_destination(self) -> None:
+        self._settings.remove(self._dest_setting_key())
+        self._settings.sync()
         self._custom_dest_edited = False
         self._edit_dest.setText(str(default_mods_dir(self.config, self._current_system())))
+        self._sync_reset_button_state()
 
     def _browse_dest(self) -> None:
         start = self._edit_dest.text().strip() or str(self.config.paths.library_root)
         chosen = QFileDialog.getExistingDirectory(self, "Select Mod Sync Destination Folder", start)
         if chosen:
-            self._custom_dest_edited = True
             self._edit_dest.setText(chosen)
+            self._on_dest_edited(chosen)
 
     def _open_dest_folder(self) -> None:
         dest = Path(self._edit_dest.text().strip() or str(default_mods_dir(self.config, self._current_system())))
@@ -355,7 +391,8 @@ class ModSyncTab(QWidget):
         self._btn_scan.setEnabled(not busy)
         self._edit_dest.setEnabled(not busy)
         self._btn_browse_dest.setEnabled(not busy)
-        self._btn_reset_dest.setEnabled(not busy)
+        self._btn_open_dest.setEnabled(not busy)
+        self._sync_reset_button_state()
         self._combo_layout.setEnabled(not busy)
         self._chk_skip_ultrawide.setEnabled(not busy and self._current_system() == "switch")
         self._btn_sync.setEnabled(not busy and bool(self._matches))
