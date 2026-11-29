@@ -45,6 +45,14 @@ Apply fan translations, bugfixes, and ROM hacks directly without touching the dr
 
 ![Völundr Desktop GUI — ROM Patcher](assets/gui-patcher.png)
 
+### Mod Sync
+Scan your existing **Nintendo Switch** and **Nintendo 3DS** library folders by Title ID and sync community FPS, resolution, graphics, and cheat mods from GitHub **only for the games you actually own**:
+- **Verified Built-In Presets + Custom GitHub URLs:** Includes 5 curated Switch mod repositories (`Fl4sh9174`, `Kenji-NX`, `theboy181`, `StevensND`, `ChanseyIsTheBest`) and 1 Nintendo 3DS 60 FPS cheat repository (`Reshiban`), plus support for pasting any TitleID-tagged `owner/repo` URL.
+- **Eden & Azahar Ready:** Automatically extracts `.zip`/`.rar`/`.7z` packs into clean folders (normalizing loose `.pchtxt` files into `exefs/`), with a choice between **Readable (`<Game> [<TitleID>]/<Mod>/`)** for Eden's Android folder picker or **Direct (`<TitleID>/<Mod>/`)** for desktop emulator `load/` folders.
+- **Syncthing-Safe & Handheld Friendly:** Defaults to `<library_root>/<system>/_mods/` (keeping any device-local `Mods` folder untouched and preventing ghost frontend entries), uses ETag caching + SHA manifest tracking (`New` / `Update Available` / `Up to Date ✓`), and includes an optional **`Skip ultrawide-only mods (21:9 / 32:9)`** toggle for 16:9 handhelds.
+
+![Völundr Desktop GUI — Mod Sync](assets/gui-mod-sync.png)
+
 ### Doctor & Tools
 Run non-blocking read-only diagnostics on your Python dependencies, disk space, NAS write/atomic-rename permissions, external CLI tools, and console keys—with a one-click **Open `tools/` Folder** shortcut and live **Refresh Diagnostics**.
 

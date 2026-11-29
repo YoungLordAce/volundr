@@ -835,6 +835,50 @@ def build_parser() -> argparse.ArgumentParser:
         help="Apply patch even if source/target CRC32 does not match (force)",
     )
 
+    # Multi-System Community Mod Sync (Switch & 3DS)
+    mods_parser = subparsers.add_parser(
+        "sync-mods",
+        help="Scan owned Switch/3DS library Title IDs and sync matching community mods from GitHub",
+    )
+    mods_parser.add_argument(
+        "--system",
+        choices=("switch", "3ds"),
+        default="switch",
+        help="Target system library to scan (default: switch)",
+    )
+    mods_parser.add_argument(
+        "--repo",
+        default=None,
+        help="GitHub repository (`owner/repo` or URL; defaults to system's primary preset)",
+    )
+    mods_parser.add_argument(
+        "--dest",
+        type=Path,
+        default=None,
+        help="Destination folder for extracted mods (default: <library_root>/<system>/_mods)",
+    )
+    mods_parser.add_argument(
+        "--layout",
+        choices=("readable", "titleid"),
+        default="readable",
+        help="Folder layout: `readable` (<Game> [<TitleID>]/<Mod>/) or `titleid` (<TitleID>/<Mod>/)",
+    )
+    mods_parser.add_argument(
+        "--skip-ultrawide",
+        action="store_true",
+        help="Skip 21:9 / 32:9 ultrawide-only subfolders while keeping FPS/resolution/graphics mods",
+    )
+    mods_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-download and re-extract even games already marked Up to Date",
+    )
+    mods_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview matched games and sync status without downloading or writing files",
+    )
+
     # Desktop UI + System Tray (optional PySide6)
     gui_parser = subparsers.add_parser(
         "gui",
@@ -897,6 +941,82 @@ def run_patch(
     else:
         print(f"[OK] {res.summary}")
     return 0
+
+
+def run_sync_mods(
+    config: PipelineConfig,
+    *,
+    system_id: str = "switch",
+    repo: str | None = None,
+    dest_dir: Path | None = None,
+    layout: str = "readable",
+    skip_ultrawide: bool = False,
+    force: bool = False,
+    dry_run: bool = False,
+) -> int:
+    """CLI handler for `python main.py sync-mods`."""
+    from src.mod_sync import (
+        ModSyncError,
+        default_mods_dir,
+        fetch_repo_tree,
+        match_repo_mods,
+        parse_github_repo_spec,
+        presets_for_system,
+        scan_owned_games,
+        sync_selected_mods,
+    )
+
+    try:
+        if repo:
+            preset = parse_github_repo_spec(repo, system_id=system_id)
+        else:
+            sys_presets = presets_for_system(system_id)
+            if not sys_presets:
+                raise ModSyncError(f"No default mod repo preset configured for `{system_id}`.")
+            preset = sys_presets[0]
+
+        target_dir = dest_dir.expanduser().resolve() if dest_dir is not None else default_mods_dir(config, system_id)
+        cache_dir = config.paths.project_root / ".cache" / "mod_sync"
+
+        owned = scan_owned_games(system_id, config)
+        branch, blobs, used_cache = fetch_repo_tree(preset, cache_dir)
+        matches = match_repo_mods(owned, blobs, preset, branch, target_dir)
+    except ModSyncError as exc:
+        print(f"[MOD SYNC ERROR] {exc}", file=sys.stderr)
+        return 1
+
+    cache_tag = " (cached)" if used_cache else ""
+    print(f"Repo: {preset.slug}@{branch}{cache_tag} | Owned {system_id}: {len(owned)} | Matched: {len(matches)}")
+    for m in matches:
+        print(f"  [{m.status.upper():10s}] {m.owned_game.display_name} [{m.owned_game.title_id}] — {m.pack_summary}")
+
+    pending = matches if force else [m for m in matches if m.status in ("new", "update")]
+    if dry_run or not pending:
+        if dry_run:
+            print(f"[DRY-RUN] Would sync {len(pending)} game(s) -> {target_dir}")
+        else:
+            print("[OK] All matched mods are already up to date.")
+        return 0
+
+    try:
+        res = sync_selected_mods(
+            pending,
+            preset,
+            target_dir,
+            config,
+            layout=layout,
+            skip_ultrawide=skip_ultrawide,
+            on_log=lambda msg: print(f"  {msg}"),
+        )
+    except ModSyncError as exc:
+        print(f"[MOD SYNC ERROR] {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        f"[OK] Synced {len(res.synced_games)} game(s), skipped {len(res.skipped_games)}, "
+        f"failed {len(res.failed_games)} -> {res.destination_dir}"
+    )
+    return 1 if res.failed_games else 0
 
 
 def run_gui(
@@ -988,6 +1108,17 @@ def main(argv: list[str] | None = None) -> int:
             inner_patch_entry=args.patch_entry,
             output_dir=args.output,
             ignore_checksum=args.ignore_checksum,
+        )
+    if command == "sync-mods":
+        return run_sync_mods(
+            config,
+            system_id=args.system,
+            repo=args.repo,
+            dest_dir=args.dest,
+            layout=args.layout,
+            skip_ultrawide=args.skip_ultrawide,
+            force=args.force,
+            dry_run=args.dry_run,
         )
 
     parser.print_help()

@@ -209,11 +209,25 @@ class GuiAndSettingsTests(unittest.TestCase):
                 # Default launch (`auto_watch=None`) must start Paused unless enabled in Settings
                 win = VolundrMainWindow(cfg, auto_watch=None)
                 try:
-                    self.assertEqual(win._tabs.count(), 4)
+                    self.assertEqual(win._tabs.count(), 5)
                     self.assertEqual(win._edit_library_root.text(), str(lib_dir))
                     self.assertFalse(win._watching)
                     self.assertFalse(win._chk_auto_watch.isChecked())
                     self.assertEqual(win._status_indicator.text(), "Paused")
+
+                    # Verify Mod Sync tab defaults to Switch + `_mods` and persists options
+                    mt = win._mod_sync_tab
+                    self.assertTrue(mt._edit_dest.text().endswith("_mods"))
+                    self.assertEqual(mt._edit_repo.text(), "Fl4sh9174/Switch-Emulator-Ultrawide-FPS-Mods")
+                    self.assertFalse(mt._chk_skip_ultrawide.isChecked())
+                    mt._chk_skip_ultrawide.setChecked(True)
+                    self.assertTrue(
+                        VolundrMainWindow._read_bool_setting(isolated_settings, "mod_sync/skip_ultrawide", False)
+                    )
+                    mt._combo_system.setCurrentIndex(1)  # Nintendo 3DS
+                    self.assertEqual(mt._edit_repo.text(), "Reshiban/60FPS-AR-CHEATS-3DS")
+                    self.assertIn("3ds", mt._edit_dest.text().lower())
+                    mt._combo_system.setCurrentIndex(0)  # Back to Switch
 
                     # Verify ROM Patcher tab constructs cleanly, toggles destination & (Patched) option
                     self.assertTrue(win._patcher_tab._radio_forge.isChecked())

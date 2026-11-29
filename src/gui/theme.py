@@ -173,6 +173,19 @@ QTableWidget {
     selection-color: #ffffff;
 }
 
+QTableWidget::indicator {
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    border: 1px solid #4d5b78;
+    background-color: #10141c;
+}
+
+QTableWidget::indicator:checked {
+    background-color: #2563eb;
+    border-color: #3b82f6;
+}
+
 QHeaderView::section {
     background-color: #1d2330;
     color: #b7c2d9;
