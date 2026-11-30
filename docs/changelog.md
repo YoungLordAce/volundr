@@ -3,6 +3,11 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [Unreleased]
+
+### Changed
+- **Forged Status & Logs:** Updated GUI status badges, desktop notifications, CLI output, and Live Event Log messages from `ROUTED` / `Routed` to **`FORGED`** / **`Forged`** to match Völundr's Automatic ROM Forge theme.
+
 ## [0.4.1] - 2026-11-30
 
 ### Added

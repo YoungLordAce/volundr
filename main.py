@@ -517,7 +517,7 @@ def _render_routing_outcome(outcome: RoutingOutcome) -> None:
         for ki in outcome.keys_installed:
             lines.append(f"  [bold green]🔑 Key/License Installed:[/bold green] {rich_escape(ki)}")
         for rf in outcome.routed_files:
-            lines.append(f"  [bold green]✔ Routed:[/bold green] {rich_escape(str(rf))}")
+            lines.append(f"  [bold green]✔ Forged:[/bold green] {rich_escape(str(rf))}")
         for sf in outcome.superseded_files:
             lines.append(f"  [bold cyan]↻ Replaced on NAS:[/bold cyan] {rich_escape(str(sf))}")
         for m3u in outcome.m3u_playlists:
@@ -539,7 +539,7 @@ def _render_routing_outcome(outcome: RoutingOutcome) -> None:
     for ki in outcome.keys_installed:
         print(f"  [KEY/TSV]     {ki}")
     for rf in outcome.routed_files:
-        print(f"  [ROUTED]      {rf}")
+        print(f"  [FORGED]      {rf}")
     for sf in outcome.superseded_files:
         print(f"  [REPLACED]    {sf}")
     for m3u in outcome.m3u_playlists:

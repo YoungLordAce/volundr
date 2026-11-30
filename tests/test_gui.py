@@ -286,7 +286,7 @@ class GuiAndSettingsTests(unittest.TestCase):
                     )
                     win._on_outcome_received(outcome)
                     self.assertEqual(win._results_table.rowCount(), 1)
-                    self.assertEqual(win._results_table.item(0, 2).text(), "ROUTED")
+                    self.assertEqual(win._results_table.item(0, 2).text(), "FORGED")
 
                     action_outcome = RoutingOutcome(
                         source_path=root / "drop" / "Game (eShop).cia",

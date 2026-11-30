@@ -634,16 +634,16 @@ class VolundrMainWindow(QMainWindow):
             dest_names = ", ".join(str(p) for p in outcome.routed_files)
             if outcome.action_required and outcome.user_notices:
                 self._add_result_row(src_label, "ACTION NEEDED", outcome.user_notices[0], "#fbbf24")
-                self._append_log(f"✔ Routed {src_label} -> {dest_names}")
+                self._append_log(f"✔ Forged {src_label} -> {dest_names}")
                 for note in outcome.user_notices:
                     self._append_log(f"⚠ Action Needed: {note}")
                 self._notify("Völundr — Action Needed", f"{src_label}\n{outcome.user_notices[0]}", warning=True)
             else:
-                self._add_result_row(src_label, "ROUTED", dest_names, "#4ade80")
-                self._append_log(f"✔ Routed {src_label} -> {dest_names}")
+                self._add_result_row(src_label, "FORGED", dest_names, "#4ade80")
+                self._append_log(f"✔ Forged {src_label} -> {dest_names}")
                 for note in outcome.user_notices:
                     self._append_log(f"ℹ Tip: {note}")
-                self._notify("Völundr — ROM Ready", f"{outcome.routed_files[0].name}")
+                self._notify("Völundr — ROM Forged", f"{outcome.routed_files[0].name}")
         else:
             status_tag = "SKIPPED" if outcome.post_action_taken.startswith("skipped") else "DEFERRED"
             self._add_result_row(src_label, status_tag, outcome.post_action_taken, "#38bdf8")
