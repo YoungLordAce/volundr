@@ -6,7 +6,7 @@ Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATC
 ## [Unreleased]
 
 ### Changed
-- **Forged Status & Logs:** Updated GUI status badges, desktop notifications, CLI output, and Live Event Log messages from `ROUTED` / `Routed` to **`FORGED`** / **`Forged`** to match Völundr's Automatic ROM Forge theme.
+- **Forged Status & Color-Coded Event Log:** Updated GUI status badges, desktop notifications, CLI output, and Live Event Log messages from `ROUTED` / `Routed` to **`FORGED`** / **`Forged`**, color-coded Live Event Log lines (**blue** for `ℹ Tip:`, **amber** for `⚠ Action Needed` / `Quarantined`, **green** for `✔ Forged` / `🔑 Installed`, **red** for `✖ ERROR`), and added a helpful Vita3K install tip for updates/DLC routed to `psvita/_updates_dlc/`.
 
 ## [0.4.1] - 2026-11-30
 

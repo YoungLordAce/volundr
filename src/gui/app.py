@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import html
 import os
 from pathlib import Path
 import signal
@@ -590,7 +591,22 @@ class VolundrMainWindow(QMainWindow):
     # --------------------------------------------------------------------------
     def _append_log(self, message: str, ts: str | None = None) -> None:
         stamp = ts or _now_hms()
-        self._log_view.appendPlainText(f"[{stamp}] {message}")
+        stripped = message.lstrip()
+        if stripped.startswith("ℹ"):
+            color = "#7dd3fc"
+        elif stripped.startswith("⚠"):
+            color = "#fbbf24"
+        elif stripped.startswith("✖"):
+            color = "#f87171"
+        elif stripped.startswith(("✔", "🔑")):
+            color = "#4ade80"
+        else:
+            color = "#d6deee"
+        safe_msg = html.escape(message).replace("\n", "<br>")
+        self._log_view.appendHtml(
+            f"<span style='color:#7c879f;'>[{stamp}]</span> "
+            f"<span style='color:{color};'>{safe_msg}</span>"
+        )
 
     def _clear_log(self) -> None:
         self._log_view.clear()

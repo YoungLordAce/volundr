@@ -407,6 +407,11 @@ def _derive_user_notices(
                     "Vita3K reminder: Install the .zip once inside Vita3K (File -> Install .zip); "
                     "the .dpt shortcut lets Cocoon FE launch it afterward."
                 )
+            elif ext == ".zip" and vita_sub and parent_low == vita_sub:
+                _add(
+                    "Vita3K Update/DLC saved to _updates_dlc/ — install inside Vita3K "
+                    "(File -> Install .zip) after installing the base game .zip."
+                )
 
     return tuple(notices), action_required
 

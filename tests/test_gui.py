@@ -297,6 +297,12 @@ class GuiAndSettingsTests(unittest.TestCase):
                     )
                     win._on_outcome_received(action_outcome)
                     self.assertEqual(win._results_table.item(0, 2).text(), "ACTION NEEDED")
+                    win._append_log("ℹ Tip: Vita3K reminder <test> & verify")
+                    log_html = win._log_view.document().toHtml()
+                    self.assertIn("#7dd3fc", log_html)
+                    self.assertIn("#fbbf24", log_html)
+                    self.assertIn("#4ade80", log_html)
+                    self.assertIn("&lt;test&gt;", log_html)
 
                     # Verify KeysManagerDialog constructs with all 4 key/license slots
                     kdlg = KeysManagerDialog(cfg_file, platform_key=cfg.platform_key, parent=win)

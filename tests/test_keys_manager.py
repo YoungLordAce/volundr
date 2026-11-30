@@ -209,6 +209,15 @@ class KeysManagerTests(unittest.TestCase):
             self.assertTrue(guide.is_file())
             self.assertIn("NOT bad dumps", guide.read_text(encoding="utf-8"))
 
+            # Verify PS Vita `_updates_dlc` zip emits a friendly Vita3K Update/DLC tip
+            from src.router import _derive_user_notices
+            vita_upd_notices, vita_upd_act = _derive_user_notices(
+                [cfg.paths.library_root / "psvita" / "_updates_dlc" / "Unit 13 [Update v01.01].zip"],
+                cfg,
+            )
+            self.assertFalse(vita_upd_act)
+            self.assertTrue(any("_updates_dlc/" in n and "Vita3K" in n for n in vita_upd_notices))
+
             # 2. Drop `prod.keys` and `PSV_GAMES.tsv` straight into `drop/` -> auto-installed into `tools/`
             drop_prod = root / "drop" / "prod.keys"
             drop_prod.write_bytes(_SAMPLE_PROD_KEYS)
