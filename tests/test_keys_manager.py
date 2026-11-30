@@ -1,0 +1,234 @@
+"""Offline unit tests for Völundr's Key/TSV Manager, drop/ auto-install, and beginner notices."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+import zipfile
+
+from src.config_loader import load_config, save_basic_settings
+from src.keys_manager import (
+    CTR_AES_KEYS_RELPATH,
+    CTR_BOOT9_RELPATH,
+    CTR_SEEDDB_RELPATH,
+    PSVITA_TOOLS_RELDIR,
+    SWITCH_KEYS_RELPATH,
+    SWITCH_KEYS_TXT_RELPATH,
+    classify_key_or_tsv_file,
+    detect_emulator_keys,
+    get_key_slot_statuses,
+    import_key_files,
+    is_recognized_key_or_tsv_drop,
+)
+from src.router import ingest_target
+from src.watcher import scan_watch_dir_once
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+EXAMPLE_CONFIG = PROJECT_ROOT / "config.example.toml"
+
+_SAMPLE_PROD_KEYS = (
+    "master_key_00 = 00112233445566778899AABBCCDDEEFF\n"
+    "header_key = 00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF\n"
+).encode("utf-8")
+
+_SAMPLE_AES_KEYS = (
+    "slot0x2CX=00112233445566778899AABBCCDDEEFF\n"
+    "slot0x25KeyX=FFEEDDCCBBAA99887766554433221100\n"
+).encode("utf-8")
+
+_SAMPLE_PSV_TSV = (
+    "Title ID\tRegion\tName\tPKG direct link\tzRIF\tContent ID\n"
+    "PCSE00120\tUS\tPersona 4 Golden\thttp://example.invalid/p4g.pkg\tKO5ifR\tUP0005-PCSE00120_00-0000000000000000\n"
+).encode("utf-8")
+
+
+def _make_fake_seeddb(entry_count: int = 2) -> bytes:
+    header = struct.pack("<I12x", entry_count)
+    body = b"\x01" * (32 * entry_count)
+    return header + body
+
+
+def _make_encrypted_3ds_base_cia(title_id_hex: str = "0004000000194400") -> bytes:
+    """Build a minimal structurally valid CIA-encrypted Base Game `.cia` header + TMD."""
+    header_size = 0x2020
+    cert_size = 0x40
+    tik_size = 0x40
+    # TMD with RSA-2048 sig (0x00010004 -> sig block 0x140 bytes) + header (0xC4) + info (0x900) + 1 chunk (0x30)
+    tmd = bytearray(0x140 + 0xC4 + 0x900 + 0x30)
+    struct.pack_into(">I", tmd, 0, 0x00010004)
+    tid_bytes = bytes.fromhex(title_id_hex)
+    tmd[0x140 + 0x4C : 0x140 + 0x54] = tid_bytes
+    struct.pack_into(">H", tmd, 0x140 + 0x9E, 1)  # content_count = 1
+    chunk_off = 0x140 + 0xC4 + 0x900
+    struct.pack_into(">I", tmd, chunk_off + 0, 0)       # content_id
+    struct.pack_into(">H", tmd, chunk_off + 4, 0)       # cindex = 0
+    struct.pack_into(">H", tmd, chunk_off + 6, 0x0001)  # ctype = encrypted!
+    struct.pack_into(">Q", tmd, chunk_off + 8, 0x400)   # size
+
+    cia_hdr = bytearray(header_size)
+    struct.pack_into("<I", cia_hdr, 0x00, header_size)
+    struct.pack_into("<I", cia_hdr, 0x08, cert_size)
+    struct.pack_into("<I", cia_hdr, 0x0C, tik_size)
+    struct.pack_into("<I", cia_hdr, 0x10, len(tmd))
+    struct.pack_into("<Q", cia_hdr, 0x18, 0x400)
+
+    def _pad64(b: bytes) -> bytes:
+        rem = len(b) % 0x40
+        return b + (b"\x00" * ((0x40 - rem) % 0x40))
+
+    return (
+        _pad64(bytes(cia_hdr))
+        + _pad64(b"\x00" * cert_size)
+        + _pad64(b"\x00" * tik_size)
+        + _pad64(bytes(tmd))
+        + (b"\xAB" * 0x400)
+    )
+
+
+class KeysManagerTests(unittest.TestCase):
+    def _make_isolated_config(self, root: Path):
+        cfg_file = root / "config.toml"
+        cfg_file.write_text(EXAMPLE_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
+        lib_dir = root / "library"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        save_basic_settings(
+            cfg_file,
+            "windows" if os.name == "nt" else "linux",
+            watch_dir=str(root / "drop"),
+            library_root=str(lib_dir),
+            post_process_action="move",
+        )
+        return load_config(cfg_file)
+
+    def test_classify_import_zip_bundle_and_reject_invalid_and_zipslip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "downloads"
+            src_dir.mkdir()
+
+            prod = src_dir / "prod.keys"
+            prod.write_bytes(_SAMPLE_PROD_KEYS)
+            boot9 = src_dir / "boot9.bin"
+            boot9.write_bytes(b"\x55" * 65536)
+            seeddb = src_dir / "seeddb.bin"
+            seeddb.write_bytes(_make_fake_seeddb(3))
+            psv_tsv = src_dir / "PSV_GAMES.tsv"
+            psv_tsv.write_bytes(_SAMPLE_PSV_TSV)
+            junk_txt = src_dir / "keys.txt"
+            junk_txt.write_text("just a random shopping list\n", encoding="utf-8")
+
+            self.assertIsNotNone(classify_key_or_tsv_file(prod))
+            self.assertIsNotNone(classify_key_or_tsv_file(boot9))
+            self.assertIsNotNone(classify_key_or_tsv_file(seeddb))
+            self.assertIsNotNone(classify_key_or_tsv_file(psv_tsv))
+            self.assertIsNone(classify_key_or_tsv_file(junk_txt))
+
+            # Bundle aes_keys.txt + PSV_DLCS.tsv inside a .zip and import alongside loose files
+            bundle_zip = src_dir / "keys_bundle.zip"
+            with zipfile.ZipFile(bundle_zip, "w") as zf:
+                zf.writestr("3ds/aes_keys.txt", _SAMPLE_AES_KEYS)
+                zf.writestr("vita/PSV_DLCS.tsv", _SAMPLE_PSV_TSV)
+                zf.writestr("readme.txt", b"notes")
+
+            self.assertTrue(is_recognized_key_or_tsv_drop(bundle_zip))
+
+            res = import_key_files([prod, boot9, seeddb, psv_tsv, bundle_zip, junk_txt], root)
+            self.assertEqual(len(res.errors), 0)
+            self.assertEqual(len(res.skipped), 1)  # junk_txt skipped
+            self.assertEqual(len(res.imported), 6)
+
+            self.assertTrue((root / SWITCH_KEYS_RELPATH).is_file())
+            self.assertTrue((root / SWITCH_KEYS_TXT_RELPATH).is_file())  # auto-synced!
+            self.assertTrue((root / CTR_BOOT9_RELPATH).is_file())
+            self.assertTrue((root / CTR_AES_KEYS_RELPATH).is_file())
+            self.assertTrue((root / CTR_SEEDDB_RELPATH).is_file())
+            self.assertTrue((root / PSVITA_TOOLS_RELDIR / "PSV_GAMES.tsv").is_file())
+            self.assertTrue((root / PSVITA_TOOLS_RELDIR / "PSV_DLCS.tsv").is_file())
+
+            # Zip-Slip archive must be rejected cleanly
+            evil_zip = src_dir / "evil.zip"
+            with zipfile.ZipFile(evil_zip, "w") as zf:
+                zf.writestr("../../prod.keys", _SAMPLE_PROD_KEYS)
+            res_evil = import_key_files([evil_zip], root)
+            self.assertEqual(len(res_evil.imported), 0)
+            self.assertEqual(len(res_evil.errors), 1)
+
+    def test_detect_emulator_keys_from_mocked_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            eden_dir = root / "emu_eden" / "keys"
+            azahar_dir = root / "emu_azahar" / "sysdata"
+            eden_dir.mkdir(parents=True)
+            azahar_dir.mkdir(parents=True)
+
+            (eden_dir / "prod.keys").write_bytes(_SAMPLE_PROD_KEYS)
+            (azahar_dir / "aes_keys.txt").write_bytes(_SAMPLE_AES_KEYS)
+            (azahar_dir / "seeddb.bin").write_bytes(_make_fake_seeddb(1))
+
+            found = detect_emulator_keys(
+                root / "proj",
+                search_roots=[("Eden", eden_dir), ("Azahar", azahar_dir)],
+            )
+            self.assertEqual(len(found), 3)
+            self.assertEqual({d.emulator for d in found}, {"Eden", "Azahar"})
+
+            # After importing them, a repeat scan skips already-installed slots
+            import_key_files([d.classified.source_path for d in found], root / "proj")
+            found_again = detect_emulator_keys(
+                root / "proj",
+                search_roots=[("Eden", eden_dir), ("Azahar", azahar_dir)],
+            )
+            self.assertEqual(found_again, [])
+
+    def test_drop_auto_installs_keys_and_3ds_missing_keys_emits_action_needed_and_folder_guide(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._make_isolated_config(root)
+
+            # 1. Encrypted 3DS Base Game `.cia` WITHOUT 3DS keys -> `_cia_install/`, `action_required=True`,
+            #    plain-English "Not a bad dump!" notice, and `WHAT IS THIS FOLDER.txt` created
+            cia_path = root / "drop" / "Conveni Dream (USA) (eShop).cia"
+            cia_path.parent.mkdir(parents=True, exist_ok=True)
+            cia_path.write_bytes(_make_encrypted_3ds_base_cia("0004000000194400"))
+
+            # Force no 3DS keys in isolated config (even if host user has Azahar installed)
+            from dataclasses import replace as dc_replace
+            cfg_no_keys = dc_replace(
+                cfg,
+                binaries=dc_replace(cfg.binaries, ctr_keys=None, ctr_seeddb=None),
+            )
+            outcome = ingest_target(cia_path, cfg_no_keys, dry_run=False, keep_source=True)
+            self.assertTrue(outcome.action_required)
+            self.assertTrue(any("Not a bad dump!" in n for n in outcome.user_notices))
+            cia_install_dir = cfg.paths.library_root / "3ds" / "_cia_install"
+            self.assertTrue((cia_install_dir / "Conveni Dream (USA) (eShop).cia").is_file())
+            guide = cia_install_dir / "WHAT IS THIS FOLDER.txt"
+            self.assertTrue(guide.is_file())
+            self.assertIn("NOT bad dumps", guide.read_text(encoding="utf-8"))
+
+            # 2. Drop `prod.keys` and `PSV_GAMES.tsv` straight into `drop/` -> auto-installed into `tools/`
+            drop_prod = root / "drop" / "prod.keys"
+            drop_prod.write_bytes(_SAMPLE_PROD_KEYS)
+            drop_tsv = root / "drop" / "PSV_GAMES.tsv"
+            drop_tsv.write_bytes(_SAMPLE_PSV_TSV)
+            cia_path.unlink()
+
+            outcomes, errs = scan_watch_dir_once(cfg, dry_run=False, verify_stability=False)
+            self.assertEqual(errs, 0)
+            installed_all = [k for o in outcomes for k in o.keys_installed]
+            self.assertEqual(len(installed_all), 2)
+            self.assertTrue((root / SWITCH_KEYS_RELPATH).is_file())
+            self.assertTrue((root / SWITCH_KEYS_TXT_RELPATH).is_file())
+            self.assertTrue((root / PSVITA_TOOLS_RELDIR / "PSV_GAMES.tsv").is_file())
+
+            reloaded = load_config(cfg.config_path)
+            slots = {s.slot_id: s for s in get_key_slot_statuses(reloaded)}
+            self.assertTrue(slots["switch_keys"].installed)
+            self.assertTrue(slots["psvita_tsv"].installed)
+
+
+if __name__ == "__main__":
+    unittest.main()

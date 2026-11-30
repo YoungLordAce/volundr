@@ -49,7 +49,8 @@ from src.models import (
     PostProcessAction,
     RoutingOutcome,
 )
-from src.ctr_decrypt import can_decrypt_3ds
+from src.ctr_decrypt import can_decrypt_3ds, inspect_cia_header
+from src.keys_manager import import_key_files, is_recognized_key_or_tsv_drop
 from src.switch_bundler import (
     SwitchContentRole,
     classify_switch_title_id,
@@ -286,6 +287,130 @@ def update_m3u_playlist(
     return m3u_final
 
 
+_CIA_FOLDER_GUIDE = """\
+WHAT IS THIS FOLDER? (3ds/_cia_install)
+========================================
+Files in this folder are NOT bad dumps!
+
+A 3DS `.cia` file lands here for one of two reasons:
+  1. It is a 3DS Game Update or DLC (these must be installed inside Azahar
+     via File -> Install CIA — they are not launched directly).
+  2. It is a 3DS eShop Base Game `.cia` that could not be converted to `.cci`
+     yet because 3DS keys (`aes_keys.txt` or `boot9.bin`) — or `seeddb.bin` for
+     newer (9.6+) eShop games — were not found in Völundr's `tools/3ds/` folder.
+
+What to do:
+  - Option A (Play as `.cci` automatically): Open Völundr -> Tools & Keys ->
+    Import Keys & .tsv... (or drop your keys right into `drop/`), then drop the
+    `.cia` file into `drop/` again to convert it into a standalone `.cci`.
+  - Option B (Install directly): Open Azahar -> File -> Install CIA and pick
+    this `.cia` file.
+"""
+
+_VITA_ADDONS_GUIDE = """\
+WHAT IS THIS FOLDER? (psvita/_updates_dlc)
+==========================================
+Files in this folder are NOT bad dumps!
+
+This folder holds PlayStation Vita Game Updates, DLC packages, and license
+sidecars (`work.bin` / `.zrif`) so they stay separate from your main Vita game
+list.
+
+What to do:
+  - Install your main Vita game `.zip` inside Vita3K first (File -> Install .zip),
+    then install any Update/DLC `.zip` files from this folder inside Vita3K.
+  - If you see a raw `.pkg` file here without a `.zip`, import `PSV_GAMES.tsv` /
+    `PSV_UPDATES.tsv` / `PSV_DLCS.tsv` in Völundr -> Tools & Keys -> Import Keys
+    & .tsv... (or drop them into `drop/`).
+"""
+
+
+def _ensure_folder_guide(folder_path: Path, content: str) -> None:
+    """Atomically write `WHAT IS THIS FOLDER.txt` inside `folder_path` if absent."""
+    guide_file = folder_path / "WHAT IS THIS FOLDER.txt"
+    if guide_file.exists():
+        return
+    try:
+        folder_path.mkdir(parents=True, exist_ok=True)
+        tmp_file = folder_path / "~syncthing~WHAT IS THIS FOLDER.txt.tmp"
+        tmp_file.write_text(content, encoding="utf-8")
+        os.replace(tmp_file, guide_file)
+        _clear_windows_hidden_attribute(guide_file)
+    except OSError:
+        pass
+
+
+def _derive_user_notices(
+    routed_files: list[Path],
+    config: PipelineConfig,
+) -> tuple[tuple[str, ...], bool]:
+    """Build plain-English next-step tips & `action_required` flag for routed outputs."""
+    notices: list[str] = []
+    action_required = False
+
+    def _add(msg: str, *, needs_action: bool = False) -> None:
+        nonlocal action_required
+        if needs_action:
+            action_required = True
+        if msg not in notices:
+            notices.append(msg)
+
+    cia_sub = (config.conversion.cia_subdir or "").lower()
+    vita_sub = (config.conversion.vita_addons_subdir or "").lower()
+    sw_folder = config.systems["switch"].folder.lower() if "switch" in config.systems else "switch"
+    vita_folder = config.systems["psvita"].folder.lower() if "psvita" in config.systems else "psvita"
+    ctr_folder = config.systems["3ds"].folder.lower() if "3ds" in config.systems else "3ds"
+
+    for rf in routed_files:
+        ext = rf.suffix.lower()
+        parts_low = [p.lower() for p in rf.parts]
+        parent_low = rf.parent.name.lower()
+
+        # 1. 3DS `.cia` routed to `_cia_install/`
+        if ext == ".cia" and ctr_folder in parts_low and (not cia_sub or parent_low == cia_sub):
+            cia_info = inspect_cia_header(rf) if rf.is_file() else None
+            if cia_info is not None and cia_info.category in ("game", "demo"):
+                if config.binaries.ctr_keys is None:
+                    _add(
+                        "Not a bad dump! Couldn't convert 3DS eShop game to .cci because 3DS keys "
+                        "(aes_keys.txt / boot9.bin) aren't imported yet. Open Tools & Keys -> "
+                        "Import Keys & .tsv... (or drop them into drop/), or install this .cia inside Azahar.",
+                        needs_action=True,
+                    )
+                else:
+                    _add(
+                        "Not a bad dump! This newer 3DS eShop game needs seeddb.bin to convert to .cci. "
+                        "Import seeddb.bin in Tools & Keys -> Import Keys & .tsv... (or drop it into drop/), "
+                        "or install this .cia inside Azahar.",
+                        needs_action=True,
+                    )
+            else:
+                _add("3DS Update/DLC saved to _cia_install/ — install inside Azahar (File -> Install CIA).")
+
+        # 2. Switch ROM routed while `prod.keys` is missing
+        if sw_folder in parts_low and ext in (".nsp", ".xci", ".nsz", ".xcz") and config.binaries.squirrel_keys is None:
+            _add(
+                "Tip: Import prod.keys in Tools & Keys -> Import Keys & .tsv... (or drop it into drop/) "
+                "and drop Switch Base + Update + DLC together to merge into one .xci."
+            )
+
+        # 3. PS Vita `.pkg` missing license / pkg2zip OR Vita `.zip` ready to install in Vita3K
+        if vita_folder in parts_low:
+            if ext == ".pkg":
+                _add(
+                    "PS Vita .pkg couldn't convert to a Vita3K .zip (needs work.bin / PSV_GAMES.tsv and pkg2zip). "
+                    "Import PSV_GAMES.tsv in Tools & Keys -> Import Keys & .tsv... (or drop it into drop/).",
+                    needs_action=True,
+                )
+            elif ext == ".zip" and (not vita_sub or parent_low != vita_sub):
+                _add(
+                    "Vita3K reminder: Install the .zip once inside Vita3K (File -> Install .zip); "
+                    "the .dpt shortcut lets Cocoon FE launch it afterward."
+                )
+
+    return tuple(notices), action_required
+
+
 def route_converted_artifact(
     artifact: ConversionArtifact,
     library_root: Path,
@@ -331,6 +456,7 @@ def route_converted_artifact(
                 routed.append(target_dir / clean_name)
             else:
                 routed.append(atomic_copy_to_destination(out_file, target_dir, dest_name=clean_name))
+                _ensure_folder_guide(target_dir, _CIA_FOLDER_GUIDE)
             continue
 
         # 1b. Standalone PS Vita Updates (`gp`), DLC (`ac`), and license sidecars (`work.bin`/`.zrif`/`zrif.txt`) -> `psvita/_updates_dlc/`
@@ -351,6 +477,7 @@ def route_converted_artifact(
                 routed.append(target_dir / clean_name)
             else:
                 routed.append(atomic_copy_to_destination(out_file, target_dir, dest_name=clean_name))
+                _ensure_folder_guide(target_dir, _VITA_ADDONS_GUIDE)
             continue
 
         # 2. PlayStation Subchannel / LibCrypt sidecars -> `<system>/subchannels/<filename>`
@@ -922,6 +1049,7 @@ def _build_routing_outcome(
         deferred_notes=deferred_notes,
         skipped_notes=skipped_notes,
     )
+    notices, action_required = _derive_user_notices(routed_files, config)
     return RoutingOutcome(
         source_path=sources[0],
         routed_files=tuple(routed_files),
@@ -931,6 +1059,8 @@ def _build_routing_outcome(
         dry_run=dry_run,
         additional_sources=tuple(sources[1:]),
         superseded_files=unique_sup,
+        user_notices=notices,
+        action_required=action_required,
     )
 
 
@@ -1598,6 +1728,34 @@ def ingest_target(
     src = source_path.expanduser().resolve()
     if not src.exists():
         raise RoutingError(f"Source path does not exist: {src}")
+
+    # Auto-install recognized console keys / PS Vita `.tsv` license DBs dropped into `drop/`
+    if src.is_file() and is_recognized_key_or_tsv_drop(src):
+        if dry_run:
+            return RoutingOutcome(
+                source_path=src,
+                post_action_taken="dry-run (would auto-install key/license into tools/)",
+                dry_run=True,
+                keys_installed=(src.name,),
+                user_notices=(f"Recognized console key/license file `{src.name}` — would install into tools/.",),
+            )
+        imp = import_key_files([src], config.paths.project_root)
+        if imp.imported:
+            installed_labels = tuple(f"{it.label} -> {it.dest_path}" for it in imp.imported)
+            post_note = (
+                "kept source (--keep-source)"
+                if keep_source
+                else _finalize_source_item(src, config, had_quarantine=False)
+            )
+            return RoutingOutcome(
+                source_path=src,
+                post_action_taken=post_note,
+                dry_run=False,
+                keys_installed=installed_labels,
+                user_notices=(
+                    f"Auto-installed {len(imp.imported)} console key/license file(s) into tools/ — ready to use immediately!",
+                ),
+            )
 
     # Delegate Switch packages, Switch archives, and Switch folders to the family-aware bundler
     if "switch" in config.systems and probe_switch_source(src, config) is not None:

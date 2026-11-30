@@ -48,6 +48,7 @@ from src.config_loader import (
     save_basic_settings,
 )
 from src.gui.dialogs import AdvancedSettingsDialog, UpdateDialog
+from src.gui.keys_panel import KeysManagerDialog
 from src.gui.mod_sync_tab import ModSyncTab
 from src.gui.patcher_tab import PatcherTab
 from src.gui.setup_wizard import SetupWizardDialog
@@ -215,7 +216,7 @@ class VolundrMainWindow(QMainWindow):
         self._mod_sync_tab = ModSyncTab(self.config, settings=self._ui_settings, parent=self)
         self._mod_sync_tab.log_event.connect(self._append_log)
         self._tabs.addTab(self._mod_sync_tab, "Mod Sync")
-        self._tabs.addTab(self._build_doctor_tab(), "Doctor && Tools")
+        self._tabs.addTab(self._build_doctor_tab(), "Tools && Keys")
         self._tabs.addTab(self._build_settings_tab(), "Settings")
         body_layout.addWidget(self._tabs)
 
@@ -296,17 +297,24 @@ class VolundrMainWindow(QMainWindow):
         layout.setSpacing(10)
 
         top_bar = QHBoxLayout()
-        self._doctor_summary = QLabel("Running diagnostics...")
+        self._doctor_summary = QLabel("Checking tools, keys, and storage...")
         self._doctor_summary.setStyleSheet("color: #b7c2d9;")
         top_bar.addWidget(self._doctor_summary)
         top_bar.addStretch(1)
+
+        self._btn_import_keys = QPushButton("Import Keys && .tsv...")
+        self._btn_import_keys.setObjectName("PrimaryBtn")
+        self._btn_import_keys.setToolTip(
+            "Import Switch prod.keys, 3DS aes_keys.txt/boot9.bin/seeddb.bin, or PS Vita PSV_*.tsv files (or auto-detect from emulators)"
+        )
+        self._btn_import_keys.clicked.connect(self.open_keys_manager)
+        top_bar.addWidget(self._btn_import_keys)
 
         btn_open_tools = QPushButton("Open tools/ Folder")
         btn_open_tools.clicked.connect(self.open_tools_folder)
         top_bar.addWidget(btn_open_tools)
 
-        self._btn_refresh_doctor = QPushButton("Refresh Diagnostics")
-        self._btn_refresh_doctor.setObjectName("PrimaryBtn")
+        self._btn_refresh_doctor = QPushButton("Refresh Status")
         self._btn_refresh_doctor.clicked.connect(self.refresh_doctor)
         top_bar.addWidget(self._btn_refresh_doctor)
         layout.addLayout(top_bar)
@@ -606,16 +614,36 @@ class VolundrMainWindow(QMainWindow):
         if outcome.additional_sources:
             src_label = f"{src_label} (+{len(outcome.additional_sources)})"
 
-        if outcome.quarantined_files:
+        if outcome.keys_installed:
+            detail = ", ".join(outcome.keys_installed)
+            self._add_result_row(src_label, "KEYS INSTALLED", detail, "#4ade80")
+            self._append_log(f"🔑 Installed key/license from drop/: {detail}")
+            for note in outcome.user_notices:
+                self._append_log(f"ℹ {note}")
+            self._notify("Völundr — Keys Installed", f"{src_label} installed into tools/")
+            try:
+                self._reload_config_and_apply(f"Keys auto-installed at {_now_hms()} ✓")
+            except ConfigError:
+                self.refresh_doctor()
+        elif outcome.quarantined_files:
             detail = ", ".join(p.name for p in outcome.quarantined_files)
             self._add_result_row(src_label, "QUARANTINED", detail, "#fbbf24")
             self._append_log(f"⚠ Quarantined {src_label}: {detail}")
             self._notify("Völundr — Quarantined", f"{src_label}\n{detail}", warning=True)
         elif outcome.routed_files:
             dest_names = ", ".join(str(p) for p in outcome.routed_files)
-            self._add_result_row(src_label, "ROUTED", dest_names, "#4ade80")
-            self._append_log(f"✔ Routed {src_label} -> {dest_names}")
-            self._notify("Völundr — ROM Ready", f"{outcome.routed_files[0].name}")
+            if outcome.action_required and outcome.user_notices:
+                self._add_result_row(src_label, "ACTION NEEDED", outcome.user_notices[0], "#fbbf24")
+                self._append_log(f"✔ Routed {src_label} -> {dest_names}")
+                for note in outcome.user_notices:
+                    self._append_log(f"⚠ Action Needed: {note}")
+                self._notify("Völundr — Action Needed", f"{src_label}\n{outcome.user_notices[0]}", warning=True)
+            else:
+                self._add_result_row(src_label, "ROUTED", dest_names, "#4ade80")
+                self._append_log(f"✔ Routed {src_label} -> {dest_names}")
+                for note in outcome.user_notices:
+                    self._append_log(f"ℹ Tip: {note}")
+                self._notify("Völundr — ROM Ready", f"{outcome.routed_files[0].name}")
         else:
             status_tag = "SKIPPED" if outcome.post_action_taken.startswith("skipped") else "DEFERRED"
             self._add_result_row(src_label, status_tag, outcome.post_action_taken, "#38bdf8")
@@ -763,6 +791,26 @@ class VolundrMainWindow(QMainWindow):
                 self._reload_config_and_apply(f"Setup wizard completed at {_now_hms()} ✓")
             except ConfigError as exc:
                 QMessageBox.critical(self, "Configuration Error", str(exc))
+
+    def open_keys_manager(self) -> None:
+        dlg = KeysManagerDialog(
+            self.config.config_path,
+            platform_key=self.config.platform_key,
+            parent=self,
+        )
+        changed = False
+
+        def _mark_changed() -> None:
+            nonlocal changed
+            changed = True
+
+        dlg.keys_changed.connect(_mark_changed)
+        dlg.exec()
+        if changed:
+            try:
+                self._reload_config_and_apply(f"Console keys & licenses updated at {_now_hms()} ✓")
+            except ConfigError:
+                self.refresh_doctor()
 
     def maybe_show_first_run_wizard(self) -> None:
         """Open the Setup Wizard once on the user's very first GUI launch."""

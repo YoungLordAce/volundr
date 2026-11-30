@@ -53,10 +53,10 @@ Scan your existing **Nintendo Switch** and **Nintendo 3DS** library folders by T
 
 ![Völundr Desktop GUI — Mod Sync](assets/gui-mod-sync.png)
 
-### Doctor & Tools
-Run non-blocking read-only diagnostics on your Python dependencies, disk space, NAS write/atomic-rename permissions, external CLI tools, and console keys—with a one-click **Open `tools/` Folder** shortcut and live **Refresh Diagnostics**.
+### Tools & Keys
+Run non-blocking read-only status checks on your Python dependencies, disk space, NAS write/atomic-rename permissions, external CLI tools, and console keys—with a one-click **Import Keys & `.tsv`...** manager (supporting **Auto-Detect from Emulators**, drag-and-drop multi-file/`.zip` import, and a live 4-console readiness checklist), an **Open `tools/` Folder** shortcut, and live **Refresh Status**. You can also drop `prod.keys`, `aes_keys.txt`, `boot9.bin`, `seeddb.bin`, or `PSV_*.tsv` directly into `drop/` anytime and Völundr installs them automatically.
 
-![Völundr Desktop GUI — Doctor & Tools](assets/gui-doctor.png)
+![Völundr Desktop GUI — Tools & Keys](assets/gui-doctor.png)
 
 ### Settings & Advanced Settings
 Configure `watch_dir`, `library_root`, and `post_process_action` safely (preserving all comments and formatting in `config.toml`), customize desktop/tray behavior (default startup state is **Paused**, toggleable with *Start Auto Forge automatically when Völundr launches*), and open **Advanced Settings...** for stability polling, staging headroom, PS1 PBP compression, Switch merge format, 3DS `.cia` → `.cci`, and Wii U `.wua` options.

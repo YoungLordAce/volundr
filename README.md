@@ -12,7 +12,7 @@ Völundr identifies consoles via binary headers, converts games to their optimal
 ![Völundr Desktop GUI — Watch & Activity](docs/assets/gui-watch.png)
 
 <details>
-<summary><strong>More Screenshots (ROM Patcher, Mod Sync, Doctor & Tools, Settings, Setup Wizard, & CLI)</strong></summary>
+<summary><strong>More Screenshots (ROM Patcher, Mod Sync, Tools & Keys, Settings, Setup Wizard, & CLI)</strong></summary>
 
 #### ROM Patcher
 ![Völundr Desktop GUI — ROM Patcher](docs/assets/gui-patcher.png)
@@ -20,8 +20,8 @@ Völundr identifies consoles via binary headers, converts games to their optimal
 #### Multi-System Mod Sync
 ![Völundr Desktop GUI — Mod Sync](docs/assets/gui-mod-sync.png)
 
-#### Doctor & Tools
-![Völundr Desktop GUI — Doctor & Tools](docs/assets/gui-doctor.png)
+#### Tools & Keys
+![Völundr Desktop GUI — Tools & Keys](docs/assets/gui-doctor.png)
 
 #### Settings & System Tray
 ![Völundr Desktop GUI — Settings](docs/assets/gui-settings.png)

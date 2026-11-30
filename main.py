@@ -174,9 +174,9 @@ def collect_doctor_checks(config: PipelineConfig) -> list[tuple[str, str, str, s
         ("psxpackager (PS1 Multi-Disc)", config.binaries.psxpackager, "Required for multi-disc PS1 .pbp merging"),
         ("DolphinTool (GC/Wii)", config.binaries.dolphin_tool, "Required for .rvz conversion"),
         ("squirrel (Switch NSCB)", config.binaries.squirrel, "Required for Switch XCI merge / NSZ"),
-        ("Switch keys (prod.keys)", config.binaries.squirrel_keys, "Required for Switch — place prod.keys (or keys.txt) in tools/nscb/ztools/ or ~/.switch/prod.keys"),
-        ("3DS keys (aes_keys/boot9)", config.binaries.ctr_keys, "Optional: required to auto-decrypt encrypted .3ds/.cia ROMs"),
-        ("3DS seeddb (eShop 9.6+)", config.binaries.ctr_seeddb, "Optional: place seeddb.bin in tools/3ds/ for post-2015 SeedCrypto eShop .cia -> .cci conversion"),
+        ("Switch keys (prod.keys)", config.binaries.squirrel_keys, "Required for Switch merging — use Tools & Keys -> Import Keys & .tsv... (or drop prod.keys into drop/)"),
+        ("3DS keys (aes_keys/boot9)", config.binaries.ctr_keys, "Optional: decrypts .3ds and converts eShop .cia -> .cci — import via Tools & Keys -> Import Keys & .tsv..."),
+        ("3DS seeddb (eShop 9.6+)", config.binaries.ctr_seeddb, "Optional: unlocks newer (9.6+) eShop .cia -> .cci — import seeddb.bin via Tools & Keys -> Import Keys & .tsv..."),
         ("zarchive (Wii U .wua)", config.binaries.zarchive, "Optional: packs Wii U Loadiine folders into .wua"),
         ("cdecrypt (Wii U NUS)", config.binaries.cdecrypt, "Optional: required to decrypt encrypted Wii U WUP/NUS packages"),
         ("pkg2zip (PS Vita .pkg)", config.binaries.pkg2zip, "Optional: unpacks Sony .pkg + work.bin/zRIF into Vita3K .zip"),
@@ -514,6 +514,8 @@ def _render_routing_outcome(outcome: RoutingOutcome) -> None:
         else:
             lines = [f"{mode_tag}[bold cyan]Source:[/bold cyan] {rich_escape(str(outcome.source_path))}"]
 
+        for ki in outcome.keys_installed:
+            lines.append(f"  [bold green]🔑 Key/License Installed:[/bold green] {rich_escape(ki)}")
         for rf in outcome.routed_files:
             lines.append(f"  [bold green]✔ Routed:[/bold green] {rich_escape(str(rf))}")
         for sf in outcome.superseded_files:
@@ -522,8 +524,11 @@ def _render_routing_outcome(outcome: RoutingOutcome) -> None:
             lines.append(f"  [bold magenta]♫ Playlist (.m3u):[/bold magenta] {rich_escape(str(m3u))}")
         for qf in outcome.quarantined_files:
             lines.append(f"  [bold yellow]⚠ Quarantined:[/bold yellow] {rich_escape(str(qf))}")
+        for note in outcome.user_notices:
+            tag = "[bold yellow]ℹ Action Needed:[/bold yellow]" if outcome.action_required else "[bold cyan]ℹ Tip:[/bold cyan]"
+            lines.append(f"  {tag} {rich_escape(note)}")
         lines.append(f"  [dim]Post-Process:[/dim] {rich_escape(outcome.post_action_taken)}")
-        border = "yellow" if (outcome.quarantined_files or outcome.dry_run or is_deferred) else "green"
+        border = "yellow" if (outcome.quarantined_files or outcome.action_required or outcome.dry_run or is_deferred) else "green"
         console.print(Panel("\n".join(lines), border_style=border))
         return
 
@@ -531,6 +536,8 @@ def _render_routing_outcome(outcome: RoutingOutcome) -> None:
     print(f"=== {prefix}Processed: {outcome.source_path} ===")
     for sp in outcome.additional_sources:
         print(f"  [BUNDLE+]     {sp}")
+    for ki in outcome.keys_installed:
+        print(f"  [KEY/TSV]     {ki}")
     for rf in outcome.routed_files:
         print(f"  [ROUTED]      {rf}")
     for sf in outcome.superseded_files:
@@ -539,6 +546,8 @@ def _render_routing_outcome(outcome: RoutingOutcome) -> None:
         print(f"  [PLAYLIST]    {m3u}")
     for qf in outcome.quarantined_files:
         print(f"  [QUARANTINED] {qf}")
+    for note in outcome.user_notices:
+        print(f"  [NOTE]        {note}")
     print(f"  [CLEANUP]     {outcome.post_action_taken}")
 
 

@@ -168,6 +168,7 @@ class GuiAndSettingsTests(unittest.TestCase):
         from PySide6.QtWidgets import QApplication
         from src.gui.app import VolundrMainWindow
         from src.gui.dialogs import AdvancedSettingsDialog, UpdateDialog
+        from src.gui.keys_panel import KeysManagerDialog
         from src.gui.setup_wizard import SetupWizardDialog, detect_tool_install_status
         from src.gui.theme import build_app_icon
         from src.gui.updater import UpdateCheckResult
@@ -210,6 +211,7 @@ class GuiAndSettingsTests(unittest.TestCase):
                 win = VolundrMainWindow(cfg, auto_watch=None)
                 try:
                     self.assertEqual(win._tabs.count(), 5)
+                    self.assertEqual(win._tabs.tabText(3), "Tools && Keys")
                     self.assertEqual(win._edit_library_root.text(), str(lib_dir))
                     self.assertFalse(win._watching)
                     self.assertFalse(win._chk_auto_watch.isChecked())
@@ -285,6 +287,21 @@ class GuiAndSettingsTests(unittest.TestCase):
                     win._on_outcome_received(outcome)
                     self.assertEqual(win._results_table.rowCount(), 1)
                     self.assertEqual(win._results_table.item(0, 2).text(), "ROUTED")
+
+                    action_outcome = RoutingOutcome(
+                        source_path=root / "drop" / "Game (eShop).cia",
+                        routed_files=(lib_dir / "3ds" / "_cia_install" / "Game (eShop).cia",),
+                        post_action_taken="moved source",
+                        user_notices=("Not a bad dump! Add 3DS keys.",),
+                        action_required=True,
+                    )
+                    win._on_outcome_received(action_outcome)
+                    self.assertEqual(win._results_table.item(0, 2).text(), "ACTION NEEDED")
+
+                    # Verify KeysManagerDialog constructs with all 4 key/license slots
+                    kdlg = KeysManagerDialog(cfg_file, platform_key=cfg.platform_key, parent=win)
+                    self.assertEqual(len(kdlg.panel._slot_widgets), 4)
+                    kdlg.close()
 
                     # Verify doctor slot renders OK/WARN/FAIL rows cleanly
                     win._on_doctor_finished([

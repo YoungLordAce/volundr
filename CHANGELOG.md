@@ -3,6 +3,16 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [Unreleased]
+
+### Added
+- **Beginner-Friendly Console Keys & `.tsv` Importer (`src/keys_manager.py` & `src/gui/keys_panel.py`):** Added an interactive drag-and-drop key & license manager (embedded directly in **Setup Wizard Step 4** and opened via **Tools & Keys → Import Keys & `.tsv`...**) with **1-click Auto-Detect from Emulators** (Eden, Citron, Sudachi, Yuzu, Ryujinx, Azahar, Citra, Lime3DS), multi-file and `.zip` bundle import, automatic `prod.keys` → `keys.txt` syncing, and a live 4-slot readiness checklist covering Switch `prod.keys`, 3DS `aes_keys.txt`/`boot9.bin`, 3DS `seeddb.bin`, and PS Vita `PSV_*.tsv`.
+- **Automatic `drop/` Key & `.tsv` Installation:** Dropping `prod.keys`, `aes_keys.txt`, `boot9.bin`, `seeddb.bin`, `PSV_*.tsv`, or a key-only `.zip` directly into `drop/` now validates and installs them cleanly into `tools/` (and reloads config mid-batch so ROMs dropped alongside them benefit immediately) instead of quarantining them.
+- **Plain-English `Action Needed` Notices & Explorer Folder Guides:** Added friendly, zero-jargon next-step tips in `Forge & Activity` (replacing silent green `Routed` rows with amber **`Action Needed`** badges when a 3DS eShop `.cia` or PS Vita `.pkg` falls back due to missing keys/licenses, plus helpful Switch & Vita3K tips) and automatically writes a concise `WHAT IS THIS FOLDER.txt` guide inside `3ds/_cia_install/` and `psvita/_updates_dlc/`.
+
+### Changed
+- **Renamed `Doctor & Tools` Tab to `Tools & Keys`:** Simplified the desktop tab name and controls (`Import Keys & .tsv...`, `Refresh Status`) so first-time users can immediately find where console keys, `.tsv` files, and external tools are managed (CLI `python main.py doctor` remains unchanged).
+
 ## [0.4.0] - 2026-11-29
 
 ### Added

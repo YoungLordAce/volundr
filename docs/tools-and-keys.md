@@ -27,12 +27,15 @@ Völundr automatically resolves CLI tools from both your system `PATH` and the l
 
 ## User-Supplied Console Keys & Databases
 
-Everything inside `tools/` (except `tools/README.md`) is ignored by `.gitignore` and `.dockerignore`. Supply your own files dumped from hardware you own:
+Everything inside `tools/` (except `tools/README.md`) is ignored by `.gitignore` and `.dockerignore`. Supply your own files dumped from hardware you own.
+
+!!! tip "Easiest Way to Import Keys & `.tsv` Files"
+    In the Desktop GUI, open **Tools & Keys → Import Keys & `.tsv`...** (or Step 4 of the Setup Wizard) to **Auto-Detect from Emulators** (Eden, Citron, Sudachi, Yuzu, Ryujinx, Azahar, Citra, Lime3DS) in one click, drag-and-drop individual files or a `.zip` bundle—or simply drop `prod.keys`, `aes_keys.txt`, `boot9.bin`, `seeddb.bin`, or `PSV_*.tsv` right into your `drop/` folder and Völundr places them into `tools/` automatically.
 
 | System | Files | Where to Place Them | What It Enables |
 | :--- | :--- | :--- | :--- |
-| **Nintendo Switch** | `prod.keys` *(or `keys.txt`)* | `tools/nscb/ztools/` *(or `tools/nscb/`, `tools/switch/`, or `~/.switch/prod.keys`)* | Required by `squirrel` for Switch `.xci` merging & `.nsz` decompression. Völundr automatically copies `prod.keys` → `keys.txt` and refreshes it whenever `prod.keys` is updated. |
-| **Nintendo 3DS** | `aes_keys.txt` or `boot9.bin` | `tools/3ds/` *(also checks Azahar/Citra `sysdata/` folders)* | Auto-decrypts encrypted `.3ds` cartridge dumps to `.cci` for Azahar *(ZeroKey dumps decrypt automatically without external key files)*. |
+| **Nintendo Switch** | `prod.keys` *(or `keys.txt`)* | `tools/nscb/ztools/` *(or `tools/nscb/`, `tools/switch/`, or `~/.switch/prod.keys`)* | Required by `squirrel` for Switch `.xci` merging & `.nsz` decompression. Drop Base + Update + DLC together into `drop/` to bundle into one `.xci`. Völundr automatically copies `prod.keys` → `keys.txt`. |
+| **Nintendo 3DS** | `aes_keys.txt` or `boot9.bin` *(+ optional `seeddb.bin`)* | `tools/3ds/` *(also checks Azahar/Citra `sysdata/` folders)* | Auto-decrypts encrypted `.3ds` cartridge dumps and converts eShop Base Game `.cia` files to `.cci` for Azahar *(add `seeddb.bin` for newer 9.6+ SeedCrypto eShop games)*. |
 | **PlayStation Vita** | `PSV_GAMES.tsv`, `PSV_DLCS.tsv`, `PSV_UPDATES.tsv` | `tools/psvita/` | Optional automatic `zRIF` lookup, `work.bin` license injection into Vita3K `.zip` archives, and official game title normalization. |
 
 ---

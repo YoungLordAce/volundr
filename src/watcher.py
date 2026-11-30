@@ -23,7 +23,7 @@ from src.archive_handler import (
     acquire_staging_lock,
     is_staging_lock_held,
 )
-from src.config_loader import ensure_local_directories
+from src.config_loader import ConfigError, ensure_local_directories, load_config
 from src.constants import (
     IGNORED_FILENAMES,
     IGNORED_SIDECAR_EXTENSIONS,
@@ -42,6 +42,7 @@ from src.identifier import (
     parse_gdi_tracks,
     sanitize_rom_stem,
 )
+from src.keys_manager import is_recognized_key_or_tsv_drop
 from src.models import PipelineConfig, RoutingOutcome
 from src.router import (
     RoutingError,
@@ -410,7 +411,7 @@ def _collect_candidates_in_dir(
             continue
 
         if entry.is_file():
-            if entry.suffix.lower() not in VALID_TARGET_EXTENSIONS:
+            if entry.suffix.lower() not in VALID_TARGET_EXTENSIONS and not is_recognized_key_or_tsv_drop(entry):
                 continue
             owner_desc = find_claiming_descriptor_in_dir(entry, scan_dir)
             if owner_desc is not None:
@@ -586,7 +587,7 @@ class PipelineWatcher:
             owner = find_claiming_descriptor_in_dir(resolved, parent_dir)
             if owner is not None:
                 resolved = owner
-            elif resolved.suffix.lower() not in VALID_TARGET_EXTENSIONS:
+            elif resolved.suffix.lower() not in VALID_TARGET_EXTENSIONS and not is_recognized_key_or_tsv_drop(resolved):
                 return
 
         needs_recheck = False
@@ -1057,6 +1058,15 @@ class PipelineWatcher:
                 else:
                     self._log(f"Processing job: {existing[0].name}")
                 outcome = execute_ingestion_batch(batch_kind, existing, self.config, dry_run=False)
+                if outcome.keys_installed:
+                    try:
+                        self.config = load_config(
+                            self.config.config_path,
+                            platform_override=self.config.platform_key,
+                        )
+                        self._log("Reloaded configuration after auto-installing console keys/licenses.")
+                    except ConfigError:
+                        pass
                 with self._lock:
                     self._retry_counts.pop(batch, None)
                     self._retry_schedule.pop(batch, None)
@@ -1199,17 +1209,31 @@ def scan_watch_dir_once(
                 continue
         stable_candidates.append(cand)
 
-    batches = group_ingestion_batches(stable_candidates, config)
+    # Process dropped key/license files first so ROMs dropped alongside them immediately benefit
+    key_candidates = [c for c in stable_candidates if c.is_file() and is_recognized_key_or_tsv_drop(c)]
+    rom_candidates = [c for c in stable_candidates if c not in key_candidates]
+
+    batches: list[tuple[str, list[Path]]] = [("single", [kp]) for kp in key_candidates]
+    batches.extend(group_ingestion_batches(rom_candidates, config))
     seq_queue: queue.Queue[tuple[str, list[Path]]] = queue.Queue()
     for b_kind, batch in batches:
         seq_queue.put((b_kind, batch))
 
+    active_config = config
     outcomes: list[RoutingOutcome] = []
     errors = 0
     while not seq_queue.empty():
         b_kind, batch = seq_queue.get()
         try:
-            out = execute_ingestion_batch(b_kind, batch, config, dry_run=dry_run)
+            out = execute_ingestion_batch(b_kind, batch, active_config, dry_run=dry_run)
+            if out.keys_installed and not dry_run:
+                try:
+                    active_config = load_config(
+                        active_config.config_path,
+                        platform_override=active_config.platform_key,
+                    )
+                except ConfigError:
+                    pass
             outcomes.append(out)
             if on_outcome:
                 on_outcome(out)

@@ -41,6 +41,7 @@ from src.config_loader import (
     load_config,
     save_basic_settings,
 )
+from src.gui.keys_panel import KeysImportPanel
 from src.models import PostProcessAction
 from src.runner import clear_module_cache, has_module
 
@@ -217,8 +218,8 @@ class SetupWizardDialog(QDialog):
         self._signals.setup_finished.connect(self._on_setup_finished)
 
         self.setWindowTitle("Völundr — Guided Setup Wizard")
-        self.resize(680, 540)
-        self.setMinimumSize(600, 480)
+        self.resize(740, 620)
+        self.setMinimumSize(660, 540)
         self.setModal(True)
 
         self._build_ui()
@@ -478,7 +479,7 @@ class SetupWizardDialog(QDialog):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(10)
 
         self._lbl_finish_title = QLabel("Setup Complete ✓")
         self._lbl_finish_title.setStyleSheet("font-size: 16px; font-weight: 700; color: #4ade80;")
@@ -489,36 +490,23 @@ class SetupWizardDialog(QDialog):
         self._lbl_finish_summary.setStyleSheet("color: #cbd5eb;")
         layout.addWidget(self._lbl_finish_summary)
 
-        keys_card = QLabel(
-            "<div style='line-height: 155%;'>"
-            "<b style='color: #f4f7ff;'>User-Supplied Console Keys Reminder</b><br><br>"
-            "Völundr <b>never</b> downloads copyrighted console keys or license databases. "
-            "If you process encrypted titles for these systems, copy your own legally dumped files to:<br>"
-            f"• <b>Nintendo Switch:</b> {_code('tools/nscb/ztools/prod.keys')} "
-            f"(or {_code('~/.switch/prod.keys')} — auto-synced to {_code('keys.txt')})<br>"
-            f"• <b>Nintendo 3DS:</b> {_code('tools/3ds/aes_keys.txt')} or {_code('tools/3ds/boot9.bin')}<br>"
-            f"• <b>PlayStation Vita:</b> {_code('tools/psvita/PSV_GAMES.tsv')} (optional)"
-            "</div>"
+        self._keys_panel = KeysImportPanel(
+            self.config_path,
+            platform_key=self.platform_key,
+            parent=self,
         )
-        keys_card.setObjectName("InfoStrip")
-        keys_card.setWordWrap(True)
-        layout.addWidget(keys_card)
+        layout.addWidget(self._keys_panel, stretch=1)
 
-        btn_row = QHBoxLayout()
-        btn_tools = QPushButton("Open tools/ Folder")
-        btn_tools.clicked.connect(self._open_tools_folder)
-        btn_row.addWidget(btn_tools)
-        btn_row.addStretch(1)
-        layout.addLayout(btn_row)
-
-        note = QLabel(
-            "Click <b>Finish</b> to reload your configuration and refresh the Doctor & Tools tab. "
-            "You can reopen this wizard anytime from <b>Settings → Run Setup Wizard...</b>."
+        tips = QLabel(
+            "<b>Quick Tips:</b> Drop Switch Base + Update + DLC into "
+            f"{_code('drop/')} <b>together</b> to auto-merge into one {_code('.xci')} • "
+            f"For PS Vita, install the forged {_code('.zip')} inside Vita3K once before launching "
+            f"the {_code('.dpt')} shortcut • Reopen this wizard anytime in <b>Settings</b> or import "
+            "keys later in <b>Tools &amp; Keys</b>."
         )
-        note.setWordWrap(True)
-        note.setStyleSheet("color: #9aa5be;")
-        layout.addWidget(note)
-        layout.addStretch(1)
+        tips.setWordWrap(True)
+        tips.setStyleSheet("color: #9aa5be; font-size: 12px;")
+        layout.addWidget(tips)
         return page
 
     # --------------------------------------------------------------------------
@@ -779,7 +767,7 @@ class SetupWizardDialog(QDialog):
         self._progress_bar.setRange(0, 100)
         self._progress_bar.setValue(100 if ok else 0)
         self._lbl_progress.setText(
-            "Setup finished! Click Next to review the console keys reminder."
+            "Setup finished! Click Next to import optional console keys & .tsv files."
             if ok
             else "Setup finished with warnings/errors — review the log above."
         )
@@ -790,4 +778,5 @@ class SetupWizardDialog(QDialog):
             else "font-size: 16px; font-weight: 700; color: #fbbf24;"
         )
         self._lbl_finish_summary.setText(summary)
+        self._keys_panel.refresh_statuses()
         self._refresh_step_ui()

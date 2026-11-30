@@ -130,6 +130,9 @@ class RoutingOutcome:
     dry_run: bool = False
     additional_sources: tuple[Path, ...] = ()
     superseded_files: tuple[Path, ...] = ()
+    user_notices: tuple[str, ...] = ()
+    action_required: bool = False
+    keys_installed: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
