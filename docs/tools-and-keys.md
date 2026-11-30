@@ -32,6 +32,8 @@ Everything inside `tools/` (except `tools/README.md`) is ignored by `.gitignore`
 !!! tip "Easiest Way to Import Keys & `.tsv` Files"
     In the Desktop GUI, open **Tools & Keys → Import Keys & `.tsv`...** (or Step 4 of the Setup Wizard) to **Auto-Detect from Emulators** (Eden, Citron, Sudachi, Yuzu, Ryujinx, Azahar, Citra, Lime3DS) in one click, drag-and-drop individual files or a `.zip` bundle—or simply drop `prod.keys`, `aes_keys.txt`, `boot9.bin`, `seeddb.bin`, or `PSV_*.tsv` right into your `drop/` folder and Völundr places them into `tools/` automatically.
 
+![Völundr Console Keys & .tsv Importer](assets/gui-keys.png)
+
 | System | Files | Where to Place Them | What It Enables |
 | :--- | :--- | :--- | :--- |
 | **Nintendo Switch** | `prod.keys` *(or `keys.txt`)* | `tools/nscb/ztools/` *(or `tools/nscb/`, `tools/switch/`, or `~/.switch/prod.keys`)* | Required by `squirrel` for Switch `.xci` merging & `.nsz` decompression. Drop Base + Update + DLC together into `drop/` to bundle into one `.xci`. Völundr automatically copies `prod.keys` → `keys.txt`. |
@@ -60,15 +62,18 @@ tools/
 │       └── prod.keys           # User-supplied Switch keys (`prod.keys` or `keys.txt` — auto-synced)
 ├── 3ds/
 │   ├── aes_keys.txt            # User-supplied 3DS keys (or boot9.bin)
-│   └── boot9.bin
+│   ├── boot9.bin
+│   └── seeddb.bin              # Optional: 9.6+ SeedCrypto eShop .cia -> .cci support
 ├── wiiu/
 │   ├── zarchive.exe            # Windows (`zarchive` on Linux; pre-installed in Docker)
 │   └── cdecrypt.exe            # Optional: Windows (`cdecrypt` on Linux; pre-installed in Docker)
-└── psvita/
-    ├── pkg2zip.exe             # Optional: Windows (`pkg2zip` on Linux; pre-installed in Docker)
-    ├── PSV_GAMES.tsv           # Optional: user-supplied Vita license/title DB
-    ├── PSV_DLCS.tsv
-    └── PSV_UPDATES.tsv
+├── psvita/
+│   ├── pkg2zip.exe             # Optional: Windows (`pkg2zip` on Linux; pre-installed in Docker)
+│   ├── PSV_GAMES.tsv           # Optional: user-supplied Vita license/title DB
+│   ├── PSV_DLCS.tsv
+│   └── PSV_UPDATES.tsv
+└── xdelta3/
+    └── xdelta3.exe             # Optional: ROM Patcher .xdelta / .vcdiff support (Linux: `xdelta3` on PATH)
 ```
 
 Run `python main.py doctor` after placing tools to confirm Völundr detects everything cleanly.

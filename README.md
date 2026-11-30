@@ -9,10 +9,10 @@ Völundr identifies consoles via binary headers, converts games to their optimal
 
 **Full Documentation:** [younglordace.github.io/volundr](https://younglordace.github.io/volundr/)
 
-![Völundr Desktop GUI — Watch & Activity](docs/assets/gui-watch.png)
+![Völundr Desktop GUI — Forge & Activity](docs/assets/gui-watch.png)
 
 <details>
-<summary><strong>More Screenshots (ROM Patcher, Mod Sync, Tools & Keys, Settings, Setup Wizard, & CLI)</strong></summary>
+<summary><strong>More Screenshots (ROM Patcher, Mod Sync, Tools & Keys, Console Keys Importer, Settings, Setup Wizard, & CLI)</strong></summary>
 
 #### ROM Patcher
 ![Völundr Desktop GUI — ROM Patcher](docs/assets/gui-patcher.png)
@@ -22,6 +22,9 @@ Völundr identifies consoles via binary headers, converts games to their optimal
 
 #### Tools & Keys
 ![Völundr Desktop GUI — Tools & Keys](docs/assets/gui-doctor.png)
+
+#### Console Keys & `.tsv` Importer
+![Völundr Desktop GUI — Console Keys Importer](docs/assets/gui-keys.png)
 
 #### Settings & System Tray
 ![Völundr Desktop GUI — Settings](docs/assets/gui-settings.png)
@@ -47,8 +50,8 @@ Requires **Python 3.11+** ([python.org](https://www.python.org/downloads/) — o
    ```
    *(Cloning with Git lets you use the built-in one-click **Check for Updates** button later.)*
 2. **Double-click `Start Volundr.bat`** inside the `volundr` folder.
-   - On first launch, it automatically sets up `.venv` and installs all Python + GUI dependencies.
-   - The **Setup Wizard** opens automatically to pick your ROM library folder and download the official external CLI tools for the consoles you want.
+   - On first launch, it automatically sets up `.venv`, installs all Python + GUI dependencies, and creates a branded **`Volundr.lnk`** shortcut (with Völundr's shield icon and zero CMD flash).
+   - The **Setup Wizard** opens automatically to pick your ROM library folder, download the official external CLI tools for the consoles you want, import optional console keys, and optionally add **Desktop & Start Menu** shortcuts *(also available anytime via **Settings → Create Desktop Shortcut**)*.
 3. Click **Auto Forge** (or **Forge Now**) and drop ROMs into `./drop`!
 
 ### Linux / macOS
@@ -66,7 +69,7 @@ python3 -m venv .venv
 
 ## Optional User-Supplied Console Keys
 
-The Setup Wizard downloads free upstream CLI tools (`7z`, `chdman`, `PSXPackager`, `DolphinTool`, `NSC_Builder`, `ZArchive`, `CDecrypt`, `pkg2zip`), but Völundr **never** downloads copyrighted keys or license databases. If you ingest these systems, place your own legally dumped files into `./tools/` *(click **Open `tools/` Folder** in the Doctor tab)*:
+The Setup Wizard downloads free upstream CLI tools (`7z`, `chdman`, `PSXPackager`, `DolphinTool`, `NSC_Builder`, `ZArchive`, `CDecrypt`, `pkg2zip`, `xdelta3`), but Völundr **never** downloads copyrighted keys or license databases. If you ingest these systems, import your own legally dumped files using **Tools & Keys → Import Keys & `.tsv`...** *(1-click **Auto-Detect from Emulators** for Eden, Citron, Sudachi, Yuzu, Ryujinx, Azahar, Citra, and Lime3DS, or drag-and-drop files / `.zip` bundles)* — or simply drop them straight into `./drop/` and Völundr places them into `./tools/` automatically:
 
 | System | Files | Where to Place Them | What It Enables |
 | :--- | :--- | :--- | :--- |
@@ -98,6 +101,7 @@ python setup_volundr.py          # Interactive setup (add --dry-run to preview)
 | `python main.py watch` | Continuously monitor `./drop` and ingest dropped ROMs automatically |
 | `python main.py scan [--dry-run]` | One-shot pass over everything currently in `./drop` |
 | `python main.py patch <rom> <patch> [--output <dir>]` | Apply a ROM patch (`.ips`/`.bps`/`.ups`/`.ppf`/`.xdelta`) and forge to library (or save to folder) |
+| `python main.py sync-mods [system] [--repo <slug>] [--dry-run]` | Sync Switch or 3DS community GitHub mod packs for games owned in your library |
 | `python main.py inspect <path...>` | Read-only preview showing detected system and planned action |
 | `python main.py process <path...> [--dry-run]` | Ingest specific file(s) or folder(s) directly |
 | `python main.py doctor` | Check Python deps, external tools, disk space, and `library_root` write access |

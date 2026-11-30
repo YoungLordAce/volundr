@@ -2,16 +2,16 @@
 
 Völundr includes an optional native **PySide6 (Qt 6)** desktop application and system tray controller for Windows and Linux. Because `PySide6` is kept in a separate `requirements-gui.txt` file and lazy-loaded only when launching the UI, headless servers and Docker images stay completely lean.
 
-![Völundr Desktop GUI — Watch & Activity](assets/gui-watch.png)
+![Völundr Desktop GUI — Forge & Activity](assets/gui-watch.png)
 
 ---
 
 ## Installing & Launching
 
 ### Windows (One-Click Launcher — Easiest)
-Double-click **`Start Volundr.bat`** in your `volundr` folder. On first run it automatically creates `.venv`, installs `requirements.txt` + `requirements-gui.txt`, and launches Völundr windowless (with the built-in **Setup Wizard** guiding you through folders and external tools).
+Double-click **`Start Volundr.bat`** in your `volundr` folder. On first run it automatically creates `.venv`, installs `requirements.txt` + `requirements-gui.txt`, creates a branded **`Volundr.lnk`** shortcut using `docs/assets/volundr.ico`, and launches Völundr windowless (with the built-in **Setup Wizard** guiding you through folders, external tools, console keys, and optional **Desktop & Start Menu** shortcuts).
 
-*(If you already set up `.venv`, you can also launch directly via `volundr_gui.pyw` or `.\.venv\Scripts\python.exe main.py gui`.)*
+*(You can also create or refresh Desktop, Start Menu, and local shortcuts anytime via **Settings → Setup & Maintenance → Create Desktop Shortcut**, or launch directly via `volundr_gui.pyw` / `.\.venv\Scripts\python.exe main.py gui`.)*
 
 ### Linux / macOS
 ```bash
@@ -34,7 +34,7 @@ Double-click **`Start Volundr.bat`** in your `volundr` folder. On first run it a
 ### Forge & Activity
 - **Live Glowing Status Indicator:** Shows **Auto-Forging** (green), **Forging...** (blue), **Paused** (amber), or **Error** (red).
 - **Quick Controls:** Toggle **Auto Forge / Pause Forge**, trigger a one-shot **Forge Now**, or open your **Drop** and **Library** folders directly in Explorer/Files.
-- **Recent Activity & Live Event Log:** Track every routed, skipped, deferred, or quarantined item alongside a real-time dark console log.
+- **Recent Activity & Color-Coded Live Event Log:** Track every **FORGED**, **ACTION NEEDED**, **SKIPPED**, **DEFERRED**, or **QUARANTINED** item alongside a real-time dark console log with color-coded lines (**green** for `✔ Forged` / `🔑 Installed`, **blue** for `ℹ Tip:`, **amber** for `⚠ Action Needed` / `Quarantined`, **red** for `✖ ERROR`).
 - **System Tray:** Closing the window optionally minimizes Völundr to the system tray (with a live green/amber status dot on the tray icon, desktop notifications, and a right-click quick menu).
 
 ### ROM Patcher
@@ -58,13 +58,15 @@ Run non-blocking read-only status checks on your Python dependencies, disk space
 
 ![Völundr Desktop GUI — Tools & Keys](assets/gui-doctor.png)
 
+![Völundr Desktop GUI — Console Keys Importer](assets/gui-keys.png)
+
 ### Settings & Advanced Settings
-Configure `watch_dir`, `library_root`, and `post_process_action` safely (preserving all comments and formatting in `config.toml`), customize desktop/tray behavior (default startup state is **Paused**, toggleable with *Start Auto Forge automatically when Völundr launches*), and open **Advanced Settings...** for stability polling, staging headroom, PS1 PBP compression, Switch merge format, 3DS `.cia` → `.cci`, and Wii U `.wua` options.
+Configure `watch_dir`, `library_root`, and `post_process_action` safely (preserving all comments and formatting in `config.toml`), customize desktop/tray behavior (default startup state is **Paused**, toggleable with *Start Auto Forge automatically when Völundr launches*), create branded Windows Desktop & Start Menu shortcuts (**Create Desktop Shortcut**), and open **Advanced Settings...** for stability polling, staging headroom, PS1 PBP compression, Switch merge format, 3DS `.cia` → `.cci`, and Wii U `.wua` options.
 
 ![Völundr Desktop GUI — Settings](assets/gui-settings.png)
 
 ### Guided Setup Wizard
-Opens automatically on first launch (or whenever `config.toml` is missing) and can be reopened anytime from **Settings → Setup & Maintenance → Run Setup Wizard...**. It auto-detects which external CLI tools and Python dependencies are missing or partial, downloads official upstream releases via `setup_volundr.py` with live log streaming, and refreshes Doctor & Tools automatically when finished.
+Opens automatically on first launch (or whenever `config.toml` is missing) and can be reopened anytime from **Settings → Setup & Maintenance → Run Setup Wizard...**. It auto-detects which external CLI tools and Python dependencies are missing or partial (dynamically switching **Run Setup** to **Next** when nothing needs installing), downloads official upstream releases via `setup_volundr.py` with live log streaming, embeds the **Console Keys & `.tsv` Importer** plus a Windows Desktop & Start Menu shortcut option on Step 4, and refreshes **Tools & Keys** automatically when finished.
 
 ![Völundr Desktop GUI — Setup Wizard](assets/gui-wizard.png)
 

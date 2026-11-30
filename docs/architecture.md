@@ -12,8 +12,13 @@
 | `src/ctr_decrypt.py` | Pure-Python streaming 3DS NCSD/NCCH AES-CTR decryptor and `inspect_3ds_header()` (`NoCrypto` vs `ZeroKey` vs keyslot `0x2C`/`0x25`/`0x18`/`0x1B`) |
 | `src/switch_bundler.py` | Horizon OS TitleID (`16-hex`) family grouping, PFS0 `.tik` inspection, duplicate/older update detection, explicit `[BASE]` / add-on tag classification, and library Base donor discovery backed by bounded `@lru_cache(maxsize=4096)` |
 | `src/converter.py` | Unified `ConversionStrategy` registry (`CONVERSION_STRATEGIES`) driving live conversion, `--dry-run` prediction, `inspect` planning, Switch `prod.keys` → `keys.txt` sync, CUE healing, and PSX `.sbi` sidecar staging |
-| `src/router.py` | Syncthing-safe atomic file & directory transfers (`~syncthing~<name>.tmp` → byte verification → `os.replace()`), POSIX `.m3u` generation, quarantine routing, and batch orchestration |
+| `src/router.py` | Syncthing-safe atomic file & directory transfers (`~syncthing~<name>.tmp` → byte verification → `os.replace()`), POSIX `.m3u` generation, `WHAT IS THIS FOLDER.txt` folder guides, quarantine routing, and batch orchestration |
 | `src/watcher.py` | Watchdog event listener, Win32 `CreateFileW(dwShareMode=0)` / POSIX `flock` lock verifier, ROMarr platform-bucket expansion, multi-disc & Switch family coalescing, and sequential worker queue |
+| `src/keys_manager.py` | Console key & PS Vita `.tsv` validation, `.zip` bundle extraction, 1-click emulator auto-detection (Eden/Citron/Sudachi/Yuzu/Ryujinx/Azahar/Citra/Lime3DS), and `drop/` auto-install integration |
+| `src/patcher.py` | Pure-Python non-destructive IPS/IPS32, BPS, UPS, and streaming PPF (v1–v3) ROM patcher with CRC32 verification, SNES copier header detection, optional `xdelta3`, and archive/library `.chd`/`.rvz` round-tripping |
+| `src/mod_sync.py` | Switch & 3DS library Title ID scanner, `ETag`-cached GitHub Tree API index, SHA manifest diffing, recursive mod archive extraction, `exefs/` normalization, and non-16:9 / ultrawide mod filtering |
+| `src/shortcuts.py` | Windows branded `Volundr.lnk` shortcut creator (`docs/assets/volundr.ico`) with OneDrive-aware Desktop and Start Menu folder resolution |
+| `src/gui/` | Isolated PySide6 (Qt 6) desktop UI (`app.py`, `patcher_tab.py`, `mod_sync_tab.py`, `keys_panel.py`, `setup_wizard.py`, `dialogs.py`, `updater.py`, `theme.py`) — lazy-imported only for `main.py gui` |
 
 ---
 

@@ -10,8 +10,8 @@ Requires **Python 3.11+**.
    git clone https://github.com/YoungLordAce/volundr.git
    ```
 2. **Double-click `Start Volundr.bat`** inside the `volundr` folder.
-   - Automatically creates `.venv` and installs all Python & GUI dependencies on first run.
-   - Launches Völundr's built-in **Setup Wizard** to choose your ROM library folder and install external CLI tools automatically.
+   - Automatically creates `.venv`, installs all Python & GUI dependencies on first run, and creates a branded **`Volundr.lnk`** shortcut (with Völundr's shield icon and zero CMD flash).
+   - Launches Völundr's built-in **Setup Wizard** to choose your ROM library folder, install external CLI tools, import optional console keys, and optionally create **Desktop & Start Menu** shortcuts.
 3. Click **Auto Forge** (or **Forge Now**) and drop ROMs into `./drop`!
 
 ### Linux / macOS
@@ -107,6 +107,8 @@ If you prefer setting up each piece by hand:
 | `python main.py process <path...> [--dry-run] [--keep-source]` | Extract, convert, and route specific file(s) or folder(s) |
 | `python main.py scan [--dry-run] [--no-wait]` | One-shot sequential pass over everything currently sitting in `./drop` |
 | `python main.py watch [--no-backlog]` | Continuous daemon monitoring `./drop` for newly dropped downloads/archives |
+| `python main.py patch <rom> <patch> [--output <dir>]` | Apply a ROM patch (`.ips`/`.bps`/`.ups`/`.ppf`/`.xdelta`) non-destructively and forge into your library (or save to a folder) |
+| `python main.py sync-mods [system] [--repo <slug>] [--dry-run]` | Sync Switch or 3DS community GitHub mod packs for games owned in your library |
 
 ### Example `doctor` Output
 

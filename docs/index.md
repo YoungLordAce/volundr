@@ -10,7 +10,7 @@ Völundr is a cross-platform Python 3.11+ automated ROM ingestion pipeline for *
 
 ## Key Highlights
 
-- **Native Desktop GUI & System Tray (Optional):** Dark-themed PySide6 interface with a live Watch & Activity feed, built-in graphical **Setup Wizard**, **Doctor & Tools** diagnostics, **Advanced Settings**, system tray controls, and one-click GitHub updates—while keeping the CLI & Docker images completely headless.
+- **Native Desktop GUI & System Tray (Optional):** Dark-themed PySide6 interface featuring **Forge & Activity** (with color-coded live logs & plain-English tips), a built-in **ROM Patcher** (IPS/BPS/UPS/PPF/xdelta3), multi-system **Mod Sync** (Switch & 3DS GitHub mod packs), **Tools & Keys** (with 1-click **Auto-Detect from Emulators** & drag-and-drop key importer), graphical **Setup Wizard**, branded Windows **Desktop & Start Menu shortcuts**, **Advanced Settings**, system tray controls, and one-click GitHub updates—while keeping the CLI & Docker images completely headless.
 - **Zero-Extraction Arcade Detection:** Peeks inside `.zip`/`.7z`/`.rar` in memory and sorts arcade sets untouched into `cps1`, `cps2`, `cps3`, `neogeo`, or `fbneo`.
 - **Binary Header & ISO9660 Sniffing:** Inspects magic bytes, `SYSTEM.CNF`, `PSP_GAME`, Wii U `meta.xml`, PS Vita `param.sfo`, and 3DS `NCSD`/`NCCH` encryption flags instead of trusting messy filenames.
 - **Optimal Per-Console Formats:**
