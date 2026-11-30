@@ -92,6 +92,11 @@ class KeySlotStatus:
     detail: str
     benefit: str
     file_filter: str
+    state: str = "missing"      # "ready" | "partial" | "optional" | "missing"
+    badge_text: str = "Missing"
+
+
+PSVITA_CORE_TSVS: tuple[str, ...] = ("PSV_GAMES.tsv", "PSV_UPDATES.tsv", "PSV_DLCS.tsv")
 
 
 # ------------------------------------------------------------------------------
@@ -488,6 +493,28 @@ def get_key_slot_statuses(config: PipelineConfig) -> tuple[KeySlotStatus, ...]:
     seed_path = config.binaries.ctr_seeddb
     vita_dir = root / PSVITA_TOOLS_RELDIR
     tsv_files = sorted(vita_dir.glob("*.tsv")) if vita_dir.is_dir() else []
+    tsv_lower_map = {p.name.lower(): p.name for p in tsv_files}
+
+    found_core = [tsv_lower_map[name.lower()] for name in PSVITA_CORE_TSVS if name.lower() in tsv_lower_map]
+    missing_core = [name for name in PSVITA_CORE_TSVS if name.lower() not in tsv_lower_map]
+
+    if len(found_core) == len(PSVITA_CORE_TSVS):
+        vita_state = "ready"
+        vita_badge = "Ready ✓"
+        vita_detail = f"All 3 core TSVs ({', '.join(found_core)})"
+        vita_installed = True
+    elif found_core or tsv_files:
+        vita_state = "partial"
+        vita_badge = f"Partial ({len(found_core)}/3)" if found_core else "Partial"
+        present_names = ", ".join(p.name for p in tsv_files)
+        miss_note = f" — missing {', '.join(missing_core)}" if missing_core else ""
+        vita_detail = f"Found {present_names}{miss_note}"
+        vita_installed = True
+    else:
+        vita_state = "optional"
+        vita_badge = "Optional"
+        vita_detail = "Not imported yet"
+        vita_installed = False
 
     return (
         KeySlotStatus(
@@ -498,6 +525,8 @@ def get_key_slot_statuses(config: PipelineConfig) -> tuple[KeySlotStatus, ...]:
             detail=f"Ready ({sw_path.name})" if sw_path else "Not imported yet",
             benefit="Merges Base Game + Updates + DLC into one clean .xci when dropped together.",
             file_filter="Switch Keys (prod.keys keys.txt *.zip);;All Files (*)",
+            state="ready" if sw_path is not None else "missing",
+            badge_text="Ready ✓" if sw_path is not None else "Missing",
         ),
         KeySlotStatus(
             slot_id=KEY_KIND_CTR_KEYS,
@@ -505,8 +534,10 @@ def get_key_slot_statuses(config: PipelineConfig) -> tuple[KeySlotStatus, ...]:
             file_hint="aes_keys.txt or boot9.bin",
             installed=ctr_path is not None,
             detail=f"Ready ({ctr_path.name})" if ctr_path else "Not imported yet",
-            benefit="Decrypts encrypted .3ds games & converts eShop .cia games to playable .cci.",
+            benefit="Only needed for encrypted .3ds & eShop .cia games (decrypted .3ds/.cci work without keys).",
             file_filter="3DS Keys (aes_keys.txt boot9.bin *.zip);;All Files (*)",
+            state="ready" if ctr_path is not None else "optional",
+            badge_text="Ready ✓" if ctr_path is not None else "Optional",
         ),
         KeySlotStatus(
             slot_id=KEY_KIND_CTR_SEEDDB,
@@ -514,16 +545,20 @@ def get_key_slot_statuses(config: PipelineConfig) -> tuple[KeySlotStatus, ...]:
             file_hint="seeddb.bin",
             installed=seed_path is not None,
             detail=f"Ready ({seed_path.name})" if seed_path else "Not imported yet",
-            benefit="Unlocks 9.6+ SeedCrypto eShop .cia games so they convert to .cci cleanly.",
+            benefit="Only needed for newer (9.6+) encrypted eShop .cia games to convert to .cci.",
             file_filter="3DS SeedDB (seeddb.bin *.zip);;All Files (*)",
+            state="ready" if seed_path is not None else "optional",
+            badge_text="Ready ✓" if seed_path is not None else "Optional",
         ),
         KeySlotStatus(
             slot_id=KEY_KIND_PSVITA_TSV,
             console="PlayStation Vita",
-            file_hint="PSV_GAMES.tsv (+ UPDATES / DLCS)",
-            installed=bool(tsv_files),
-            detail=f"Ready ({', '.join(p.name for p in tsv_files)})" if tsv_files else "Not imported yet",
-            benefit="Auto-generates zRIF/work.bin licenses to convert .pkg into Vita3K .zip.",
+            file_hint="PSV_GAMES / UPDATES / DLCS .tsv",
+            installed=vita_installed,
+            detail=vita_detail,
+            benefit="Only needed for raw .pkg files without work.bin (.vpk & NoNpDrm .zip work without .tsv).",
             file_filter="PS Vita License DB (*.tsv *.zip);;All Files (*)",
+            state=vita_state,
+            badge_text=vita_badge,
         ),
     )

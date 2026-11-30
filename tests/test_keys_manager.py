@@ -227,7 +227,18 @@ class KeysManagerTests(unittest.TestCase):
             reloaded = load_config(cfg.config_path)
             slots = {s.slot_id: s for s in get_key_slot_statuses(reloaded)}
             self.assertTrue(slots["switch_keys"].installed)
-            self.assertTrue(slots["psvita_tsv"].installed)
+            self.assertEqual(slots["switch_keys"].state, "ready")
+            self.assertEqual(slots["ctr_seeddb"].state, "optional")
+            # Only 1 of 3 core PSV TSVs present -> Partial (1/3) instead of Ready ✓
+            self.assertEqual(slots["psvita_tsv"].state, "partial")
+            self.assertEqual(slots["psvita_tsv"].badge_text, "Partial (1/3)")
+
+            # Adding PSV_UPDATES.tsv + PSV_DLCS.tsv transitions PS Vita slot to Ready ✓
+            (root / PSVITA_TOOLS_RELDIR / "PSV_UPDATES.tsv").write_bytes(_SAMPLE_PSV_TSV)
+            (root / PSVITA_TOOLS_RELDIR / "PSV_DLCS.tsv").write_bytes(_SAMPLE_PSV_TSV)
+            slots_full = {s.slot_id: s for s in get_key_slot_statuses(reloaded)}
+            self.assertEqual(slots_full["psvita_tsv"].state, "ready")
+            self.assertEqual(slots_full["psvita_tsv"].badge_text, "Ready ✓")
 
 
 if __name__ == "__main__":

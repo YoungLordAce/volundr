@@ -128,6 +128,11 @@ class KeysImportPanel(QWidget):
 
         btn_row.addStretch(1)
 
+        btn_help = QPushButton("What are these?")
+        btn_help.setToolTip("Plain-English guide on when each key or .tsv file is needed")
+        btn_help.clicked.connect(self._show_keys_help)
+        btn_row.addWidget(btn_help)
+
         btn_open_tools = QPushButton("Open tools/ Folder")
         btn_open_tools.clicked.connect(self._open_tools_folder)
         btn_row.addWidget(btn_open_tools)
@@ -183,12 +188,22 @@ class KeysImportPanel(QWidget):
             row.setContentsMargins(10, 8, 10, 8)
             row.setSpacing(10)
 
-            badge = QLabel("Ready ✓" if st.installed else "Missing")
+            badge = QLabel(st.badge_text)
             badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            badge.setFixedWidth(74)
-            if st.installed:
+            badge.setFixedWidth(92)
+            if st.state == "ready":
                 badge.setStyleSheet(
                     "background-color: #153224; color: #4ade80; border: 1px solid #1f5c3d; "
+                    "border-radius: 4px; padding: 3px 6px; font-weight: 600; font-size: 11px;"
+                )
+            elif st.state == "partial":
+                badge.setStyleSheet(
+                    "background-color: #172a46; color: #60a5fa; border: 1px solid #254a7c; "
+                    "border-radius: 4px; padding: 3px 6px; font-weight: 600; font-size: 11px;"
+                )
+            elif st.state == "optional":
+                badge.setStyleSheet(
+                    "background-color: #1d2332; color: #9aa5be; border: 1px solid #323c54; "
                     "border-radius: 4px; padding: 3px 6px; font-weight: 600; font-size: 11px;"
                 )
             else:
@@ -290,6 +305,22 @@ class KeysImportPanel(QWidget):
                 "• PS Vita: PSV_GAMES.tsv, PSV_UPDATES.tsv, PSV_DLCS.tsv\n"
                 "• Or a .zip containing any of the above.",
             )
+
+    def _show_keys_help(self) -> None:
+        QMessageBox.information(
+            self,
+            "About Console Keys & License .tsv Files",
+            "Most cartridge & disc systems (SNES, GBA, NDS, PS1, PS2, PSP, GameCube, Wii) "
+            "need ZERO keys and work immediately.\n\n"
+            "• Nintendo Switch (prod.keys): Dumped from your Switch via Lockpick_RCM. "
+            "If you already run Eden/Ryujinx/Yuzu on this PC, click 'Auto-Detect from Emulators'.\n\n"
+            "• Nintendo 3DS (aes_keys.txt / boot9.bin / seeddb.bin): Dumped from your 3DS via "
+            "GodMode9. Decrypted .3ds/.cci games work WITHOUT keys; keys are only needed for "
+            "encrypted dumps & eShop .cia games (seeddb.bin is only for newer 9.6+ eShop .cia games).\n\n"
+            "• PlayStation Vita (PSV_GAMES / UPDATES / DLCS .tsv): Only needed for raw .pkg files "
+            "that don't include a work.bin license. Standard .vpk and NoNpDrm .zip Vita dumps work "
+            "without any .tsv files.",
+        )
 
     def _open_tools_folder(self) -> None:
         tools_dir = self.project_root / "tools"

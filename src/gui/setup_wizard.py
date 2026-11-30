@@ -397,6 +397,7 @@ class SetupWizardDialog(QDialog):
         self._chk_python_deps = QCheckBox("Python Dependencies (requirements.txt)")
         self._chk_python_deps.setStyleSheet("font-weight: 600;")
         self._chk_python_deps.setChecked(bool(missing_py))
+        self._chk_python_deps.toggled.connect(self._refresh_step_ui)
         py_badge = QLabel(
             f"Missing: {', '.join(missing_py)}" if missing_py else "All installed"
         )
@@ -431,9 +432,10 @@ class SetupWizardDialog(QDialog):
         for tid, label, summary in setup_volundr.TOOL_GROUPS:
             state, detail = self._tool_status.get(tid, ("missing", "Missing"))
             row = QHBoxLayout()
-            chk = QCheckBox(label)
+            chk = QCheckBox(label.replace("&", "&&"))
             chk.setStyleSheet("font-weight: 600;")
             chk.setChecked(state != "installed")
+            chk.toggled.connect(self._refresh_step_ui)
             self._tool_checkboxes[tid] = chk
 
             badge = QLabel(detail)
@@ -572,6 +574,31 @@ class SetupWizardDialog(QDialog):
     # --------------------------------------------------------------------------
     # Navigation & Execution
     # --------------------------------------------------------------------------
+    def _has_install_work(self) -> bool:
+        """Return True if any Python dependency or CLI tool is checked for installation."""
+        return self._chk_python_deps.isChecked() or bool(self.selected_tool_ids())
+
+    def _save_config_only(self) -> None:
+        """Create/update `config.toml` and key placeholder directories without downloading tools."""
+        watch_val = self._edit_watch_dir.text().strip()
+        lib_val = self._edit_library_root.text().strip()
+        post_val = str(self._combo_post_action.currentData() or PostProcessAction.MOVE.value)
+
+        if not self.config_path.is_file():
+            example_path = self.config_path.with_name("config.example.toml")
+            if not example_path.is_file():
+                raise MissingConfigError(f"Missing template file: {example_path}")
+            self.config_path.write_text(example_path.read_text(encoding="utf-8"), encoding="utf-8")
+
+        save_basic_settings(
+            self.config_path,
+            self.platform_key,
+            watch_dir=watch_val or None,
+            library_root=lib_val or None,
+            post_process_action=post_val,
+        )
+        setup_volundr._ensure_key_placeholder_dirs(self.project_root, dry_run=False)
+
     def _refresh_step_ui(self) -> None:
         idx = self._stack.currentIndex()
         for i, lbl in enumerate(self._step_labels):
@@ -582,7 +609,7 @@ class SetupWizardDialog(QDialog):
             else:
                 lbl.setStyleSheet("color: #677188; font-weight: 600; font-size: 12px;")
 
-        self._btn_back.setVisible(idx > 0 and idx < 3)
+        self._btn_back.setVisible(idx > 0 and (idx < 3 or not self._setup_ran))
         self._btn_back.setEnabled(not self._running and idx > 0)
         self._btn_cancel.setEnabled(not self._running)
         self._btn_cancel.setVisible(idx < 3)
@@ -591,7 +618,7 @@ class SetupWizardDialog(QDialog):
             self._btn_next.setText("Next")
             self._btn_next.setEnabled(True)
         elif idx == 1:
-            self._btn_next.setText("Run Setup")
+            self._btn_next.setText("Run Setup" if self._has_install_work() else "Next")
             self._btn_next.setEnabled(True)
         elif idx == 2:
             self._btn_next.setText("Next")
@@ -604,7 +631,10 @@ class SetupWizardDialog(QDialog):
         if self._running:
             return
         idx = self._stack.currentIndex()
-        if idx > 0:
+        if idx == 3 and not self._setup_ran:
+            self._stack.setCurrentIndex(1)
+            self._refresh_step_ui()
+        elif idx > 0:
             self._stack.setCurrentIndex(idx - 1)
             self._refresh_step_ui()
 
@@ -626,8 +656,25 @@ class SetupWizardDialog(QDialog):
             self._stack.setCurrentIndex(1)
             self._refresh_step_ui()
         elif idx == 1:
-            self._stack.setCurrentIndex(2)
-            self._start_setup_worker()
+            if self._has_install_work():
+                self._stack.setCurrentIndex(2)
+                self._start_setup_worker()
+            else:
+                try:
+                    self._save_config_only()
+                except (ConfigError, MissingConfigError, OSError) as exc:
+                    QMessageBox.critical(self, "Configuration Error", str(exc))
+                    return
+                self._setup_ran = False
+                self._lbl_finish_title.setText("Configuration Saved ✓")
+                self._lbl_finish_title.setStyleSheet("font-size: 16px; font-weight: 700; color: #4ade80;")
+                self._lbl_finish_summary.setText(
+                    "Folders saved cleanly (no tool downloads selected). "
+                    "Review or import optional console keys below, then click Finish."
+                )
+                self._keys_panel.refresh_statuses()
+                self._stack.setCurrentIndex(3)
+                self._refresh_step_ui()
         elif idx == 2:
             self._stack.setCurrentIndex(3)
             self._refresh_step_ui()

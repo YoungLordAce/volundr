@@ -347,7 +347,16 @@ class GuiAndSettingsTests(unittest.TestCase):
                     wiz._go_next()
                     self.assertEqual(wiz._stack.currentIndex(), 1)
                     wiz._set_all_tool_checks(False)
+                    wiz._chk_python_deps.setChecked(False)
                     self.assertEqual(wiz.selected_tool_ids(), [])
+                    self.assertEqual(wiz._btn_next.text(), "Next")
+                    # Clicking Next with nothing selected skips Step 3 straight to Step 4
+                    wiz._go_next()
+                    self.assertEqual(wiz._stack.currentIndex(), 3)
+                    wiz._go_back()
+                    self.assertEqual(wiz._stack.currentIndex(), 1)
+                    wiz._set_all_tool_checks(True)
+                    self.assertEqual(wiz._btn_next.text(), "Run Setup")
                     wiz.close()
                 finally:
                     win._quitting = True
