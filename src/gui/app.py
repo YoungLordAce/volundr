@@ -57,6 +57,7 @@ from src.gui.theme import DARK_STYLESHEET, StatusIndicator, build_app_icon
 from src.gui.updater import UpdateCheckResult, check_for_updates
 from src.models import PipelineConfig, PostProcessAction, RoutingOutcome
 from src.runner import terminate_active_subprocesses
+from src.shortcuts import create_volundr_shortcuts
 from src.watcher import PipelineWatcher, scan_watch_dir_once
 
 MAX_LOG_BLOCKS = 2000
@@ -405,6 +406,15 @@ class VolundrMainWindow(QMainWindow):
         btn_open_cfg = QPushButton("Open config.toml")
         btn_open_cfg.clicked.connect(self._open_config_file)
         maint_row.addWidget(btn_open_cfg)
+
+        if sys.platform == "win32":
+            self._btn_create_shortcut = QPushButton("Create Desktop Shortcut")
+            self._btn_create_shortcut.setToolTip(
+                "Create branded Völundr shortcuts on your Desktop and Start Menu using docs/assets/volundr.ico"
+            )
+            self._btn_create_shortcut.clicked.connect(self._create_desktop_shortcuts)
+            maint_row.addWidget(self._btn_create_shortcut)
+
         maint_row.addStretch(1)
         layout.addWidget(maint_group)
 
@@ -924,6 +934,20 @@ class VolundrMainWindow(QMainWindow):
 
     def _open_config_file(self) -> None:
         self._open_local_path(self.config.config_path)
+
+    def _create_desktop_shortcuts(self) -> None:
+        try:
+            created = create_volundr_shortcuts(
+                self.config.paths.project_root,
+                desktop=True,
+                start_menu=True,
+                local_folder=True,
+            )
+            self._lbl_settings_status.setText(f"Created {len(created)} Völundr shortcut(s) ✓")
+            self._lbl_settings_status.setStyleSheet("color: #4ade80;")
+            self._append_log("✔ Created branded Windows shortcuts: " + ", ".join(str(p) for p in created))
+        except Exception as exc:
+            QMessageBox.warning(self, "Shortcut Creation Failed", str(exc))
 
     def _refresh_info_strip(self) -> None:
         self._info_strip.setText(

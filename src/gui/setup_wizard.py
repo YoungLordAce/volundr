@@ -44,6 +44,7 @@ from src.config_loader import (
 from src.gui.keys_panel import KeysImportPanel
 from src.models import PostProcessAction
 from src.runner import clear_module_cache, has_module
+from src.shortcuts import create_volundr_shortcuts
 
 
 def _code(text: str) -> str:
@@ -499,6 +500,13 @@ class SetupWizardDialog(QDialog):
         )
         layout.addWidget(self._keys_panel, stretch=1)
 
+        self._chk_create_shortcuts = QCheckBox(
+            "Create Desktop && Start Menu shortcuts (with Völundr icon)"
+        )
+        self._chk_create_shortcuts.setChecked(self.is_first_run and sys.platform == "win32")
+        self._chk_create_shortcuts.setVisible(sys.platform == "win32")
+        layout.addWidget(self._chk_create_shortcuts)
+
         tips = QLabel(
             "<b>Quick Tips:</b> Drop Switch Base + Update + DLC into "
             f"{_code('drop/')} <b>together</b> to auto-merge into one {_code('.xci')} • "
@@ -679,6 +687,20 @@ class SetupWizardDialog(QDialog):
             self._stack.setCurrentIndex(3)
             self._refresh_step_ui()
         else:
+            if sys.platform == "win32" and self._chk_create_shortcuts.isChecked():
+                try:
+                    create_volundr_shortcuts(
+                        self.project_root,
+                        desktop=True,
+                        start_menu=True,
+                        local_folder=True,
+                    )
+                except Exception as exc:
+                    QMessageBox.warning(
+                        self,
+                        "Shortcut Warning",
+                        f"Setup finished, but creating Windows shortcuts failed:\n{exc}",
+                    )
             self.accept()
 
     def _append_log(self, line: str) -> None:

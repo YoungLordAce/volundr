@@ -5,6 +5,9 @@ Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATC
 
 ## [Unreleased]
 
+### Added
+- **Branded Windows Shortcuts (`docs/assets/volundr.ico` & `src/shortcuts.py`):** Added a multi-resolution Windows icon (`16`–`256` px) and automatic branded `Volundr.lnk` shortcut creation (on first run of `Start Volundr.bat`, via a Desktop & Start Menu checkbox in Setup Wizard Step 4, and via **Settings → Create Desktop Shortcut**) for zero-CMD-flash launching with Völundr's shield icon.
+
 ### Changed
 - **Forged Status & Color-Coded Event Log:** Updated GUI status badges, desktop notifications, CLI output, and Live Event Log messages from `ROUTED` / `Routed` to **`FORGED`** / **`Forged`**, color-coded Live Event Log lines (**blue** for `ℹ Tip:`, **amber** for `⚠ Action Needed` / `Quarantined`, **green** for `✔ Forged` / `🔑 Installed`, **red** for `✖ ERROR`), and added a helpful Vita3K install tip for updates/DLC routed to `psvita/_updates_dlc/`.
 

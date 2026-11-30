@@ -97,6 +97,9 @@ if errorlevel 1 (
 )
 
 :launch
+if not exist "%~dp0Volundr.lnk" (
+    "%VENV_PY%" -c "from pathlib import Path; from src.shortcuts import create_volundr_shortcuts; create_volundr_shortcuts(Path('.'), desktop=False, start_menu=False, local_folder=True)" >nul 2>&1
+)
 if exist "%VENV_PYW%" (
     start "" "%VENV_PYW%" "%GUI_ENTRY%" %*
     exit /b 0

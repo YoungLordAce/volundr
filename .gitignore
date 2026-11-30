@@ -47,6 +47,7 @@ env/
 # Logs, OS & editor artifacts
 *.log
 *.tmp
+*.lnk
 .DS_Store
 Thumbs.db
 desktop.ini

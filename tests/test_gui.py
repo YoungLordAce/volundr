@@ -6,6 +6,7 @@ from contextlib import redirect_stderr
 import io
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -364,6 +365,12 @@ class GuiAndSettingsTests(unittest.TestCase):
                     wiz._set_all_tool_checks(True)
                     self.assertEqual(wiz._btn_next.text(), "Run Setup")
                     wiz.close()
+
+                    if sys.platform == "win32":
+                        from src.shortcuts import create_windows_shortcut
+                        test_lnk = create_windows_shortcut(PROJECT_ROOT, root / "Volundr.lnk")
+                        self.assertTrue(test_lnk.is_file())
+                        self.assertGreater(test_lnk.stat().st_size, 100)
                 finally:
                     win._quitting = True
                     win._shutdown_cleanup()
