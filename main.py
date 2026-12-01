@@ -18,6 +18,7 @@ from src.archive_handler import (
     StagingJobDir,
     inspect_archive,
     is_archive,
+    is_secondary_multipart_volume,
 )
 from src.config_loader import (
     ConfigError,
@@ -26,7 +27,8 @@ from src.config_loader import (
     load_config,
     try_mount_smb_if_needed,
 )
-from src.converter import ConversionError, describe_planned_action
+from src.constants import resolve_platform_hint_for_path
+from src.converter import ConversionError, describe_planned_action, effective_rom_stem
 from src.identifier import (
     TruncatedPreviewError,
     identify_directory,
@@ -42,7 +44,7 @@ from src.models import (
 )
 from src.router import (
     RoutingError,
-    _normalize_wiiu_root_titles,
+    _enrich_identified_naming,
     _stage_and_identify_archive,
     execute_ingestion_batch,
     group_ingestion_batches,
@@ -310,6 +312,9 @@ def _inspect_single_target(
 
     Returns `(archive_inspection_or_none, [(IdentificationResult, from_archive, archive_ext), ...])`.
     """
+    platform_hint = resolve_platform_hint_for_path(
+        target, config.paths.watch_dir, config.systems
+    )
     if is_archive(target):
         arc_info = inspect_archive(target, config)
         if arc_info.is_arcade:
@@ -330,6 +335,7 @@ def _inspect_single_target(
                 config,
                 dry_run=True,
                 job_dir=job_dir,
+                platform_hint=platform_hint,
             )
             rebound: list[tuple[IdentificationResult, bool, str]] = []
             for r in id_results:
@@ -351,33 +357,35 @@ def _inspect_single_target(
     if target.is_dir():
         items: list[tuple[IdentificationResult, bool, str]] = []
         # 1. Inspect loose files/descriptors/bundles inside directory
-        for r in _normalize_wiiu_root_titles(
+        for r in _enrich_identified_naming(
             identify_directory(
                 target,
                 chdman_bin=config.binaries.chdman,
                 project_root=config.paths.project_root,
+                platform_hint=platform_hint,
             ),
             target,
+            staging_root=target,
         ):
             items.append((r, False, ""))
-        # 2. Also inspect any archives nested inside the directory
-        for child_arc in sorted(p for p in target.rglob("*") if p.is_file() and is_archive(p)):
+        # 2. Also inspect any primary archives nested inside the directory
+        for child_arc in sorted(
+            p for p in target.rglob("*")
+            if p.is_file() and is_archive(p) and not is_secondary_multipart_volume(p)
+        ):
             _, sub_items = _inspect_single_target(child_arc, config)
             items.extend(sub_items)
         return None, items
 
     # Standalone file
-    return None, [
-        (
-            identify_single_file(
-                target,
-                chdman_bin=config.binaries.chdman,
-                project_root=config.paths.project_root,
-            ),
-            False,
-            "",
-        )
-    ]
+    single_res = identify_single_file(
+        target,
+        chdman_bin=config.binaries.chdman,
+        project_root=config.paths.project_root,
+        platform_hint=platform_hint,
+    )
+    enriched_single = _enrich_identified_naming([single_res], target)[0]
+    return None, [(enriched_single, False, "")]
 
 
 def run_inspect(targets: list[Path], config: PipelineConfig) -> int:
@@ -417,9 +425,7 @@ def run_inspect(targets: list[Path], config: PipelineConfig) -> int:
         psx_title_counts: dict[str, int] = {}
         for r_chk, _, _ in items:
             if r_chk.system_id == "psx":
-                p_chk = parse_multidisc_info(
-                    sanitize_rom_stem(r_chk.primary_file.stem, r_chk.companion_files)
-                )
+                p_chk = parse_multidisc_info(effective_rom_stem(r_chk))
                 if p_chk is not None:
                     k_chk = p_chk[0].lower()
                     psx_title_counts[k_chk] = psx_title_counts.get(k_chk, 0) + 1
@@ -457,9 +463,7 @@ def run_inspect(targets: list[Path], config: PipelineConfig) -> int:
                 comp_note = f" (+{len(res.companion_files)} companion files)" if res.companion_files else ""
                 peers = 1
                 if res.system_id == "psx":
-                    p_info = parse_multidisc_info(
-                        sanitize_rom_stem(res.primary_file.stem, res.companion_files)
-                    )
+                    p_info = parse_multidisc_info(effective_rom_stem(res))
                     if p_info is not None:
                         peers = psx_title_counts.get(p_info[0].lower(), 1)
                 action = _describe_planned_action(
@@ -478,9 +482,7 @@ def run_inspect(targets: list[Path], config: PipelineConfig) -> int:
             for res, from_arc, arc_ext in items:
                 peers = 1
                 if res.system_id == "psx":
-                    p_info = parse_multidisc_info(
-                        sanitize_rom_stem(res.primary_file.stem, res.companion_files)
-                    )
+                    p_info = parse_multidisc_info(effective_rom_stem(res))
                     if p_info is not None:
                         peers = psx_title_counts.get(p_info[0].lower(), 1)
                 action = _describe_planned_action(

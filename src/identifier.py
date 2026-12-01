@@ -16,7 +16,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 
-from src.archive_handler import is_archive
+from src.archive_handler import is_archive, is_secondary_multipart_volume
 from src.binary_headers import (
     BinaryHeaderMatch,
     CorruptDownload,
@@ -118,16 +118,50 @@ _CHD_META_FRAMES_RE = re.compile(r"\bFRAMES:(\d+)\b", re.IGNORECASE)
 _CHD_META_PREGAP_RE = re.compile(r"\bPREGAP:(\d+)\b", re.IGNORECASE)
 _CHD_META_PGTYPE_RE = re.compile(r"\bPGTYPE:(\S+)", re.IGNORECASE)
 
-# ROM-site domain watermarks, e.g. `(axekin.com)`, `[romsite.net]`, or leading `axekin.com Gear Solid`
+# ROM-site domain watermarks, e.g. `(axekin.com)`, `[romsfun.co]`, `- www.site.cc -`, `by ROMsHub`,
+# or leading `axekin.com Gear Solid`
+_PROMO_TLD_PATTERN = (
+    r"(?:com|net|org|co|cc|ru|gg|io|me|info|xyz|to|is|ws|pw|de|fr|es|it|nl|pl|br|uk|us|ca|jp|kr|cn|in|"
+    r"tv|vg|li|la|st|sh|rip|fun|games|roms|site|online|download|zone|club|land|world|top|pro|space|"
+    r"link|click|work|live)"
+)
 _PROMO_TAG_RE = re.compile(
-    r"[\s_]*[\(\[]\s*(?:www\.)?[a-z0-9\-]{3,}\.(?:com|net|org|gg|io|me|info|xyz|to|site|online|roms)\s*[\)\]]",
+    rf"[\s_]*[\(\[]\s*(?:https?://)?(?:www\.)?[a-z0-9\-]{{3,}}\.{_PROMO_TLD_PATTERN}\b[^\)\]]*[\)\]]",
     re.IGNORECASE,
 )
 _LEADING_DOMAIN_RE = re.compile(
-    r"^(?:www\.)?[a-z0-9\-]{3,}\.(?:com|net|org|gg|io|me|info|xyz|to)\b[\s_\-]*",
+    rf"^(?:https?://)?(?:www\.)?[a-z0-9\-]{{3,}}\.{_PROMO_TLD_PATTERN}\b(?:/[^\s]*)?[\s_\-]*",
+    re.IGNORECASE,
+)
+_TRAILING_DOMAIN_RE = re.compile(
+    rf"[\s_]*[-–—|_]+\s*(?:https?://)?(?:www\.)?[a-z0-9\-]{{3,}}\.{_PROMO_TLD_PATTERN}\b(?:/[^\s]*)?(?:[\s_]*[-–—|_]+)?\s*$",
+    re.IGNORECASE,
+)
+_TRAILING_BY_SITE_RE = re.compile(
+    rf"(?:[\s_]*[-–—|_]+[\s_]*|[\s_]+)by\s+"
+    rf"(?:(?:https?://)?(?:www\.)?[a-z0-9\-]{{3,}}\.{_PROMO_TLD_PATTERN}\b(?:/[^\s]*)?"
+    rf"|(?:romshub|romsfun|romspedia|romsmania|coolrom|coolroms|vimm(?:'s\s+lair)?|myrient|"
+    rf"cdromance|wowroms|emuparadise|retrostic|emulatorgames|romsgames|gamulator|hexrom|"
+    rf"edgeemu|romulation|nicoblog|ziperto|nsw2u|nxbrew|axekin)\b)\s*$",
+    re.IGNORECASE,
+)
+_STAGING_DIR_NAME_RE = re.compile(
+    r"^(?:job_|_inspect_|src_|_preview|patched$|\.staging$)",
     re.IGNORECASE,
 )
 _TAG_SPLIT_RE = re.compile(r"\s*[\(\[]")
+
+
+def _strip_promo_watermarks(text: str) -> str:
+    """Strip bracketed/parenthesized domain tags and trailing unbracketed site watermarks."""
+    cleaned = _PROMO_TAG_RE.sub("", text)
+    while True:
+        updated = _TRAILING_BY_SITE_RE.sub("", cleaned)
+        updated = _TRAILING_DOMAIN_RE.sub("", updated)
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return re.sub(r"\s{2,}", " ", cleaned).strip(" -_")
 
 
 def _split_title_and_tags(stem: str) -> tuple[str, str]:
@@ -142,11 +176,11 @@ def sanitize_rom_stem(raw_stem: str, companion_paths: tuple[Path, ...] = ()) -> 
     """
     Clean ROM-site promo watermarks and repair domain-clobbered `.cue` stems:
       - `'Gran Turismo (axekin.com)'` -> `'Gran Turismo'`
+      - `'Castlevania (romsfun.co) - www.site.cc -'` -> `'Castlevania'`
       - `'axekin.com Gear Solid (Europe) (Disc 1)'` + companion `'Metal Gear Solid (axekin.com) (Disc 1).bin'`
         -> `'Metal Gear Solid (Europe) (Disc 1)'`
     """
-    cleaned = _PROMO_TAG_RE.sub("", raw_stem)
-    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" -_")
+    cleaned = _strip_promo_watermarks(raw_stem)
 
     lead_match = _LEADING_DOMAIN_RE.match(cleaned)
     if lead_match:
@@ -155,12 +189,15 @@ def sanitize_rom_stem(raw_stem: str, companion_paths: tuple[Path, ...] = ()) -> 
 
         donor_candidates: list[str] = [c.stem for c in companion_paths]
         if companion_paths:
-            donor_candidates.append(companion_paths[0].parent.name)
+            parent_name = companion_paths[0].parent.name
+            if parent_name and not _STAGING_DIR_NAME_RE.match(parent_name):
+                donor_candidates.append(parent_name)
 
         reconstructed: str | None = None
         for raw_donor in donor_candidates:
-            donor_clean = _PROMO_TAG_RE.sub("", raw_donor)
-            donor_clean = re.sub(r"\s{2,}", " ", donor_clean).strip(" -_")
+            if _STAGING_DIR_NAME_RE.match(raw_donor):
+                continue
+            donor_clean = _strip_promo_watermarks(raw_donor)
             if _LEADING_DOMAIN_RE.match(donor_clean):
                 continue
             donor_title, _ = _split_title_and_tags(donor_clean)
@@ -181,31 +218,131 @@ def sanitize_rom_stem(raw_stem: str, companion_paths: tuple[Path, ...] = ()) -> 
     return cleaned or raw_stem
 
 
-# Matches `(Disc 1)`, `(Disk 02)`, `[CD 1]`, `- Disc 1 of 4`, etc.
+_DISC_WORD_TO_NUM: dict[str, int] = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+}
+_DISC_LETTER_TO_NUM: dict[str, int] = {
+    "a": 1,
+    "b": 2,
+    "c": 3,
+    "d": 4,
+    "e": 5,
+    "f": 6,
+    "g": 7,
+    "h": 8,
+}
+
+_DISC_LABEL_PAT = r"(?:disc|disk|cd|dvd|gd|side)"
+_DISC_VAL_PAT = r"(?:[\s\-_]*0*(\d+)|[\s\-_]+(one|two|three|four|five|six|seven|eight)|[\s\-_]+([a-h]))"
+_DISC_OF_PAT = r"(?:\s*of\s*(?:\d+|one|two|three|four|five|six|seven|eight|[a-h]))?"
+
+# Matches `(Disc 1)`, `(Disk 02)`, `(Disc A)`, `(Side B)`, `(DVD 1)`, `(GD 2)`, `(Disc One)`,
+# `[CD 1]`, `- Disc 1 of 4`, `CD-1`, etc.
 _MULTIDISC_TOKEN_RE = re.compile(
-    r"[\s\-_]*(?:\(\s*(?:disc|disk|cd)\s*0*(\d+)(?:\s*of\s*\d+)?\s*\)"
-    r"|\[\s*(?:disc|disk|cd)\s*0*(\d+)(?:\s*of\s*\d+)?\s*\]"
-    r"|(?:^|[\s\-_])(?:disc|disk|cd)\s*0*(\d+)(?:\s*of\s*\d+)?(?=$|[\s\-_\(\[]))",
+    rf"[\s\-_]*(?:"
+    rf"\(\s*{_DISC_LABEL_PAT}{_DISC_VAL_PAT}{_DISC_OF_PAT}\s*\)"
+    rf"|\[\s*{_DISC_LABEL_PAT}{_DISC_VAL_PAT}{_DISC_OF_PAT}\s*\]"
+    rf"|(?:^|[\s\-_]){_DISC_LABEL_PAT}{_DISC_VAL_PAT}{_DISC_OF_PAT}(?=$|[\s\-_\(\[])"
+    rf")",
+    re.IGNORECASE,
+)
+
+# Standalone folder-name disc token (e.g. `CD1`, `Disc 2`, `Side B`, `DVD 1`, `Disc One`)
+_STANDALONE_DISC_FOLDER_RE = re.compile(
+    rf"^\s*[\(\[]?\s*{_DISC_LABEL_PAT}{_DISC_VAL_PAT}{_DISC_OF_PAT}\s*[\)\]]?\s*$",
+    re.IGNORECASE,
+)
+
+# Disc-specific parenthetical subtitles stripped from `base_title` for `.pbp`/`.m3u` grouping
+# while preserved on individual `_discs/` `.chd`/`.rvz` filenames.
+_DISC_SPECIFIC_TAG_RE = re.compile(
+    r"[\s_]*[\(\[]\s*(?:"
+    r"leon|claire|"
+    r"arcade\s+mode|simulation\s+mode|"
+    r"arcade\s+disc|evolution\s+disc|"
+    r"gdi(?:\s+disc)?|nod(?:\s+disc)?|"
+    r"allies|soviet|allied\s+disc|soviet\s+disc|"
+    r"install\s+disc|play\s+disc|bonus\s+disc|special\s+disc|game\s+disc|data\s+disc|movie\s+disc"
+    r")\s*[\)\]]",
     re.IGNORECASE,
 )
 
 
+def _decode_disc_number(
+    num_str: str | None,
+    word_str: str | None,
+    letter_str: str | None,
+) -> int | None:
+    if num_str:
+        val = int(num_str)
+        return val if val > 0 else None
+    if word_str:
+        return _DISC_WORD_TO_NUM.get(word_str.lower())
+    if letter_str:
+        return _DISC_LETTER_TO_NUM.get(letter_str.lower())
+    return None
+
+
+def parse_disc_token_only(folder_or_token: str) -> int | None:
+    """Return disc number if `folder_or_token` is a standalone disc marker (`CD1`, `Disc 2`, `Side B`)."""
+    m = _STANDALONE_DISC_FOLDER_RE.match(folder_or_token)
+    if not m:
+        return None
+    return _decode_disc_number(m.group(1), m.group(2), m.group(3))
+
+
+def extract_folder_disc_number(file_path: Path, stop_dir: Path | None = None) -> int | None:
+    """Walk parent directories of `file_path` (stopping at `stop_dir`/staging) for a `CD1`/`Disc 2` folder."""
+    stop_resolved = stop_dir.resolve() if stop_dir is not None else None
+    cur = file_path.parent
+    for _ in range(4):
+        if stop_resolved is not None:
+            try:
+                if cur.resolve() == stop_resolved:
+                    break
+            except OSError:
+                pass
+        name = cur.name
+        if not name or _STAGING_DIR_NAME_RE.match(name):
+            break
+        num = parse_disc_token_only(name)
+        if num is not None:
+            return num
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
 def parse_multidisc_info(stem: str) -> tuple[str, int] | None:
     """
-    If `stem` contains a multi-disc marker (`(Disc 1)`, `CD2`, etc.), return
-    `(clean_base_title, disc_number)`. Otherwise return `None`.
+    If `stem` contains a multi-disc marker (`(Disc 1)`, `(Disc A)`, `(Side B)`, `(DVD 2)`,
+    `(GD 1)`, `(Disc One)`, `CD2`, etc.), return `(clean_base_title, disc_number)`.
+    Strips known disc-specific subtitle tags (`(Leon)`, `(Claire)`, `(Arcade Disc)`, etc.)
+    when computing `clean_base_title`. Otherwise return `None`.
     """
     match = _MULTIDISC_TOKEN_RE.search(stem)
     if not match:
         return None
 
-    num_str = match.group(1) or match.group(2) or match.group(3)
-    if not num_str:
+    disc_num = (
+        _decode_disc_number(match.group(1), match.group(2), match.group(3))
+        or _decode_disc_number(match.group(4), match.group(5), match.group(6))
+        or _decode_disc_number(match.group(7), match.group(8), match.group(9))
+    )
+    if disc_num is None:
         return None
-    disc_num = int(num_str)
 
     # Strip the matched disc token while preserving surrounding region/revision tags
     cleaned = (stem[: match.start()] + " " + stem[match.end() :]).strip()
+    cleaned = _DISC_SPECIFIC_TAG_RE.sub("", cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" -_")
     if not cleaned:
         return None
@@ -617,6 +754,96 @@ def parse_gdi_tracks(gdi_path: Path) -> list[Path]:
             seen.add(trk.path)
             tracks.append(trk.path)
     return tracks
+
+
+def parse_mds_companions(mds_path: Path) -> list[Path]:
+    """
+    Resolve companion `.mdf` image file(s) for an Alcohol 120% `.mds` descriptor.
+    Returns `[mdf_path]` (plus any split `.md0`/`.md1` parts if present), or `[]` if missing.
+    """
+    parent = mds_path.parent
+    mdf = _find_case_insensitive_file(parent, f"{mds_path.stem}.mdf")
+    if mdf is None:
+        try:
+            mdf_siblings = [p for p in parent.iterdir() if p.is_file() and p.suffix.lower() == ".mdf"]
+        except OSError:
+            mdf_siblings = []
+        if len(mdf_siblings) == 1:
+            mdf = mdf_siblings[0]
+    if mdf is None:
+        return []
+    companions: list[Path] = [mdf.resolve()]
+    for idx in range(10):
+        part = _find_case_insensitive_file(parent, f"{mdf.stem}.md{idx}")
+        if part is not None:
+            companions.append(part.resolve())
+    return list(dict.fromkeys(companions))
+
+
+def parse_ccd_companions(ccd_path: Path) -> list[Path]:
+    """
+    Resolve companion `.img` data image and optional `.sub`/`.sbi`/`.lsd` sidecars
+    for a CloneCD `.ccd` descriptor. Returns `[img_path, ...]` or `[]` if `.img` is missing.
+    """
+    parent = ccd_path.parent
+    img = _find_case_insensitive_file(parent, f"{ccd_path.stem}.img")
+    if img is None:
+        try:
+            img_siblings = [p for p in parent.iterdir() if p.is_file() and p.suffix.lower() == ".img"]
+        except OSError:
+            img_siblings = []
+        if len(img_siblings) == 1:
+            img = img_siblings[0]
+    if img is None:
+        return []
+
+    companions: list[Path] = [img.resolve()]
+    for ext in (".sub", ".sbi", ".lsd"):
+        for base_stem in (ccd_path.stem, img.stem):
+            sidecar = _find_case_insensitive_file(parent, f"{base_stem}{ext}")
+            if sidecar is not None:
+                companions.append(sidecar.resolve())
+    return list(dict.fromkeys(companions))
+
+
+def find_wbfs_split_companions(wbfs_path: Path) -> tuple[Path, ...]:
+    """Locate FAT32-split `.wbf1`..`.wbf9` companion parts next to a Wii `.wbfs` file."""
+    parent = wbfs_path.parent
+    if not parent.is_dir():
+        return ()
+    found: list[Path] = []
+    for idx in range(1, 10):
+        part = _find_case_insensitive_file(parent, f"{wbfs_path.stem}.wbf{idx}")
+        if part is not None and part.resolve() != wbfs_path.resolve():
+            found.append(part.resolve())
+        else:
+            break
+    return tuple(dict.fromkeys(found))
+
+
+def find_cue_sidecar_companions(
+    cue_path: Path,
+    track_paths: tuple[Path, ...] = (),
+) -> tuple[Path, ...]:
+    """Find `.sbi`, `.lsd`, `.sub`, and `.ccd` sidecars paired with a `.cue` sheet."""
+    parent_dir = cue_path.resolve().parent
+    sbi_in_dir = (
+        [f.resolve() for f in parent_dir.iterdir() if f.is_file() and f.suffix.lower() in (".sbi", ".lsd")]
+        if parent_dir.is_dir()
+        else []
+    )
+    candidates: list[Path] = []
+    for side_ext in (".sbi", ".lsd", ".sub", ".ccd"):
+        c_cue = _find_case_insensitive_file(parent_dir, f"{cue_path.stem}{side_ext}")
+        if c_cue is not None:
+            candidates.append(c_cue.resolve())
+        for t in track_paths:
+            c_trk = _find_case_insensitive_file(t.resolve().parent, f"{t.stem}{side_ext}")
+            if c_trk is not None:
+                candidates.append(c_trk.resolve())
+    candidates.extend(sbi_in_dir)
+    cue_res = cue_path.resolve()
+    return tuple(dict.fromkeys(p for p in candidates if p.is_file() and p != cue_res))
 
 
 def _check_3ds_encryption(file_path: Path) -> tuple[bool, str]:
@@ -1435,20 +1662,46 @@ def _build_binary_header_result(file_path: Path, match: BinaryHeaderMatch) -> Id
     )
 
 
+_HINT_CD_SYSTEMS: frozenset[str] = frozenset({
+    "psx", "saturn", "dreamcast", "segacd", "pcenginecd", "neogeocd", "3do", "cdi",
+})
+_HINT_DVD_SYSTEMS: frozenset[str] = frozenset({"psp", "gc", "wii"})
+
+
+def _media_type_for_platform_hint(
+    system_id: str,
+    *,
+    via_cue: bool = False,
+    file_size: int = 0,
+) -> str | None:
+    if system_id in _HINT_CD_SYSTEMS:
+        return "cd"
+    if system_id == "ps2":
+        if via_cue or (0 < file_size < 750 * 1024 * 1024):
+            return "cd"
+        return "dvd"
+    if system_id in _HINT_DVD_SYSTEMS:
+        return "dvd"
+    return None
+
+
 def identify_single_file(
     file_path: Path,
     logical_size: int | None = None,
     chdman_bin: Path | None = None,
     project_root: Path | None = None,
     logical_sizes: dict[Path, int] | None = None,
+    platform_hint: str | None = None,
 ) -> IdentificationResult:
     """
     Identify a standalone file using strict 4-tier binary-first precedence:
-      1. Descriptor sheets (`.gdi`, `.cue`) -> sniff non-audio data tracks via Tier 1.
+      1. Descriptor sheets (`.gdi`, `.cue`, `.ccd`, `.mds`) -> sniff non-audio data tracks via Tier 1.
       2. Tier 1 binary verification (`binary_headers`, Sony `.pkg`, Switch `PFS0`/`HEAD`,
          and optical `sniff_disc_image`) on ALL non-descriptor files regardless of extension.
          Corrupt HTML/XML/JSON error pages and DOOM WADs are immediately quarantined.
-      3. Tier 4 `UNAMBIGUOUS_EXTENSION_MAP` fallback (`confidence="medium"`) ONLY for formats
+      3. Tier 3 `platform_hint` (`drop/<platform>/` ROMarr bucket context) when Tier 1 is
+         inconclusive on ambiguous/headerless images (never overrides Tier 1 or corrupt checks).
+      4. Tier 4 `UNAMBIGUOUS_EXTENSION_MAP` fallback (`confidence="medium"`) ONLY for formats
          lacking universal magic headers when binary corruption checks pass.
     """
     ext = file_path.suffix.lower()
@@ -1510,22 +1763,27 @@ def identify_single_file(
             logical_sizes=logical_sizes,
         )
 
-        # Also find and claim companion .sbi / .sub / .ccd subchannel files alongside .cue or in its directory
-        parent_dir = file_path.resolve().parent
-        sbi_in_dir = (
-            [f.resolve() for f in parent_dir.iterdir() if f.is_file() and f.suffix.lower() in (".sbi", ".lsd")]
-            if parent_dir.is_dir()
-            else []
-        )
-        sbi_candidates = [
-            file_path.with_suffix(".sbi"),
-            file_path.with_suffix(".lsd"),
-            *(t.with_suffix(".sbi") for t in unique_paths),
-            *(t.with_suffix(".lsd") for t in unique_paths),
-            *sbi_in_dir,
-        ]
-        extra_companions = [s.resolve() for s in sbi_candidates if s.is_file()]
+        # Also find and claim companion .sbi / .lsd / .sub / .ccd subchannel files
+        extra_companions = find_cue_sidecar_companions(file_path, unique_paths)
         all_companions = tuple(dict.fromkeys((*unique_paths, *extra_companions)))
+
+        if sys_id is None and platform_hint:
+            return IdentificationResult(
+                system_id=platform_hint,
+                method=DetectionMethod.PLATFORM_BUCKET_HINT,
+                confidence="medium",
+                reason=(
+                    f"Platform bucket hint `drop/{platform_hint}/` for `{file_path.name}` "
+                    f"-> `{matched_path.name}` ({reason})"
+                ),
+                primary_file=file_path,
+                companion_files=all_companions,
+                disc_media_type=_media_type_for_platform_hint(platform_hint, via_cue=True) or "cd",
+                internal_title=opt_meta.internal_title,
+                product_serial=opt_meta.product_serial,
+                binary_disc_number=opt_meta.disc_number,
+                binary_disc_total=opt_meta.disc_total,
+            )
 
         return IdentificationResult(
             system_id=sys_id,
@@ -1534,6 +1792,102 @@ def identify_single_file(
             reason=f"Via `{file_path.name}` -> `{matched_path.name}`: {reason}",
             primary_file=file_path,
             companion_files=all_companions,
+            disc_media_type=media or "cd",
+            internal_title=opt_meta.internal_title,
+            product_serial=opt_meta.product_serial,
+            binary_disc_number=opt_meta.disc_number,
+            binary_disc_total=opt_meta.disc_total,
+        )
+
+    # 2b. `.ccd` CloneCD descriptor (claims `.img` + optional `.sub`/`.sbi`/`.lsd`)
+    if ext == ".ccd":
+        ccd_companions = parse_ccd_companions(file_path)
+        if not ccd_companions:
+            return IdentificationResult(
+                system_id=None,
+                method=DetectionMethod.UNIDENTIFIED,
+                confidence="low",
+                reason=f"`.ccd` descriptor `{file_path.name}` references no existing `.img` track",
+                primary_file=file_path,
+            )
+        img_path = ccd_companions[0]
+        img_size = (logical_sizes or {}).get(img_path.resolve(), logical_size)
+        sys_id, _, reason, media, opt_meta = _sniff_disc_image_with_meta(
+            img_path,
+            logical_size=img_size,
+            via_cue=True,
+        )
+        if sys_id is None and platform_hint:
+            return IdentificationResult(
+                system_id=platform_hint,
+                method=DetectionMethod.PLATFORM_BUCKET_HINT,
+                confidence="medium",
+                reason=f"Platform bucket hint `drop/{platform_hint}/` for `{file_path.name}` -> `{img_path.name}`",
+                primary_file=file_path,
+                companion_files=tuple(ccd_companions),
+                disc_media_type=_media_type_for_platform_hint(platform_hint, via_cue=True) or "cd",
+                internal_title=opt_meta.internal_title,
+                product_serial=opt_meta.product_serial,
+                binary_disc_number=opt_meta.disc_number,
+                binary_disc_total=opt_meta.disc_total,
+            )
+        return IdentificationResult(
+            system_id=sys_id,
+            method=DetectionMethod.DESCRIPTOR_TRACK_SNIFF if sys_id else DetectionMethod.UNIDENTIFIED,
+            confidence="high" if sys_id else "low",
+            reason=f"Via `{file_path.name}` -> `{img_path.name}`: {reason}",
+            primary_file=file_path,
+            companion_files=tuple(ccd_companions),
+            disc_media_type=media or "cd",
+            internal_title=opt_meta.internal_title,
+            product_serial=opt_meta.product_serial,
+            binary_disc_number=opt_meta.disc_number,
+            binary_disc_total=opt_meta.disc_total,
+        )
+
+    # 2c. `.mds` Alcohol 120% descriptor (claims `.mdf` + optional split `.md0`..)
+    if ext == ".mds":
+        mds_companions = parse_mds_companions(file_path)
+        if not mds_companions:
+            return IdentificationResult(
+                system_id=None,
+                method=DetectionMethod.UNIDENTIFIED,
+                confidence="low",
+                reason=f"`.mds` descriptor `{file_path.name}` references no existing `.mdf` image",
+                primary_file=file_path,
+            )
+        mdf_path = mds_companions[0]
+        mdf_size = (logical_sizes or {}).get(mdf_path.resolve(), logical_size)
+        sys_id, _, reason, media, opt_meta = _sniff_disc_image_with_meta(
+            mdf_path,
+            logical_size=mdf_size,
+            via_cue=True,
+        )
+        if sys_id is None and platform_hint:
+            try:
+                eff_sz = mdf_size if mdf_size is not None else mdf_path.stat().st_size
+            except OSError:
+                eff_sz = 0
+            return IdentificationResult(
+                system_id=platform_hint,
+                method=DetectionMethod.PLATFORM_BUCKET_HINT,
+                confidence="medium",
+                reason=f"Platform bucket hint `drop/{platform_hint}/` for `{file_path.name}` -> `{mdf_path.name}`",
+                primary_file=file_path,
+                companion_files=tuple(mds_companions),
+                disc_media_type=_media_type_for_platform_hint(platform_hint, via_cue=True, file_size=eff_sz) or "cd",
+                internal_title=opt_meta.internal_title,
+                product_serial=opt_meta.product_serial,
+                binary_disc_number=opt_meta.disc_number,
+                binary_disc_total=opt_meta.disc_total,
+            )
+        return IdentificationResult(
+            system_id=sys_id,
+            method=DetectionMethod.DESCRIPTOR_TRACK_SNIFF if sys_id else DetectionMethod.UNIDENTIFIED,
+            confidence="high" if sys_id else "low",
+            reason=f"Via `{file_path.name}` -> `{mdf_path.name}`: {reason}",
+            primary_file=file_path,
+            companion_files=tuple(mds_companions),
             disc_media_type=media or "cd",
             internal_title=opt_meta.internal_title,
             product_serial=opt_meta.product_serial,
@@ -1614,12 +1968,14 @@ def identify_single_file(
             OpticalMetadata(),
         )
     if disc_sys is not None:
+        wbfs_companions = find_wbfs_split_companions(file_path) if ext == ".wbfs" else ()
         return IdentificationResult(
             system_id=disc_sys,
             method=disc_method,
             confidence="high",
             reason=disc_reason,
             primary_file=file_path,
+            companion_files=wbfs_companions,
             disc_media_type=disc_media,
             internal_title=disc_meta.internal_title,
             product_serial=disc_meta.product_serial,
@@ -1628,6 +1984,20 @@ def identify_single_file(
         )
 
     if ext in AMBIGUOUS_DISC_EXTENSIONS:
+        if platform_hint:
+            try:
+                eff_sz = logical_size if logical_size is not None else file_path.stat().st_size
+            except OSError:
+                eff_sz = 0
+            if eff_sz > 0:
+                return IdentificationResult(
+                    system_id=platform_hint,
+                    method=DetectionMethod.PLATFORM_BUCKET_HINT,
+                    confidence="medium",
+                    reason=f"Platform bucket hint `drop/{platform_hint}/` ({disc_reason})",
+                    primary_file=file_path,
+                    disc_media_type=disc_media or _media_type_for_platform_hint(platform_hint, file_size=eff_sz),
+                )
         return IdentificationResult(
             system_id=None,
             method=DetectionMethod.UNIDENTIFIED,
@@ -1665,6 +2035,7 @@ def identify_single_file(
 
         sys_id = UNAMBIGUOUS_EXTENSION_MAP[ext]
         is_comp_sw = ext in COMPRESSED_SWITCH_EXTENSIONS
+        wbfs_companions = find_wbfs_split_companions(file_path) if ext == ".wbfs" else ()
         vita_tid: str | None = None
         vita_ver: str | None = None
         vita_cat: str | None = None
@@ -1693,6 +2064,7 @@ def identify_single_file(
             confidence=confidence,
             reason=reason,
             primary_file=file_path,
+            companion_files=wbfs_companions,
             is_compressed_switch=is_comp_sw,
             vita_title_id=vita_tid,
             vita_app_version=vita_ver,
@@ -1701,6 +2073,21 @@ def identify_single_file(
             internal_title=vita_title,
             product_serial=vita_tid,
         )
+
+    if platform_hint:
+        try:
+            eff_sz = logical_size if logical_size is not None else file_path.stat().st_size
+        except OSError:
+            eff_sz = 0
+        if eff_sz > 0:
+            return IdentificationResult(
+                system_id=platform_hint,
+                method=DetectionMethod.PLATFORM_BUCKET_HINT,
+                confidence="medium",
+                reason=f"Platform bucket hint `drop/{platform_hint}/` (unrecognized extension `{ext or '(none)'}`)",
+                primary_file=file_path,
+                disc_media_type=_media_type_for_platform_hint(platform_hint, file_size=eff_sz),
+            )
 
     return IdentificationResult(
         system_id=None,
@@ -2364,17 +2751,40 @@ def _detect_disc_descriptors(
     all_files: list[Path],
     claimed: set[Path],
     sizes: dict[Path, int],
+    platform_hint: str | None = None,
 ) -> list[IdentificationResult]:
-    """Pass 2: Process `.gdi` and `.cue` descriptors first so they claim their `.bin`/`.raw` tracks."""
+    """Pass 2: Process `.gdi`/`.cue` first, then unclaimed `.ccd`/`.mds`, claiming companion tracks/sidecars."""
     results: list[IdentificationResult] = []
-    descriptors = [p for p in all_files if p.suffix.lower() in (".gdi", ".cue") and p not in claimed]
-    for desc_path in descriptors:
+    primary_descs = [p for p in all_files if p.suffix.lower() in (".gdi", ".cue") and p not in claimed]
+    for desc_path in primary_descs:
         tracks = parse_gdi_tracks(desc_path) if desc_path.suffix.lower() == ".gdi" else parse_cue_tracks(desc_path)
         track01_size = sizes.get(tracks[0].resolve()) if tracks else None
-        res = identify_single_file(desc_path, logical_size=track01_size, logical_sizes=sizes)
+        res = identify_single_file(
+            desc_path,
+            logical_size=track01_size,
+            logical_sizes=sizes,
+            platform_hint=platform_hint,
+        )
         claimed.add(desc_path)
         for trk in res.companion_files:
             claimed.add(trk.resolve())
+        results.append(res)
+
+    secondary_descs = [p for p in all_files if p.suffix.lower() in (".ccd", ".mds") and p not in claimed]
+    for desc_path in secondary_descs:
+        comps = parse_ccd_companions(desc_path) if desc_path.suffix.lower() == ".ccd" else parse_mds_companions(desc_path)
+        if not comps:
+            continue  # Leave orphan `.ccd`/`.mds` without backing `.img`/`.mdf` to be ignored as sidecar
+        main_size = sizes.get(comps[0].resolve())
+        res = identify_single_file(
+            desc_path,
+            logical_size=main_size,
+            logical_sizes=sizes,
+            platform_hint=platform_hint,
+        )
+        claimed.add(desc_path)
+        for comp in res.companion_files:
+            claimed.add(comp.resolve())
         results.append(res)
     return results
 
@@ -2385,10 +2795,15 @@ def _detect_standalone_files(
     sizes: dict[Path, int],
     chdman_bin: Path | None,
     project_root: Path | None = None,
+    platform_hint: str | None = None,
 ) -> list[IdentificationResult]:
-    """Pass 3: Identify remaining standalone files, skipping harmless sidecars."""
+    """Pass 3: Identify remaining standalone files, skipping harmless sidecars (`.wbfs` before `.wbf1`..`.wbf9`)."""
     results: list[IdentificationResult] = []
-    for file_path in all_files:
+    ordered_files = sorted(
+        all_files,
+        key=lambda p: (0 if p.suffix.lower() == ".wbfs" else 1, str(p).lower()),
+    )
+    for file_path in ordered_files:
         if file_path in claimed:
             continue
         if (
@@ -2401,8 +2816,11 @@ def _detect_standalone_files(
             logical_size=sizes.get(file_path),
             chdman_bin=chdman_bin,
             project_root=project_root,
+            platform_hint=platform_hint,
         )
         claimed.add(file_path)
+        for comp in res.companion_files:
+            claimed.add(comp.resolve())
         results.append(res)
     return results
 
@@ -2412,17 +2830,23 @@ def identify_directory(
     logical_sizes: dict[Path, int] | None = None,
     chdman_bin: Path | None = None,
     project_root: Path | None = None,
+    platform_hint: str | None = None,
 ) -> list[IdentificationResult]:
     """
     Identify all logical game units inside an extracted staging directory or dropped folder:
       - Pass 0a/0b: Wii U Loadiine `{code, content, meta}` or encrypted WUP/NUS trees.
+      - Pass 0c: PS Vita `sce_sys/param.sfo` trees & `.pkg` packages.
       - Pass 1: Multi-file Switch bundles (Base + Update + DLC) grouped by TitleID family.
-      - Pass 2: `.cue` and `.gdi` descriptors grouped with all of their referenced `.bin`/`.raw` tracks.
-      - Pass 3: Standalone ROMs/disc images (skipping harmless sidecar files).
+      - Pass 2: `.gdi`, `.cue`, `.ccd`, and `.mds` descriptors grouped with all referenced tracks/sidecars.
+      - Pass 3: Standalone ROMs/disc images (skipping harmless sidecar files; `.wbfs` claims `.wbf1`..`.wbf9`).
     """
     sizes = logical_sizes or {}
     all_files = sorted(
-        (p.resolve() for p in directory.rglob("*") if p.is_file() and not is_archive(p)),
+        (
+            p.resolve()
+            for p in directory.rglob("*")
+            if p.is_file() and not is_archive(p) and not is_secondary_multipart_volume(p)
+        ),
         key=lambda p: str(p).lower(),
     )
 
@@ -2438,6 +2862,15 @@ def identify_directory(
     results.extend(_detect_wiiu_encrypted_nus_trees(root_resolved, candidate_dirs, all_files, claimed))
     results.extend(_detect_psvita_trees(root_resolved, all_files, claimed, project_root=project_root))
     results.extend(_detect_switch_family_bundles(all_files, claimed))
-    results.extend(_detect_disc_descriptors(all_files, claimed, sizes))
-    results.extend(_detect_standalone_files(all_files, claimed, sizes, chdman_bin, project_root=project_root))
+    results.extend(_detect_disc_descriptors(all_files, claimed, sizes, platform_hint=platform_hint))
+    results.extend(
+        _detect_standalone_files(
+            all_files,
+            claimed,
+            sizes,
+            chdman_bin,
+            project_root=project_root,
+            platform_hint=platform_hint,
+        )
+    )
     return results

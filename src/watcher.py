@@ -7,6 +7,7 @@ import errno
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import sys
 import threading
@@ -21,6 +22,9 @@ from src.archive_handler import (
     InsufficientStagingSpaceError,
     StagingLock,
     acquire_staging_lock,
+    classify_multipart_archive,
+    is_archive,
+    is_secondary_multipart_volume,
     is_staging_lock_held,
 )
 from src.config_loader import ConfigError, ensure_local_directories, load_config
@@ -32,14 +36,19 @@ from src.constants import (
     TEMP_DOWNLOAD_SUFFIXES,
     WATCH_PLATFORM_BUCKETS,
     is_syncthing_temp,
+    resolve_platform_hint_for_path,
 )
 from src.converter import ConversionError
 from src.identifier import (
     AMBIGUOUS_DISC_EXTENSIONS,
     UNAMBIGUOUS_EXTENSION_MAP,
     _find_pkg_license_companions,
+    find_cue_sidecar_companions,
+    find_wbfs_split_companions,
+    parse_ccd_companions,
     parse_cue_tracks,
     parse_gdi_tracks,
+    parse_mds_companions,
     sanitize_rom_stem,
 )
 from src.keys_manager import is_recognized_key_or_tsv_drop
@@ -108,8 +117,10 @@ VALID_TARGET_EXTENSIONS: frozenset[str] = (
     SUPPORTED_ARCHIVE_EXTENSIONS
     | frozenset(UNAMBIGUOUS_EXTENSION_MAP.keys())
     | AMBIGUOUS_DISC_EXTENSIONS
-    | frozenset({".cue", ".gdi"})
+    | frozenset({".cue", ".gdi", ".ccd", ".mds"})
 )
+
+_WBFS_SPLIT_EXT_RE = re.compile(r"^\.wbf[1-9]$", re.IGNORECASE)
 
 
 def is_temp_download_file(path: Path) -> bool:
@@ -227,30 +238,83 @@ def can_open_exclusively(file_path: Path) -> bool:
 
 def find_claiming_descriptor_in_dir(track_file: Path, directory: Path) -> Path | None:
     """
-    If `track_file` is a loose `.bin`/`.raw`/`.img` inside `directory`, return the `.cue`,
-    `.gdi`, or `.pkg` (`work.bin`) in `directory` that references it (if any), preventing
-    premature companion queueing.
+    Redirect companion/secondary files in `directory` to their owning primary target:
+      - Multi-volume archive parts (`.part02.rar`, `.r00`, `.7z.002`, `.zip.002`) -> primary volume
+      - Split Wii `.wbf1`..`.wbf9` parts -> sibling `.wbfs`
+      - Loose optical tracks & subchannel sidecars (`.bin`/`.raw`/`.img`/`.iso`/`.wav`/`.mdf`/
+        `.sub`/`.sbi`/`.lsd`/`.ccd`) -> owning `.cue`, `.gdi`, `.ccd`, `.mds`, or `.pkg` (`work.bin`)
     """
-    if track_file.suffix.lower() not in (".bin", ".raw", ".img", ".iso", ".wav"):
-        return None
     resolved_track = track_file.resolve()
+    ext = track_file.suffix.lower()
+
+    # 1. Multi-volume split archives -> redirect secondary volumes to primary volume
+    mp = classify_multipart_archive(track_file)
+    if mp is not None:
+        primary_vol, _ = mp
+        if primary_vol != resolved_track:
+            return primary_vol
+
+    # 2. Split Wii `.wbf1`..`.wbf9` parts -> redirect to sibling `.wbfs`
+    if _WBFS_SPLIT_EXT_RE.match(ext):
+        stem_low = track_file.stem.lower()
+        try:
+            for entry in directory.iterdir():
+                if entry.is_file() and entry.suffix.lower() == ".wbfs" and entry.stem.lower() == stem_low:
+                    return entry.resolve()
+        except OSError:
+            pass
+        return (directory / f"{track_file.stem}.wbfs").resolve()
+
+    # 3. Optical disc tracks & sidecars -> claiming `.cue`, `.gdi`, `.ccd`, `.mds`, or `.pkg`
+    if ext not in (".bin", ".raw", ".img", ".iso", ".wav", ".mdf", ".sub", ".sbi", ".lsd", ".ccd"):
+        return None
     is_work_bin = track_file.name.lower() == "work.bin"
     try:
-        for entry in directory.iterdir():
-            if not entry.is_file():
-                continue
-            ext = entry.suffix.lower()
-            if ext == ".cue":
-                if any(t.resolve() == resolved_track for t in parse_cue_tracks(entry)):
-                    return entry.resolve()
-            elif ext == ".gdi":
-                if any(t.resolve() == resolved_track for t in parse_gdi_tracks(entry)):
-                    return entry.resolve()
-            elif ext == ".pkg" and is_work_bin:
-                return entry.resolve()
+        entries = [e for e in directory.iterdir() if e.is_file()]
     except OSError:
-        pass
+        return None
+
+    # Pass A: Check `.cue` and `.gdi` first so a `.cue` always takes precedence over a sibling `.ccd`
+    for entry in entries:
+        e_ext = entry.suffix.lower()
+        if e_ext == ".cue":
+            cue_tracks = tuple(parse_cue_tracks(entry))
+            cue_sidecars = find_cue_sidecar_companions(entry, cue_tracks)
+            if any(t.resolve() == resolved_track for t in (*cue_tracks, *cue_sidecars)):
+                return entry.resolve()
+        elif e_ext == ".gdi":
+            if any(t.resolve() == resolved_track for t in parse_gdi_tracks(entry)):
+                return entry.resolve()
+
+    # Pass B: Check `.ccd`, `.mds`, and `.pkg` (`work.bin`)
+    for entry in entries:
+        if entry.resolve() == resolved_track:
+            continue
+        e_ext = entry.suffix.lower()
+        if e_ext == ".ccd" and ext in (".img", ".sub", ".sbi", ".lsd"):
+            if any(c.resolve() == resolved_track for c in parse_ccd_companions(entry)):
+                return entry.resolve()
+        elif e_ext == ".mds" and ext == ".mdf":
+            if any(c.resolve() == resolved_track for c in parse_mds_companions(entry)):
+                return entry.resolve()
+        elif e_ext == ".pkg" and is_work_bin:
+            return entry.resolve()
+
     return None
+
+
+def _verify_all_parts_unlocked(parts: list[Path]) -> tuple[bool, tuple[int, int]]:
+    """Verify every file in `parts` exists, is >0 bytes, has no temp marker, and is exclusively unlocked."""
+    total_bytes = 0
+    for part in parts:
+        try:
+            sz = part.stat().st_size
+        except OSError:
+            return False, (0, 0)
+        if sz <= 0 or has_sibling_temp_marker(part) or not can_open_exclusively(part):
+            return False, (len(parts), total_bytes)
+        total_bytes += sz
+    return True, (len(parts), total_bytes)
 
 
 def probe_target_snapshot(target: Path) -> tuple[bool, tuple[int, int]]:
@@ -268,40 +332,54 @@ def probe_target_snapshot(target: Path) -> tuple[bool, tuple[int, int]]:
             return False, (0, 0)
         if has_sibling_temp_marker(target):
             return False, (0, 0)
-
-        ext = target.suffix.lower()
-        if ext not in VALID_TARGET_EXTENSIONS:
+        if is_secondary_multipart_volume(target):
             return False, (0, 0)
 
-        # Loose `.cue` or `.gdi` must also validate all referenced companion `.bin` tracks
-        if ext in (".cue", ".gdi"):
-            tracks = parse_cue_tracks(target) if ext == ".cue" else parse_gdi_tracks(target)
-            if not tracks:
+        ext = target.suffix.lower()
+        if ext not in VALID_TARGET_EXTENSIONS and not is_archive(target):
+            return False, (0, 0)
+
+        # Multi-volume split archive (`.part01.rar`, `.rar`+`.r00`, `.7z.001`/`.zip.001`):
+        # verify exclusive locks and stability across ALL sibling volume parts!
+        mp = classify_multipart_archive(target)
+        if mp is not None:
+            primary_vol, all_parts = mp
+            if primary_vol != target.resolve() or not all_parts:
                 return False, (0, 0)
-            all_parts = [target, *tracks]
-            total_bytes = 0
-            for part in all_parts:
-                try:
-                    sz = part.stat().st_size
-                except OSError:
+            return _verify_all_parts_unlocked(all_parts)
+
+        # Loose `.cue`, `.gdi`, `.ccd`, or `.mds` must validate all referenced companion tracks/sidecars
+        if ext in (".cue", ".gdi", ".ccd", ".mds"):
+            if ext == ".cue":
+                tracks = parse_cue_tracks(target)
+                if not tracks:
                     return False, (0, 0)
-                if sz <= 0 or has_sibling_temp_marker(part) or not can_open_exclusively(part):
-                    return False, (len(all_parts), total_bytes)
-                total_bytes += sz
-            return True, (len(all_parts), total_bytes)
+                sidecars = list(find_cue_sidecar_companions(target, tuple(tracks)))
+                all_parts = list(dict.fromkeys([target, *tracks, *sidecars]))
+            elif ext == ".gdi":
+                tracks = parse_gdi_tracks(target)
+                if not tracks:
+                    return False, (0, 0)
+                all_parts = [target, *tracks]
+            elif ext == ".ccd":
+                comps = parse_ccd_companions(target)
+                if not comps:
+                    return False, (0, 0)
+                all_parts = [target, *comps]
+            else:  # .mds
+                comps = parse_mds_companions(target)
+                if not comps:
+                    return False, (0, 0)
+                all_parts = [target, *comps]
+            return _verify_all_parts_unlocked(all_parts)
+
+        if ext == ".wbfs":
+            all_parts = [target, *find_wbfs_split_companions(target)]
+            return _verify_all_parts_unlocked(all_parts)
 
         if ext == ".pkg":
             all_parts = [target, *_find_pkg_license_companions(target)]
-            total_bytes = 0
-            for part in all_parts:
-                try:
-                    sz = part.stat().st_size
-                except OSError:
-                    return False, (0, 0)
-                if sz <= 0 or has_sibling_temp_marker(part) or not can_open_exclusively(part):
-                    return False, (len(all_parts), total_bytes)
-                total_bytes += sz
-            return True, (len(all_parts), total_bytes)
+            return _verify_all_parts_unlocked(all_parts)
 
         try:
             size = target.stat().st_size
@@ -346,6 +424,7 @@ def probe_target_snapshot(target: Path) -> tuple[bool, tuple[int, int]]:
             cname = child.name.lower()
             if (
                 cext in VALID_TARGET_EXTENSIONS
+                or is_archive(child)
                 or cext == ".rpx"
                 or cname in ("param.sfo", "title.tmd")
             ) and cext not in IGNORED_SIDECAR_EXTENSIONS:
@@ -411,13 +490,19 @@ def _collect_candidates_in_dir(
             continue
 
         if entry.is_file():
-            if entry.suffix.lower() not in VALID_TARGET_EXTENSIONS and not is_recognized_key_or_tsv_drop(entry):
-                continue
             owner_desc = find_claiming_descriptor_in_dir(entry, scan_dir)
             if owner_desc is not None:
-                if owner_desc not in seen:
+                if owner_desc.is_file() and owner_desc not in seen:
                     seen.add(owner_desc)
                     candidates.append(owner_desc)
+                continue
+            if is_secondary_multipart_volume(entry):
+                continue
+            if (
+                entry.suffix.lower() not in VALID_TARGET_EXTENSIONS
+                and not is_archive(entry)
+                and not is_recognized_key_or_tsv_drop(entry)
+            ):
                 continue
             seen.add(resolved)
             candidates.append(resolved)
@@ -582,12 +667,20 @@ class PipelineWatcher:
             return
 
         parent_dir = resolved.parent
-        # If a loose `.bin` track arrives alongside a `.cue`/`.gdi`, track the descriptor instead
+        # Redirect loose tracks, split WBFS parts, and secondary split archive volumes to their owner
         if _is_watch_root_or_bucket_dir(parent_dir, watch_root, self._platform_buckets) and resolved.is_file():
             owner = find_claiming_descriptor_in_dir(resolved, parent_dir)
             if owner is not None:
+                if not owner.exists():
+                    return
                 resolved = owner
-            elif resolved.suffix.lower() not in VALID_TARGET_EXTENSIONS and not is_recognized_key_or_tsv_drop(resolved):
+            elif is_secondary_multipart_volume(resolved):
+                return
+            elif (
+                resolved.suffix.lower() not in VALID_TARGET_EXTENSIONS
+                and not is_archive(resolved)
+                and not is_recognized_key_or_tsv_drop(resolved)
+            ):
                 return
 
         needs_recheck = False
@@ -940,7 +1033,7 @@ class PipelineWatcher:
                     self._pending_stability.pop(path, None)
                 continue
 
-            # Re-check if a `.cue`/`.gdi` appeared after its `.bin` started copying
+            # Re-check if a `.cue`/`.gdi`/`.wbfs`/primary volume appeared after its companion started copying
             if (
                 _is_watch_root_or_bucket_dir(path.parent, watch_root, self._platform_buckets)
                 and path.is_file()
@@ -950,7 +1043,8 @@ class PipelineWatcher:
                     with self._lock:
                         self._pending_stability.pop(path, None)
                         if (
-                            owner not in self._queued_or_active
+                            owner.exists()
+                            and owner not in self._queued_or_active
                             and owner not in self._ready_buffer
                             and owner not in self._pending_stability
                         ):

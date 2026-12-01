@@ -14,28 +14,46 @@ import uuid
 from src.archive_handler import (
     StagingJobDir,
     check_staging_space,
+    classify_multipart_archive,
     extract_archive_to_staging,
     extract_header_preview_to_staging,
     inspect_archive,
     is_archive,
+    is_secondary_multipart_volume,
+    strip_archive_suffixes,
 )
 from src.config_loader import ensure_local_directories, try_mount_smb_if_needed
 from src.constants import (
     IGNORED_FILENAMES,
     IGNORED_SIDECAR_EXTENSIONS,
+    SINGLE_STREAM_ARCHIVE_EXTENSIONS,
     is_syncthing_temp as _is_syncthing_temp,
+    resolve_platform_hint_for_path,
 )
-from src.converter import build_dry_run_artifact, convert_identified_item, merge_psx_multidisc_pbp
+from src.converter import (
+    build_dry_run_artifact,
+    convert_identified_item,
+    effective_rom_stem,
+    merge_psx_multidisc_pbp,
+)
 from src.identifier import (
     COMPRESSED_SWITCH_EXTENSIONS,
     SWITCH_EXTENSIONS,
     TruncatedPreviewError,
     UNAMBIGUOUS_EXTENSION_MAP,
+    _STAGING_DIR_NAME_RE,
     _find_pkg_license_companions,
+    _sanitize_wiiu_title,
+    extract_folder_disc_number,
+    find_cue_sidecar_companions,
+    find_wbfs_split_companions,
     identify_directory,
     identify_single_file,
+    parse_ccd_companions,
     parse_cue_tracks,
+    parse_disc_token_only,
     parse_gdi_tracks,
+    parse_mds_companions,
     parse_multidisc_info,
     sanitize_rom_stem,
 )
@@ -119,13 +137,25 @@ def _clear_windows_hidden_attribute(file_path: Path) -> None:
         pass
 
 
-def atomic_copy_to_destination(src_file: Path, dest_dir: Path, dest_name: str | None = None) -> Path:
+def atomic_copy_to_destination(
+    src_file: Path,
+    dest_dir: Path,
+    dest_name: str | None = None,
+    *,
+    overwrite_policy: str = "allow",
+    product_serial: str | None = None,
+    from_generic_stem: bool = False,
+) -> Path:
     """
     Two-stage Syncthing-safe cross-filesystem commit:
       1. Stream bytes to `<dest_dir>/~syncthing~<dest_name>.tmp` (natively ignored by
          Syncthing on all OSes without triggering Samba dotfile `Hidden` attributes).
       2. Verify destination byte count matches `src_file` and is > 0.
       3. Perform same-volume `os.replace()` -> `<dest_dir>/<dest_name>` for instant reveal.
+
+    Overwrite Guard: If `final_path` already exists on the NAS with a different byte size,
+    `overwrite_policy != "upgrade"`, and `from_generic_stem` is True, disambiguate using
+    `product_serial` (`Game [SLUS-00594].chd`) or numeric suffix rather than clobbering.
     """
     if not src_file.is_file():
         raise RoutingError(f"Source file for routing does not exist: {src_file}")
@@ -141,6 +171,28 @@ def atomic_copy_to_destination(src_file: Path, dest_dir: Path, dest_name: str | 
 
     final_name = dest_name or src_file.name
     final_path = dest_dir / final_name
+
+    if overwrite_policy != "upgrade" and from_generic_stem and final_path.is_file():
+        try:
+            existing_size = final_path.stat().st_size
+        except OSError:
+            existing_size = -1
+        if existing_size != expected_size:
+            if product_serial and product_serial.lower() not in final_path.stem.lower():
+                serial_cand = f"{final_path.stem} [{product_serial}]{final_path.suffix}"
+                serial_path = dest_dir / serial_cand
+                if serial_path.is_file():
+                    try:
+                        ser_sz = serial_path.stat().st_size
+                    except OSError:
+                        ser_sz = -1
+                    final_name = serial_cand if ser_sz == expected_size else _collision_safe_name(dest_dir, serial_cand)
+                else:
+                    final_name = serial_cand
+            else:
+                final_name = _collision_safe_name(dest_dir, final_name)
+            final_path = dest_dir / final_name
+
     tmp_path = dest_dir / f"~syncthing~{final_name}.tmp"
 
     try:
@@ -449,6 +501,8 @@ def route_converted_artifact(
     library_root: Path,
     config: PipelineConfig,
     dry_run: bool = False,
+    *,
+    overwrite_policy: str = "allow",
 ) -> tuple[list[Path], list[Path]]:
     """
     Route all output files of a `ConversionArtifact` into `library_root/<system_folder>`
@@ -461,7 +515,17 @@ def route_converted_artifact(
     routed: list[Path] = []
     playlists: list[Path] = []
 
-    for out_file in artifact.output_files:
+    def _copy_file(src_f: Path, dst_dir: Path, dst_name: str) -> Path:
+        return atomic_copy_to_destination(
+            src_f,
+            dst_dir,
+            dest_name=dst_name,
+            overwrite_policy=overwrite_policy,
+            product_serial=artifact.product_serial,
+            from_generic_stem=artifact.from_generic_stem,
+        )
+
+    for out_idx, out_file in enumerate(artifact.output_files):
         if out_file.is_dir() or (artifact.is_directory and out_file.suffix.lower() != ".dpt"):
             clean_dir_name = sanitize_rom_stem(out_file.name)
             dir_target = (
@@ -475,12 +539,22 @@ def route_converted_artifact(
                 routed.append(atomic_copy_directory_to_destination(out_file, dir_target, dest_name=clean_dir_name))
             continue
 
-        clean_stem = (
-            out_file.stem
-            if sys_cfg.archive_policy == ArchivePolicy.PASSTHROUGH
-            else sanitize_rom_stem(out_file.stem)
-        )
-        clean_name = f"{clean_stem}{out_file.suffix}"
+        if (
+            not artifact.converted
+            and out_idx == 0
+            and sys_cfg.archive_policy != ArchivePolicy.PASSTHROUGH
+            and artifact.canonical_stem
+            and out_file.suffix.lower() not in (".sbi", ".dpt", ".zrif")
+        ):
+            clean_stem = artifact.canonical_stem
+            out_suffix = out_file.suffix.lower() if out_file.suffix.isupper() else out_file.suffix
+        elif sys_cfg.archive_policy == ArchivePolicy.PASSTHROUGH:
+            clean_stem = out_file.stem
+            out_suffix = out_file.suffix
+        else:
+            clean_stem = sanitize_rom_stem(out_file.stem)
+            out_suffix = out_file.suffix
+        clean_name = f"{clean_stem}{out_suffix}"
 
         # 1a. Install-only 3DS `.cia` updates/DLC -> `3ds/_cia_install/`
         if artifact.system_id == "3ds" and artifact.is_installable_cia and config.conversion.cia_subdir:
@@ -488,7 +562,7 @@ def route_converted_artifact(
             if dry_run:
                 routed.append(target_dir / clean_name)
             else:
-                routed.append(atomic_copy_to_destination(out_file, target_dir, dest_name=clean_name))
+                routed.append(_copy_file(out_file, target_dir, clean_name))
                 _ensure_folder_guide(target_dir, _CIA_FOLDER_GUIDE)
             continue
 
@@ -509,7 +583,7 @@ def route_converted_artifact(
             if dry_run:
                 routed.append(target_dir / clean_name)
             else:
-                routed.append(atomic_copy_to_destination(out_file, target_dir, dest_name=clean_name))
+                routed.append(_copy_file(out_file, target_dir, clean_name))
                 _ensure_folder_guide(target_dir, _VITA_ADDONS_GUIDE)
             continue
 
@@ -523,7 +597,7 @@ def route_converted_artifact(
             if dry_run:
                 routed.append(sub_dir / clean_name)
             else:
-                routed.append(atomic_copy_to_destination(out_file, sub_dir, dest_name=clean_name))
+                routed.append(_copy_file(out_file, sub_dir, clean_name))
             continue
 
         # 3. Multi-Disc Optical Games -> `<system>/_discs/` + `<system>/<Title>.m3u`
@@ -546,7 +620,7 @@ def route_converted_artifact(
                 if not is_sbi:
                     playlists.append(system_dir / f"{base_title}.m3u")
             else:
-                routed.append(atomic_copy_to_destination(out_file, disc_dest_dir, dest_name=clean_name))
+                routed.append(_copy_file(out_file, disc_dest_dir, clean_name))
                 if not is_sbi:
                     playlists.append(update_m3u_playlist(system_dir, subdir, base_title))
             continue
@@ -555,7 +629,7 @@ def route_converted_artifact(
         if dry_run:
             routed.append(system_dir / clean_name)
         else:
-            routed.append(atomic_copy_to_destination(out_file, system_dir, dest_name=clean_name))
+            routed.append(_copy_file(out_file, system_dir, clean_name))
 
     return routed, playlists
 
@@ -608,14 +682,31 @@ def _finalize_source_item(
     if had_quarantine and action == PostProcessAction.DELETE:
         action = PostProcessAction.MOVE
 
-    # If `source_path` is a loose `.cue`, `.gdi`, or `.pkg`, gather its companion files before moving it
+    # Gather companion tracks, subchannel sidecars, split WBFS parts, and multi-volume archive parts
     companion_tracks: list[Path] = []
-    if source_path.is_file() and source_path.suffix.lower() == ".cue":
-        companion_tracks = parse_cue_tracks(source_path)
-    elif source_path.is_file() and source_path.suffix.lower() == ".gdi":
-        companion_tracks = parse_gdi_tracks(source_path)
-    elif source_path.is_file() and source_path.suffix.lower() == ".pkg":
-        companion_tracks = list(_find_pkg_license_companions(source_path))
+    if source_path.is_file():
+        src_ext = source_path.suffix.lower()
+        if src_ext == ".cue":
+            cue_tracks = parse_cue_tracks(source_path)
+            cue_sidecars = list(find_cue_sidecar_companions(source_path, tuple(cue_tracks)))
+            companion_tracks = list(dict.fromkeys([*cue_tracks, *cue_sidecars]))
+        elif src_ext == ".gdi":
+            companion_tracks = parse_gdi_tracks(source_path)
+        elif src_ext == ".ccd":
+            companion_tracks = parse_ccd_companions(source_path)
+        elif src_ext == ".mds":
+            companion_tracks = parse_mds_companions(source_path)
+        elif src_ext == ".wbfs":
+            companion_tracks = list(find_wbfs_split_companions(source_path))
+        elif src_ext == ".pkg":
+            companion_tracks = list(_find_pkg_license_companions(source_path))
+
+        mp = classify_multipart_archive(source_path)
+        if mp is not None:
+            _, all_vols = mp
+            for vol in all_vols:
+                if vol.resolve() != resolved_src and vol not in companion_tracks:
+                    companion_tracks.append(vol)
 
     # Gamarr writes `<dest>.gamarr.json` next to imported ROM files in `drop/<platform>/`
     gamarr_sidecar = source_path.parent / f"{source_path.name}.gamarr.json"
@@ -807,7 +898,7 @@ def _process_identified_list(
                 continue
             if item.primary_file.suffix.lower() in (".pbp", ".m3u"):
                 continue
-            clean_stem = sanitize_rom_stem(item.primary_file.stem, item.companion_files)
+            clean_stem = effective_rom_stem(item)
             parsed = parse_multidisc_info(clean_stem)
             if parsed is None:
                 continue
@@ -878,7 +969,9 @@ def _process_identified_list(
                 job_dir,
                 config,
             )
-            r_files, m_files = route_converted_artifact(pbp_artifact, library_root, config, dry_run=False)
+            r_files, m_files = route_converted_artifact(
+                pbp_artifact, library_root, config, dry_run=False, overwrite_policy="upgrade"
+            )
             routed_all.extend(r_files)
             m3u_all.extend(m_files)
             superseded_all.extend(
@@ -924,21 +1017,392 @@ def _process_identified_list(
     return routed_all, m3u_all, quarantined_all, superseded_all
 
 
+_GENERIC_STEM_RE = re.compile(
+    r"^(?:"
+    r"eboot|game|disc|disk|rom|track(?:\s*0*\d+)?|image|iso|data|bin|dump|backup|"
+    r"untitled|download|file|romfile|gamefile|"
+    r"(?:cd|disc|disk|dvd|gd|side)[\s\-_]*0*(?:\d+|[a-h]|one|two|three|four)|"
+    r"(?:slus|scus|sles|sces|slps|scps|slpm|ulus|ules|ucus|uces|uljm|npjh|npuh|npug|pcs[a-i]|vljm|vljs)[_\-\s]?\d{3,5}|"
+    r"\d+|"
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r")$",
+    re.IGNORECASE,
+)
+_NUMERIC_OR_UUID_RE = re.compile(
+    r"^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{12,})$",
+    re.IGNORECASE,
+)
+_REGION_OR_META_TAG_RE = re.compile(
+    r"\((?:USA|Europe|Japan|World|UK|France|Germany|Spain|Italy|Korea|China|Australia|Brazil|Asia|"
+    r"En(?:,[A-Za-z]{2})*|Rev\s*\d+|v\d+(?:\.\d+)?|Beta|Proto|Unl|eShop|NTSC|PAL)\)",
+    re.IGNORECASE,
+)
+_STRUCTURAL_SUBDIR_NAMES: frozenset[str] = frozenset({
+    "code", "content", "meta", "sce_sys", "app", "patch", "addcont", "psp_game", "sysdir", "usrdir",
+})
+_ARCADE_SYSTEM_IDS: frozenset[str] = frozenset({"fbneo", "cps1", "cps2", "cps3", "neogeo"})
+
+
+def _is_generic_stem(stem: str) -> bool:
+    s = stem.strip()
+    return (not s) or bool(_GENERIC_STEM_RE.fullmatch(s))
+
+
+def _is_numeric_or_uuid_stem(stem: str) -> bool:
+    s = stem.strip()
+    return bool(s and _NUMERIC_OR_UUID_RE.fullmatch(s))
+
+
+def _extract_best_subfolder_name(primary_file: Path, stop_dir: Path | None = None) -> str | None:
+    """
+    Walk parent folders of `primary_file` strictly inside `stop_dir` (e.g. extracted archive root
+    or dropped directory) for a descriptive game folder name. Never walks outside `stop_dir`
+    so loose files in `drop/` never inherit `drop` as their game title.
+    """
+    if stop_dir is None:
+        return None
+    try:
+        stop_res = stop_dir.resolve()
+        cur = primary_file.resolve().parent
+    except OSError:
+        return None
+    for _ in range(5):
+        if cur == stop_res or not cur.is_relative_to(stop_res):
+            break
+        name = cur.name
+        if not name or _STAGING_DIR_NAME_RE.match(name):
+            break
+        low = name.lower()
+        if (
+            low not in _STRUCTURAL_SUBDIR_NAMES
+            and parse_disc_token_only(name) is None
+            and not _is_generic_stem(name)
+            and not _is_numeric_or_uuid_stem(name)
+        ):
+            cleaned = sanitize_rom_stem(name)
+            if cleaned and not _is_generic_stem(cleaned):
+                return cleaned
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def _is_single_game_item_set(
+    items: list[IdentificationResult],
+    staging_root: Path | None = None,
+) -> tuple[bool, bool]:
+    """
+    Classify `items` into `(is_single_game, is_multidisc_single_game)`:
+      - 1 identified item -> `(True, False)`
+      - 2+ identified items of the same `system_id` that represent discs 1..N of a single game
+        (distinct disc numbers via inner stem, subfolder `CD1/`/`CD2/`, or binary disc number,
+        sharing either generic stems or the same base title / internal title) -> `(True, True)`
+      - Otherwise (2+ distinct games) -> `(False, False)`
+    """
+    identified = [it for it in items if it.is_identified]
+    if len(identified) <= 1:
+        return True, False
+
+    sys_ids = {it.system_id for it in identified}
+    if len(sys_ids) != 1:
+        return False, False
+
+    disc_nums: list[int] = []
+    base_keys: set[str] = set()
+    internal_keys: set[str] = set()
+    all_generic_inner = True
+
+    for it in identified:
+        inner_clean = sanitize_rom_stem(it.primary_file.stem, it.companion_files)
+        md = parse_multidisc_info(inner_clean)
+        f_disc = extract_folder_disc_number(it.primary_file, stop_dir=staging_root)
+        b_disc = it.binary_disc_number if ((it.binary_disc_total or 0) >= 2 or (it.binary_disc_number or 0) >= 2) else None
+        d_num = (md[1] if md is not None else None) or f_disc or b_disc
+        if d_num is None:
+            return False, False
+        disc_nums.append(d_num)
+
+        if md is not None:
+            all_generic_inner = False
+            base_keys.add(md[0].lower())
+        elif not _is_generic_stem(inner_clean):
+            all_generic_inner = False
+            base_keys.add(inner_clean.lower())
+        if it.internal_title:
+            internal_keys.add(_sanitize_wiiu_title(it.internal_title).lower())
+
+    if len(set(disc_nums)) != len(disc_nums):
+        return False, False
+    if all_generic_inner or len(base_keys) == 1 or (not base_keys and len(internal_keys) == 1):
+        return True, True
+    return False, False
+
+
+def resolve_canonical_stem(
+    item: IdentificationResult,
+    source_path: Path,
+    *,
+    is_single_game: bool = True,
+    is_multidisc_single_game: bool = False,
+    staging_root: Path | None = None,
+) -> tuple[str, bool]:
+    """
+    Resolve the clean canonical output stem for `item` using outer-first naming with binary fallback:
+      1. Single-game (or multi-disc single-game) archive/folder: prioritize sanitized outer name
+         (unless outer is numeric/UUID or inner carries richer region/No-Intro metadata), merging
+         `(Disc N)` from inner stem, subfolder (`CD1/`), or `item.binary_disc_number`.
+      2. Multi-game pack: preserve each item's sanitized inner stem (or game subfolder name if inner
+         stem is generic like `eboot`, `game`, `disc`, `rom`, `track`).
+      3. Generic-stem fallback: whenever the chosen stem is still generic (or bare serial `slus_00594`),
+         replace with sanitized `item.internal_title` (+ `[item.product_serial]` if still ambiguous).
+
+    Returns `(canonical_stem, from_generic_stem)`.
+    """
+    inner_clean = sanitize_rom_stem(item.primary_file.stem, item.companion_files)
+    inner_is_generic = _is_generic_stem(inner_clean)
+    inner_md = parse_multidisc_info(inner_clean)
+    folder_disc = extract_folder_disc_number(item.primary_file, stop_dir=staging_root)
+    bin_disc = (
+        item.binary_disc_number
+        if (
+            item.binary_disc_number is not None
+            and (
+                (item.binary_disc_total or 0) >= 2
+                or item.binary_disc_number >= 2
+                or is_multidisc_single_game
+            )
+        )
+        else None
+    )
+    disc_num = (inner_md[1] if inner_md is not None else None) or folder_disc or bin_disc
+
+    source_is_dir = source_path.is_dir()
+    source_is_arc = (not source_is_dir) and is_archive(source_path)
+    source_is_container = source_is_dir or source_is_arc
+
+    outer_raw = source_path.name if source_is_dir else strip_archive_suffixes(source_path.name)
+    outer_clean = sanitize_rom_stem(outer_raw) if source_is_container else ""
+    outer_usable = (
+        bool(outer_clean)
+        and not _is_numeric_or_uuid_stem(outer_clean)
+        and not _is_generic_stem(outer_clean)
+        and not _STAGING_DIR_NAME_RE.match(outer_clean)
+    )
+    subfolder_clean = _extract_best_subfolder_name(item.primary_file, stop_dir=staging_root)
+
+    if source_is_container and is_single_game:
+        if source_is_dir:
+            if not inner_is_generic:
+                chosen = inner_clean
+            elif outer_usable:
+                chosen = outer_clean
+            elif subfolder_clean:
+                chosen = subfolder_clean
+            else:
+                chosen = inner_clean
+        else:
+            if not outer_usable:
+                chosen = inner_clean if not inner_is_generic else (subfolder_clean or inner_clean)
+            elif inner_is_generic:
+                chosen = outer_clean
+            elif inner_md is not None and inner_md[0].lower() == outer_clean.lower():
+                chosen = inner_clean
+            elif _REGION_OR_META_TAG_RE.search(inner_clean) and not _REGION_OR_META_TAG_RE.search(outer_clean):
+                chosen = inner_clean
+            elif (" " in inner_clean) and (" " not in outer_clean):
+                chosen = inner_clean
+            else:
+                chosen = outer_clean
+    else:
+        if not inner_is_generic:
+            chosen = inner_clean
+        elif subfolder_clean:
+            chosen = subfolder_clean
+        else:
+            chosen = inner_clean
+
+    # Step 3: Generic-stem fallback -> internal binary header title (+ product serial if still ambiguous)
+    if _is_generic_stem(chosen):
+        bin_title = _sanitize_wiiu_title(item.internal_title) if item.internal_title else ""
+        if bin_title:
+            chosen = bin_title
+            if (_is_generic_stem(chosen) or len(chosen) <= 3) and item.product_serial:
+                chosen = f"{chosen} [{item.product_serial}]"
+        elif item.product_serial:
+            norm_chosen = chosen.lower().replace("_", "-")
+            if norm_chosen != item.product_serial.lower():
+                chosen = f"{chosen} [{item.product_serial}]"
+
+    # Step 4: Merge/append `(Disc N)` if known and missing from `chosen`
+    if disc_num is not None and parse_multidisc_info(chosen) is None:
+        chosen = f"{chosen} (Disc {disc_num})"
+
+    return chosen or inner_clean, inner_is_generic
+
+
+def _enrich_identified_naming(
+    items: list[IdentificationResult],
+    source_path: Path,
+    staging_root: Path | None = None,
+) -> list[IdentificationResult]:
+    """
+    Apply outer-first naming, folder/binary disc merging, generic-stem binary title fallback,
+    and Wii U / PS Vita root title fallbacks across `items`.
+    """
+    if not items:
+        return []
+
+    outer_fallback = sanitize_rom_stem(
+        source_path.name if source_path.is_dir() else strip_archive_suffixes(source_path.name)
+    )
+    is_single_game, is_multidisc_single = _is_single_game_item_set(items, staging_root=staging_root)
+
+    out: list[IdentificationResult] = []
+    for it in items:
+        if not it.is_identified or it.system_id in _ARCADE_SYSTEM_IDS:
+            out.append(it)
+            continue
+
+        updated = it
+        if updated.system_id == "wiiu" and not updated.wiiu_clean_title and outer_fallback:
+            updated = dataclass_replace(updated, wiiu_clean_title=outer_fallback)
+        elif updated.system_id == "psvita" and not updated.vita_clean_title and outer_fallback:
+            updated = dataclass_replace(updated, vita_clean_title=outer_fallback)
+
+        canon_stem, from_generic = resolve_canonical_stem(
+            updated,
+            source_path,
+            is_single_game=is_single_game,
+            is_multidisc_single_game=is_multidisc_single,
+            staging_root=staging_root,
+        )
+        updated = dataclass_replace(
+            updated,
+            canonical_stem=canon_stem,
+            from_generic_stem=from_generic,
+        )
+        out.append(updated)
+    return out
+
+
 def _normalize_wiiu_root_titles(
     items: list[IdentificationResult],
     source_path: Path,
+    staging_root: Path | None = None,
 ) -> list[IdentificationResult]:
-    """Populate a fallback clean title from `source_path` for root-extracted Wii U / PS Vita folders."""
-    fallback = sanitize_rom_stem(source_path.stem if source_path.is_file() else source_path.name)
-    out: list[IdentificationResult] = []
-    for it in items:
-        if it.system_id == "wiiu" and not it.wiiu_clean_title and fallback:
-            out.append(dataclass_replace(it, wiiu_clean_title=fallback))
-        elif it.system_id == "psvita" and not it.vita_clean_title and fallback:
-            out.append(dataclass_replace(it, vita_clean_title=fallback))
-        else:
-            out.append(it)
-    return out
+    """Compatibility alias delegating to `_enrich_identified_naming`."""
+    return _enrich_identified_naming(items, source_path, staging_root=staging_root)
+
+
+def _unpack_nested_archives_in_staging(
+    root_dir: Path,
+    config: PipelineConfig,
+    *,
+    dry_run: bool,
+    logical_sizes: dict[Path, int],
+    max_depth: int = 2,
+) -> list[IdentificationResult]:
+    """
+    Bounded recursive archive extraction (`depth <= max_depth`) inside `.staging/`:
+      - Unpacks nested `.zip`, `.7z`, `.rar`, `.001`, `.gz`/`.xz`/`.bz2`/`.zst`, and `.ecm` archives.
+      - Single-stream wrappers (`.ecm`/`.gz`/`.xz`/`.bz2`/`.zst`) decompress directly into `inner.parent`
+        so a companion `.cue` referencing `Game.bin` next to `Game.bin.ecm` resolves immediately.
+      - Inner Arcade romsets (`inspect_archive(inner).is_arcade`) are NEVER extracted and are
+        returned as `IdentificationResult`s so they pass through cleanly.
+    """
+    preserved_arcade: list[IdentificationResult] = []
+    preserved_paths: set[Path] = set()
+
+    for _depth in range(max_depth):
+        nested_arcs = sorted(
+            (
+                p.resolve()
+                for p in root_dir.rglob("*")
+                if p.is_file()
+                and is_archive(p)
+                and not is_secondary_multipart_volume(p)
+                and p.resolve() not in preserved_paths
+            ),
+            key=lambda p: (len(p.parts), str(p).lower()),
+        )
+        if not nested_arcs:
+            break
+
+        unpacked_any = False
+        for inner_arc in nested_arcs:
+            if not inner_arc.is_file():
+                continue
+
+            ext = inner_arc.suffix.lower()
+            if dry_run and ext not in SINGLE_STREAM_ARCHIVE_EXTENSIONS:
+                log_sz = logical_sizes.get(inner_arc.resolve(), 0)
+                try:
+                    actual_sz = inner_arc.stat().st_size
+                except OSError:
+                    actual_sz = 0
+                if log_sz > actual_sz > 0:
+                    raise TruncatedPreviewError(
+                        f"Nested archive `{inner_arc.name}` truncated in preview ({actual_sz}/{log_sz} B)"
+                    )
+
+            try:
+                inner_info = inspect_archive(inner_arc, config)
+            except Exception:
+                if dry_run:
+                    raise TruncatedPreviewError(f"Failed inspecting nested preview archive `{inner_arc.name}`")
+                raise
+
+            if inner_info.is_arcade and inner_info.arcade_system_id in config.systems:
+                preserved_paths.add(inner_arc)
+                preserved_arcade.append(
+                    IdentificationResult(
+                        system_id=inner_info.arcade_system_id,
+                        method=inner_info.detection_method or DetectionMethod.ARCADE_CHIP_HEURISTIC,
+                        confidence="high",
+                        reason=inner_info.reason,
+                        primary_file=inner_arc,
+                    )
+                )
+                continue
+
+            # Determine destination inside `root_dir`
+            if ext in SINGLE_STREAM_ARCHIVE_EXTENSIONS:
+                dest_dir = inner_arc.parent
+            else:
+                base_sub = sanitize_rom_stem(strip_archive_suffixes(inner_arc.name)) or inner_arc.stem
+                dest_dir = inner_arc.parent / base_sub
+                suffix_idx = 1
+                while dest_dir.exists():
+                    dest_dir = inner_arc.parent / f"{base_sub}_{suffix_idx}"
+                    suffix_idx += 1
+
+            # Collect multipart sibling parts before extraction so all parts get removed afterward
+            mp = classify_multipart_archive(inner_arc)
+            parts_to_remove = list(mp[1]) if mp is not None else [inner_arc]
+
+            if dry_run:
+                _, sub_sizes = extract_header_preview_to_staging(
+                    inner_info,
+                    config,
+                    target_dir=dest_dir,
+                )
+                logical_sizes.update(sub_sizes)
+            else:
+                extract_archive_to_staging(
+                    inner_info,
+                    config,
+                    target_dir=dest_dir,
+                )
+
+            for part in parts_to_remove:
+                part.unlink(missing_ok=True)
+            unpacked_any = True
+
+        if not unpacked_any:
+            break
+
+    return preserved_arcade
 
 
 def _should_quarantine_source_archive_whole(
@@ -979,12 +1443,16 @@ def _stage_and_identify_archive(
     dry_run: bool,
     job_dir: Path,
     sub_id: str = "",
+    platform_hint: str | None = None,
 ) -> tuple[Path, list[IdentificationResult]]:
     """
     Stage `arc_info` inside `job_dir` (header-preview with full fallback in `dry_run`,
-    or full extraction in live mode) and return `(staged_dir, normalized_items)`.
+    or full extraction in live mode), unpack bounded nested archives (`depth <= 2`),
+    and return `(staged_dir, enriched_items)`.
     """
     job_rel = f"{job_dir.name}/{sub_id}" if sub_id else job_dir.name
+    nested_arcade_items: list[IdentificationResult] = []
+
     if dry_run:
         preview_target = job_dir / (f"_preview_{sub_id}" if sub_id else "_preview")
         p_dir, logical_sizes = extract_header_preview_to_staging(
@@ -993,29 +1461,54 @@ def _stage_and_identify_archive(
             target_dir=preview_target,
         )
         try:
+            nested_arcade_items = _unpack_nested_archives_in_staging(
+                p_dir,
+                config,
+                dry_run=True,
+                logical_sizes=logical_sizes,
+                max_depth=2,
+            )
             items = identify_directory(
                 p_dir,
                 logical_sizes=logical_sizes,
                 chdman_bin=config.binaries.chdman,
                 project_root=config.paths.project_root,
+                platform_hint=platform_hint,
             )
             active_dir = p_dir
         except TruncatedPreviewError:
             active_dir = extract_archive_to_staging(arc_info, config, job_id=job_rel)
+            nested_arcade_items = _unpack_nested_archives_in_staging(
+                active_dir,
+                config,
+                dry_run=False,
+                logical_sizes={},
+                max_depth=2,
+            )
             items = identify_directory(
                 active_dir,
                 chdman_bin=config.binaries.chdman,
                 project_root=config.paths.project_root,
+                platform_hint=platform_hint,
             )
     else:
         active_dir = extract_archive_to_staging(arc_info, config, job_id=job_rel)
+        nested_arcade_items = _unpack_nested_archives_in_staging(
+            active_dir,
+            config,
+            dry_run=False,
+            logical_sizes={},
+            max_depth=2,
+        )
         items = identify_directory(
             active_dir,
             chdman_bin=config.binaries.chdman,
             project_root=config.paths.project_root,
+            platform_hint=platform_hint,
         )
 
-    return active_dir, _normalize_wiiu_root_titles(items, source_path)
+    combined = [*nested_arcade_items, *items]
+    return active_dir, _enrich_identified_naming(combined, source_path, staging_root=active_dir)
 
 
 def _finalize_sources(
@@ -1242,15 +1735,17 @@ def ingest_switch_bundle(
         loose_candidates: list[Path] = []
 
         for idx, s in enumerate(srcs):
-            if s.is_file() and is_archive(s):
+            if s.is_file() and is_archive(s) and not is_secondary_multipart_volume(s):
                 archives_to_extract.append((f"src_{idx}", s))
             elif s.is_dir():
                 for child in sorted(p for p in s.rglob("*") if p.is_file()):
+                    if is_secondary_multipart_volume(child):
+                        continue
                     if is_archive(child):
                         archives_to_extract.append((f"src_{idx}_arc_{len(archives_to_extract)}", child))
                     else:
                         loose_candidates.append(child)
-            elif s.is_file():
+            elif s.is_file() and not is_secondary_multipart_volume(s):
                 loose_candidates.append(s)
 
         inspected_arcs = [(sub_label, inspect_archive(arc_p, config)) for sub_label, arc_p in archives_to_extract]
@@ -1281,6 +1776,13 @@ def ingest_switch_bundle(
                 arc_info,
                 config,
                 job_id=f"{job_dir.name}/{sub_label}",
+            )
+            _unpack_nested_archives_in_staging(
+                extracted_sub,
+                config,
+                dry_run=False,
+                logical_sizes={},
+                max_depth=2,
             )
             for extr_file in sorted(p for p in extracted_sub.rglob("*") if p.is_file()):
                 _collect_candidate_file(extr_file)
@@ -1396,7 +1898,9 @@ def ingest_switch_bundle(
                 is_multifile_switch=is_multi,
             )
             artifact = convert_identified_item(id_item, conv_sub, config)
-            r_f, m_f = route_converted_artifact(artifact, library_root, config, dry_run=False)
+            r_f, m_f = route_converted_artifact(
+                artifact, library_root, config, dry_run=False, overwrite_policy="upgrade"
+            )
             routed_files.extend(r_f)
             m3u_files.extend(m_f)
 
@@ -1478,7 +1982,7 @@ def probe_multidisc_source_title(path: Path) -> tuple[str, int] | None:
     `(clean_base_title, disc_number)` so sibling archives/files in `watch_dir`
     can be bundled into a single multi-disc `.pbp` or `.m3u` pass.
     """
-    raw_stem = path.name if path.is_dir() else path.stem
+    raw_stem = path.name if path.is_dir() else strip_archive_suffixes(path.name)
     return parse_multidisc_info(sanitize_rom_stem(raw_stem))
 
 
@@ -1540,6 +2044,7 @@ def ingest_multidisc_bundle(
     config: PipelineConfig,
     dry_run: bool = False,
     keep_source: bool = False,
+    platform_hint: str | None = None,
 ) -> RoutingOutcome:
     """
     Unified ingestion for 2+ sibling `(Disc 1..N)` archives/files/folders sharing a game title
@@ -1549,7 +2054,13 @@ def ingest_multidisc_bundle(
     if not source_paths:
         raise RoutingError("No source paths provided for multi-disc bundle ingestion.")
     if len(source_paths) == 1:
-        return ingest_target(source_paths[0], config, dry_run=dry_run, keep_source=keep_source)
+        return ingest_target(
+            source_paths[0],
+            config,
+            dry_run=dry_run,
+            keep_source=keep_source,
+            platform_hint=platform_hint,
+        )
 
     srcs = [p.expanduser().resolve() for p in source_paths]
     for s in srcs:
@@ -1575,6 +2086,9 @@ def ingest_multidisc_bundle(
 
         combined_items: list[IdentificationResult] = []
         for idx, s in enumerate(srcs):
+            eff_hint = platform_hint or resolve_platform_hint_for_path(
+                s, config.paths.watch_dir, config.systems
+            )
             if idx in arc_map:
                 arc_info = arc_map[idx]
                 if arc_info.is_arcade and arc_info.arcade_system_id in config.systems:
@@ -1595,27 +2109,28 @@ def ingest_multidisc_bundle(
                         dry_run=dry_run,
                         job_dir=job_dir,
                         sub_id=f"src_{idx}",
+                        platform_hint=eff_hint,
                     )
                     if _should_quarantine_source_archive_whole(sub_items, config):
                         quarantined_files.append(route_to_quarantine(s, config, dry_run=dry_run))
                     else:
                         combined_items.extend(sub_items)
             elif s.is_dir():
-                combined_items.extend(
-                    identify_directory(
-                        s,
-                        chdman_bin=config.binaries.chdman,
-                        project_root=config.paths.project_root,
-                    )
+                dir_items = identify_directory(
+                    s,
+                    chdman_bin=config.binaries.chdman,
+                    project_root=config.paths.project_root,
+                    platform_hint=eff_hint,
                 )
+                combined_items.extend(_enrich_identified_naming(dir_items, s, staging_root=s))
             else:
-                combined_items.append(
-                    identify_single_file(
-                        s,
-                        chdman_bin=config.binaries.chdman,
-                        project_root=config.paths.project_root,
-                    )
+                single_it = identify_single_file(
+                    s,
+                    chdman_bin=config.binaries.chdman,
+                    project_root=config.paths.project_root,
+                    platform_hint=eff_hint,
                 )
+                combined_items.extend(_enrich_identified_naming([single_it], s))
 
         if combined_items:
             r_f, m_f, q_f, s_f = _process_identified_list(
@@ -1648,6 +2163,7 @@ def _ingest_archive_source(
     library_root: Path,
     config: PipelineConfig,
     dry_run: bool,
+    platform_hint: str | None = None,
 ) -> tuple[list[Path], list[Path], list[Path], list[Path]]:
     """Inspect, extract (if non-arcade/non-keep_zip), convert, and route a single archive source."""
     arc_info = inspect_archive(src, config)
@@ -1687,6 +2203,7 @@ def _ingest_archive_source(
         config,
         dry_run=dry_run,
         job_dir=job_dir,
+        platform_hint=platform_hint,
     )
     if _should_quarantine_source_archive_whole(items, config):
         return [], [], [route_to_quarantine(src, config, dry_run=dry_run)], []
@@ -1701,6 +2218,7 @@ def _ingest_directory_source(
     library_root: Path,
     config: PipelineConfig,
     dry_run: bool,
+    platform_hint: str | None = None,
 ) -> tuple[list[Path], list[Path], list[Path], list[Path]]:
     """Identify, convert, and route a dropped directory (including any nested archives)."""
     routed_files: list[Path] = []
@@ -1709,13 +2227,15 @@ def _ingest_directory_source(
     superseded_files: list[Path] = []
 
     job_dir.mkdir(parents=True, exist_ok=True)
-    loose_items = _normalize_wiiu_root_titles(
+    loose_items = _enrich_identified_naming(
         identify_directory(
             src,
             chdman_bin=config.binaries.chdman,
             project_root=config.paths.project_root,
+            platform_hint=platform_hint,
         ),
         src,
+        staging_root=src,
     )
     if loose_items:
         r_f, m_f, q_f, s_f = _process_identified_list(
@@ -1726,8 +2246,11 @@ def _ingest_directory_source(
         quarantined_files.extend(q_f)
         superseded_files.extend(s_f)
 
-    # Also process any archives nested inside the dropped folder (keep_source=True until parent finishes)
-    nested_archives = sorted(p for p in src.rglob("*") if p.is_file() and is_archive(p))
+    # Also process any primary archives nested inside the dropped folder (keep_source=True until parent finishes)
+    nested_archives = sorted(
+        p for p in src.rglob("*")
+        if p.is_file() and is_archive(p) and not is_secondary_multipart_volume(p)
+    )
     for b_kind, b_paths in group_ingestion_batches(nested_archives, config):
         sub_outcome = execute_ingestion_batch(
             b_kind,
@@ -1735,6 +2258,7 @@ def _ingest_directory_source(
             config,
             dry_run=dry_run,
             keep_source=True,
+            platform_hint=platform_hint,
         )
         routed_files.extend(sub_outcome.routed_files)
         m3u_files.extend(sub_outcome.m3u_playlists)
@@ -1749,11 +2273,12 @@ def ingest_target(
     config: PipelineConfig,
     dry_run: bool = False,
     keep_source: bool = False,
+    platform_hint: str | None = None,
 ) -> RoutingOutcome:
     """
     End-to-end atomic ingestion pipeline for a single archive, ROM/disc file, or folder:
       1. Inspect & extract (if non-arcade archive) into `.staging/<job_uuid>/`
-      2. Identify target console(s) via extension & binary magic headers
+      2. Identify target console(s) via binary headers, descriptors, bucket hints, & extension fallback
       3. Convert to optimal format (`.chd`, multi-disc PS1 `.pbp`, `.rvz`, merged Switch `.xci`, `.cci`)
       4. Commit atomically to `library_root` (`~syncthing~*.tmp` -> `os.replace`) + `.m3u`
       5. Clean up `.staging/<job_uuid>/` and move/delete `source_path`
@@ -1762,6 +2287,10 @@ def ingest_target(
     src = source_path.expanduser().resolve()
     if not src.exists():
         raise RoutingError(f"Source path does not exist: {src}")
+
+    effective_hint = platform_hint or resolve_platform_hint_for_path(
+        src, config.paths.watch_dir, config.systems
+    )
 
     # Auto-install recognized console keys / PS Vita `.tsv` license DBs dropped into `drop/`
     if src.is_file() and is_recognized_key_or_tsv_drop(src):
@@ -1800,11 +2329,11 @@ def ingest_target(
     with StagingJobDir(config) as job_dir:
         if src.is_file() and is_archive(src):
             routed_files, m3u_files, quarantined_files, superseded_files = _ingest_archive_source(
-                src, job_dir, library_root, config, dry_run=dry_run
+                src, job_dir, library_root, config, dry_run=dry_run, platform_hint=effective_hint
             )
         elif src.is_dir():
             routed_files, m3u_files, quarantined_files, superseded_files = _ingest_directory_source(
-                src, job_dir, library_root, config, dry_run=dry_run
+                src, job_dir, library_root, config, dry_run=dry_run, platform_hint=effective_hint
             )
         else:
             job_dir.mkdir(parents=True, exist_ok=True)
@@ -1812,9 +2341,11 @@ def ingest_target(
                 src,
                 chdman_bin=config.binaries.chdman,
                 project_root=config.paths.project_root,
+                platform_hint=effective_hint,
             )
+            enriched = _enrich_identified_naming([single_item], src)
             routed_files, m3u_files, quarantined_files, superseded_files = _process_identified_list(
-                [single_item], job_dir, library_root, config, dry_run=dry_run
+                enriched, job_dir, library_root, config, dry_run=dry_run
             )
 
     return _build_routing_outcome(
@@ -1836,10 +2367,15 @@ def execute_ingestion_batch(
     *,
     dry_run: bool = False,
     keep_source: bool = False,
+    platform_hint: str | None = None,
 ) -> RoutingOutcome:
     """Execute a `(batch_kind, batch)` tuple produced by `group_ingestion_batches`."""
     if batch_kind == "switch" and len(batch) > 1:
         return ingest_switch_bundle(batch, config, dry_run=dry_run, keep_source=keep_source)
     if batch_kind == "multidisc" and len(batch) > 1:
-        return ingest_multidisc_bundle(batch, config, dry_run=dry_run, keep_source=keep_source)
-    return ingest_target(batch[0], config, dry_run=dry_run, keep_source=keep_source)
+        return ingest_multidisc_bundle(
+            batch, config, dry_run=dry_run, keep_source=keep_source, platform_hint=platform_hint
+        )
+    return ingest_target(
+        batch[0], config, dry_run=dry_run, keep_source=keep_source, platform_hint=platform_hint
+    )

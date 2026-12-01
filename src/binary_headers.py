@@ -879,6 +879,27 @@ class CisoSectorReader:
                 return True, lba
         return False, 16
 
+    def unpack_to_stream(self, dst_fh: BinaryIO) -> int:
+        """Stream all decompressed logical ISO blocks sequentially into `dst_fh`, returning bytes written."""
+        written = 0
+        remaining = self.logical_file_size
+        zero_block = b"\x00" * self.block_size
+        for block_idx in range(self.total_blocks):
+            if remaining <= 0:
+                break
+            block = self._read_block(block_idx)
+            # Evict immediately so multi-GB sequential unpacks keep O(1) memory
+            self._block_cache.pop(block_idx, None)
+            if not block:
+                block = zero_block
+            elif len(block) < self.block_size:
+                block = block + (b"\x00" * (self.block_size - len(block)))
+            take = min(len(block), remaining)
+            dst_fh.write(block[:take])
+            written += take
+            remaining -= take
+        return written
+
 
 def _parse_iso9660_dir_records(dir_bytes: bytes) -> dict[str, tuple[int, int, int]]:
     """Parse ISO9660 directory records into `{UPPER_NAME: (extent_lba, data_length, file_flags)}`."""

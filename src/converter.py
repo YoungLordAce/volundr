@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 import os
 from pathlib import Path
 import re
@@ -12,6 +12,7 @@ import sys
 import uuid
 import zipfile
 
+from src.binary_headers import CisoSectorReader
 from src.constants import CD_SUBCHANNEL_EXTENSIONS
 from src.ctr_decrypt import (
     CtrDecryptionError,
@@ -106,6 +107,40 @@ CD_CHD_SYSTEMS: frozenset[str] = frozenset({
 DOLPHIN_CONVERTIBLE_EXTS: frozenset[str] = frozenset({
     ".iso", ".gcm", ".wbfs", ".ciso", ".gcz", ".wia",
 })
+
+CSO_COMPRESSED_EXTS: frozenset[str] = frozenset({".cso", ".zso", ".ciso"})
+
+
+def effective_rom_stem(item: IdentificationResult) -> str:
+    """Return the resolved `canonical_stem` if set, otherwise `sanitize_rom_stem(primary.stem)`."""
+    if item.canonical_stem:
+        return item.canonical_stem
+    return sanitize_rom_stem(item.primary_file.stem, item.companion_files)
+
+
+def _is_psp_ps2_cso_container(path: Path) -> bool:
+    """Return True if `path` is a PSP/PS2 `CISO`/`ZISO` container (distinct from Dolphin `CISO`)."""
+    try:
+        with path.open("rb") as fh:
+            CisoSectorReader(fh)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _unpack_cso_to_iso(cso_path: Path, out_iso: Path) -> None:
+    """Decompress a PSP/PS2 `.cso`/`.zso`/`.ciso` container to a temporary `.iso` for `chdman`."""
+    try:
+        with cso_path.open("rb") as fin:
+            reader = CisoSectorReader(fin)
+            with out_iso.open("wb") as fout:
+                written = reader.unpack_to_stream(fout)
+    except Exception as exc:
+        out_iso.unlink(missing_ok=True)
+        raise ConversionError(f"Failed decompressing `{cso_path.name}` to `.iso`: {exc}") from exc
+    if written <= 0:
+        out_iso.unlink(missing_ok=True)
+        raise ConversionError(f"Decompressing `{cso_path.name}` produced 0 bytes.")
 
 
 def _run_streaming_subprocess(
@@ -247,6 +282,15 @@ def _prepare_cd_input_for_chdman(
 
         return input_path
 
+    if ext in (".ccd", ".mds"):
+        backing = next(
+            (c for c in companion_files if c.suffix.lower() in (".img", ".mdf", ".bin", ".raw", ".iso")),
+            None,
+        )
+        if backing is not None and backing.is_file():
+            input_path = backing
+            ext = backing.suffix.lower()
+
     if ext in (".bin", ".img", ".raw", ".mdf"):
         track_mode = "MODE2/2352"
         try:
@@ -284,6 +328,7 @@ def _convert_chd(
     config: PipelineConfig,
     companion_files: tuple[Path, ...] = (),
     hunk_size: int | None = None,
+    output_stem: str | None = None,
 ) -> Path:
     chdman = config.binaries.chdman
     if chdman is None:
@@ -291,7 +336,7 @@ def _convert_chd(
             f"Cannot convert `{input_path.name}` to `.chd`: `chdman` binary not found."
         )
 
-    clean_stem = sanitize_rom_stem(input_path.stem, companion_files)
+    clean_stem = output_stem or sanitize_rom_stem(input_path.stem, companion_files)
     effective_input = (
         _prepare_cd_input_for_chdman(input_path, companion_files, job_dir, clean_stem)
         if subcommand == "createcd"
@@ -369,7 +414,7 @@ def _prepare_psx_disc_for_pbp(
         _verify_nonzero_output(out_bin, "chdman extractcd")
         return out_cue
 
-    if ext in (".cue", ".bin", ".img", ".raw", ".mdf"):
+    if ext in (".cue", ".bin", ".img", ".raw", ".mdf", ".ccd", ".mds"):
         return _prepare_cd_input_for_chdman(primary, item.companion_files, disc_dir, clean_stem)
 
     return primary
@@ -761,6 +806,7 @@ def _convert_rvz(
     config: PipelineConfig,
     companion_files: tuple[Path, ...] = (),
     system_id: str | None = None,
+    output_stem: str | None = None,
 ) -> Path:
     dolphin = config.binaries.dolphin_tool
     if dolphin is None:
@@ -769,7 +815,7 @@ def _convert_rvz(
             "Place `DolphinTool.exe` in `tools/dolphin/` or install Dolphin on PATH."
         )
 
-    clean_stem = sanitize_rom_stem(input_path.stem, companion_files)
+    clean_stem = output_stem or sanitize_rom_stem(input_path.stem, companion_files)
     out_rvz = _unique_staging_output(job_dir, clean_stem, ".rvz")
     conv = config.conversion
     effective_input, temp_iso = _prepare_dolphin_input_for_rvz(input_path, job_dir, system_id=system_id)
@@ -1511,7 +1557,7 @@ class CdChdStrategy(ConversionStrategy):
         sys_id = item.system_id
         primary = item.primary_file
         ext = primary.suffix.lower()
-        clean_stem = sanitize_rom_stem(primary.stem, item.companion_files)
+        clean_stem = effective_rom_stem(item)
         dest_dir = config.system_dest_dir(sys_id)
         prefix = _archive_prefix(item, config, from_archive)
 
@@ -1554,6 +1600,7 @@ class CdChdStrategy(ConversionStrategy):
         sys_id = item.system_id
         primary = item.primary_file
         ext = primary.suffix.lower()
+        clean_stem = effective_rom_stem(item)
         if ext in (".chd", ".pbp", ".m3u"):
             return ConversionArtifact(
                 system_id=sys_id,
@@ -1567,10 +1614,10 @@ class CdChdStrategy(ConversionStrategy):
             job_dir,
             config,
             companion_files=item.companion_files,
+            output_stem=clean_stem,
         )
         staged_sbis: list[Path] = []
         if sys_id == "psx":
-            clean_stem = sanitize_rom_stem(primary.stem, item.companion_files)
             staged_sbis = _stage_psx_sbi_sidecars(
                 item,
                 job_dir,
@@ -1588,7 +1635,7 @@ class CdChdStrategy(ConversionStrategy):
 
 
 class Ps2ChdStrategy(ConversionStrategy):
-    """Strategy for PlayStation 2 (`ps2`: DVD `.iso` -> `createdvd`, <750MB CD `.cue/.bin` -> `createcd`)."""
+    """Strategy for PlayStation 2 (`ps2`: DVD `.iso`/`.cso`/`.zso` -> `createdvd`, <750MB CD -> `createcd`)."""
 
     def matches(self, item: IdentificationResult, config: PipelineConfig) -> bool:
         return item.system_id == "ps2"
@@ -1604,7 +1651,7 @@ class Ps2ChdStrategy(ConversionStrategy):
     ) -> ConversionPlan:
         primary = item.primary_file
         ext = primary.suffix.lower()
-        clean_stem = sanitize_rom_stem(primary.stem, item.companion_files)
+        clean_stem = effective_rom_stem(item)
         dest_dir = config.system_dest_dir("ps2")
         prefix = _archive_prefix(item, config, from_archive)
 
@@ -1614,7 +1661,8 @@ class Ps2ChdStrategy(ConversionStrategy):
         else:
             out = job_dir / f"{clean_stem}.chd"
             subcmd = "createcd" if item.disc_media_type == "cd" else "createdvd"
-            desc = f"{prefix}chdman {subcmd} (.chd) -> {dest_dir}"
+            cso_step = f"Decompress {ext} -> " if ext in CSO_COMPRESSED_EXTS else ""
+            desc = f"{prefix}{cso_step}chdman {subcmd} (.chd) -> {dest_dir}"
 
         return ConversionPlan(
             artifact=ConversionArtifact(system_id="ps2", output_files=(out,), converted=(out != primary)),
@@ -1628,7 +1676,9 @@ class Ps2ChdStrategy(ConversionStrategy):
         config: PipelineConfig,
     ) -> ConversionArtifact:
         primary = item.primary_file
-        if primary.suffix.lower() == ".chd":
+        ext = primary.suffix.lower()
+        clean_stem = effective_rom_stem(item)
+        if ext == ".chd":
             return ConversionArtifact(
                 system_id="ps2",
                 output_files=(primary,),
@@ -1636,13 +1686,34 @@ class Ps2ChdStrategy(ConversionStrategy):
                 summary="Already `.chd`",
             )
         subcmd = "createcd" if item.disc_media_type == "cd" else "createdvd"
-        out_chd = _convert_chd(
-            subcommand=subcmd,
-            input_path=primary,
-            job_dir=job_dir,
-            config=config,
-            companion_files=item.companion_files,
-        )
+        effective_input = primary
+        temp_iso: Path | None = None
+        if ext in CSO_COMPRESSED_EXTS or _is_psp_ps2_cso_container(primary):
+            job_dir.mkdir(parents=True, exist_ok=True)
+            temp_iso = job_dir / f"_cso_unpacked_{uuid.uuid4().hex[:8]}.iso"
+            _unpack_cso_to_iso(primary, temp_iso)
+            effective_input = temp_iso
+        elif subcmd == "createdvd" and ext == ".mds":
+            backing = next(
+                (c for c in item.companion_files if c.suffix.lower() in (".mdf", ".iso")),
+                None,
+            )
+            if backing is not None and backing.is_file():
+                effective_input = backing
+
+        try:
+            out_chd = _convert_chd(
+                subcommand=subcmd,
+                input_path=effective_input,
+                job_dir=job_dir,
+                config=config,
+                companion_files=item.companion_files,
+                output_stem=clean_stem,
+            )
+        finally:
+            if temp_iso is not None:
+                temp_iso.unlink(missing_ok=True)
+
         return ConversionArtifact(
             system_id="ps2",
             output_files=(out_chd,),
@@ -1653,7 +1724,7 @@ class Ps2ChdStrategy(ConversionStrategy):
 
 
 class PspChdStrategy(ConversionStrategy):
-    """Strategy for PlayStation Portable (`psp`: `.iso` -> `chdman createdvd -hs 2048`)."""
+    """Strategy for PlayStation Portable (`psp`: `.iso`/`.cso`/`.zso` -> `chdman createdvd -hs 2048`)."""
 
     def matches(self, item: IdentificationResult, config: PipelineConfig) -> bool:
         return item.system_id == "psp"
@@ -1669,19 +1740,21 @@ class PspChdStrategy(ConversionStrategy):
     ) -> ConversionPlan:
         primary = item.primary_file
         ext = primary.suffix.lower()
-        clean_stem = sanitize_rom_stem(primary.stem, item.companion_files)
+        clean_stem = effective_rom_stem(item)
         dest_dir = config.system_dest_dir("psp")
         prefix = _archive_prefix(item, config, from_archive)
+        is_cso = ext in CSO_COMPRESSED_EXTS
 
-        if ext == ".iso" and config.conversion.psp_to_chd:
+        if (ext == ".iso" or is_cso) and config.conversion.psp_to_chd:
             out = job_dir / f"{clean_stem}.chd"
+            cso_step = f"Decompress {ext} -> " if is_cso else ""
+            desc = (
+                f"{prefix}{cso_step}chdman createdvd -hs {config.conversion.psp_hunk_size} "
+                f"(.chd) -> {dest_dir}"
+            )
         else:
             out = primary
-
-        if ext in (".chd", ".cso", ".pbp") or not config.conversion.psp_to_chd:
             desc = f"{prefix}Route {ext} as-is -> {dest_dir}"
-        else:
-            desc = f"{prefix}chdman createdvd -hs {config.conversion.psp_hunk_size} (.chd) -> {dest_dir}"
 
         return ConversionPlan(
             artifact=ConversionArtifact(system_id="psp", output_files=(out,), converted=(out != primary)),
@@ -1696,15 +1769,29 @@ class PspChdStrategy(ConversionStrategy):
     ) -> ConversionArtifact:
         primary = item.primary_file
         ext = primary.suffix.lower()
-        if ext == ".iso" and config.conversion.psp_to_chd:
-            out_chd = _convert_chd(
-                subcommand="createdvd",
-                input_path=primary,
-                job_dir=job_dir,
-                config=config,
-                companion_files=item.companion_files,
-                hunk_size=config.conversion.psp_hunk_size,
-            )
+        clean_stem = effective_rom_stem(item)
+        is_cso = ext in CSO_COMPRESSED_EXTS or (ext not in (".chd", ".pbp", ".iso") and _is_psp_ps2_cso_container(primary))
+        if (ext == ".iso" or is_cso) and config.conversion.psp_to_chd:
+            effective_input = primary
+            temp_iso: Path | None = None
+            if is_cso:
+                job_dir.mkdir(parents=True, exist_ok=True)
+                temp_iso = job_dir / f"_cso_unpacked_{uuid.uuid4().hex[:8]}.iso"
+                _unpack_cso_to_iso(primary, temp_iso)
+                effective_input = temp_iso
+            try:
+                out_chd = _convert_chd(
+                    subcommand="createdvd",
+                    input_path=effective_input,
+                    job_dir=job_dir,
+                    config=config,
+                    companion_files=item.companion_files,
+                    hunk_size=config.conversion.psp_hunk_size,
+                    output_stem=clean_stem,
+                )
+            finally:
+                if temp_iso is not None:
+                    temp_iso.unlink(missing_ok=True)
             return ConversionArtifact(
                 system_id="psp",
                 output_files=(out_chd,),
@@ -1742,7 +1829,7 @@ class DolphinRvzStrategy(ConversionStrategy):
         sys_id = item.system_id
         primary = item.primary_file
         ext = primary.suffix.lower()
-        clean_stem = sanitize_rom_stem(primary.stem, item.companion_files)
+        clean_stem = effective_rom_stem(item)
         dest_dir = config.system_dest_dir(sys_id)
         prefix = _archive_prefix(item, config, from_archive)
 
@@ -1773,6 +1860,7 @@ class DolphinRvzStrategy(ConversionStrategy):
         sys_id = item.system_id
         primary = item.primary_file
         ext = primary.suffix.lower()
+        clean_stem = effective_rom_stem(item)
         if ext in DOLPHIN_CONVERTIBLE_EXTS:
             out_rvz = _convert_rvz(
                 primary,
@@ -1780,6 +1868,7 @@ class DolphinRvzStrategy(ConversionStrategy):
                 config,
                 companion_files=item.companion_files,
                 system_id=sys_id,
+                output_stem=clean_stem,
             )
             return ConversionArtifact(
                 system_id=sys_id,
@@ -1885,7 +1974,7 @@ class Ctr3dsStrategy(ConversionStrategy):
     ) -> ConversionPlan:
         primary = item.primary_file
         ext = primary.suffix.lower()
-        clean_stem = sanitize_rom_stem(primary.stem, item.companion_files)
+        clean_stem = effective_rom_stem(item)
         dest_dir = config.system_dest_dir("3ds")
         prefix = _archive_prefix(item, config, from_archive)
 
@@ -1968,11 +2057,11 @@ class Ctr3dsStrategy(ConversionStrategy):
     ) -> ConversionArtifact:
         primary = item.primary_file
         ext = primary.suffix.lower()
+        clean_stem = effective_rom_stem(item)
         if item.is_installable_cia:
             if config.conversion.cia_games_to_cci and item.cia_category in ("game", "demo"):
                 can_conv, conv_note = can_convert_cia_game_to_cci(primary, config)
                 if can_conv:
-                    clean_stem = sanitize_rom_stem(primary.stem)
                     try:
                         out_cci = convert_cia_to_cci(primary, job_dir, config, clean_stem=clean_stem)
                     except CtrMissingSeedError as exc:
@@ -2010,7 +2099,6 @@ class Ctr3dsStrategy(ConversionStrategy):
                 summary=f"Installable 3DS `.cia` ({primary.name})",
             )
         if item.is_encrypted_3ds:
-            clean_stem = sanitize_rom_stem(primary.stem)
             try:
                 out_cci = decrypt_3ds_to_cci(primary, job_dir, config, clean_stem=clean_stem)
             except CtrDecryptionError as exc:
@@ -2029,7 +2117,7 @@ class Ctr3dsStrategy(ConversionStrategy):
             )
         if ext == ".3ds" and config.conversion.rename_3ds_to_cci:
             job_dir.mkdir(parents=True, exist_ok=True)
-            out_cci = _unique_staging_output(job_dir, primary.stem, ".cci")
+            out_cci = _unique_staging_output(job_dir, clean_stem, ".cci")
             if primary.resolve().is_relative_to(job_dir.resolve()):
                 primary.rename(out_cci)
             else:
@@ -2319,6 +2407,24 @@ def _select_strategy(item: IdentificationResult, config: PipelineConfig) -> Conv
     raise ConversionError(f"Cannot convert unidentified/unconfigured system: {item.system_id!r}")
 
 
+def _attach_artifact_metadata(
+    artifact: ConversionArtifact,
+    item: IdentificationResult,
+    config: PipelineConfig,
+) -> ConversionArtifact:
+    """Propagate resolved `canonical_stem`, `product_serial`, and `from_generic_stem` onto `artifact`."""
+    is_arcade_pass = (
+        artifact.system_id in config.systems
+        and config.systems[artifact.system_id].archive_policy == ArchivePolicy.PASSTHROUGH
+    )
+    return dataclass_replace(
+        artifact,
+        canonical_stem=artifact.canonical_stem or (None if is_arcade_pass else item.canonical_stem),
+        product_serial=artifact.product_serial or item.product_serial,
+        from_generic_stem=artifact.from_generic_stem or item.from_generic_stem,
+    )
+
+
 def plan_conversion(
     item: IdentificationResult,
     job_dir: Path,
@@ -2339,7 +2445,7 @@ def plan_conversion(
             requires_quarantine=True,
         )
     strategy = _select_strategy(item, config)
-    return strategy.plan(
+    plan = strategy.plan(
         item,
         job_dir,
         config,
@@ -2347,6 +2453,7 @@ def plan_conversion(
         archive_ext=archive_ext,
         psx_multidisc_peers=psx_multidisc_peers,
     )
+    return dataclass_replace(plan, artifact=_attach_artifact_metadata(plan.artifact, item, config))
 
 
 def build_dry_run_artifact(
@@ -2387,4 +2494,5 @@ def convert_identified_item(
     Source files outside `job_dir` are never modified in-place.
     """
     strategy = _select_strategy(item, config)
-    return strategy.execute(item, job_dir, config)
+    art = strategy.execute(item, job_dir, config)
+    return _attach_artifact_metadata(art, item, config)

@@ -31,6 +31,7 @@ class DetectionMethod(StrEnum):
     BINARY_MAGIC = "binary_magic"
     ISO9660_INSPECTION = "iso9660_inspection"
     DESCRIPTOR_TRACK_SNIFF = "descriptor_track_sniff"
+    PLATFORM_BUCKET_HINT = "platform_bucket_hint"
     UNIDENTIFIED = "unidentified"
 
 
@@ -102,6 +103,8 @@ class IdentificationResult:
     product_serial: str | None = None
     binary_disc_number: int | None = None
     binary_disc_total: int | None = None
+    canonical_stem: str | None = None
+    from_generic_stem: bool = False
 
     @property
     def is_identified(self) -> bool:
@@ -120,6 +123,9 @@ class ConversionArtifact:
     is_vita_addon: bool = False
     is_directory: bool = False
     summary: str = ""
+    canonical_stem: str | None = None
+    product_serial: str | None = None
+    from_generic_stem: bool = False
 
 
 @dataclass(frozen=True, slots=True)

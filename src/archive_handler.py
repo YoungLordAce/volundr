@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import bz2
 import functools
+import gzip
+import lzma
 import os
 import re
 import shlex
@@ -10,13 +13,14 @@ import shutil
 import subprocess
 import sys
 import threading
+from typing import BinaryIO
 import uuid
 import zipfile
 from pathlib import Path, PurePosixPath
 
 from src.arcade_db import classify_arcade_archive
 from src.config_loader import check_seven_zip_supports_rar
-from src.constants import SUPPORTED_ARCHIVE_EXTENSIONS
+from src.constants import SINGLE_STREAM_ARCHIVE_EXTENSIONS, SUPPORTED_ARCHIVE_EXTENSIONS
 from src.models import ArchiveEntry, ArchiveInspection, PipelineConfig
 from src.runner import run_capture, stream_stdout_slice
 
@@ -174,9 +178,450 @@ class StagingJobDir:
                 self._lock = None
 
 
+_PART_RAR_RE = re.compile(r"^(?P<base>.+)\.part(?P<digits>\d+)\.rar$", re.IGNORECASE)
+_SPLIT_NUM_ARCHIVE_RE = re.compile(r"^(?P<base>.+\.(?:7z|zip|rar))\.(?P<digits>\d{3})$", re.IGNORECASE)
+_LEGACY_RAR_VOL_RE = re.compile(r"^(?P<base>.+)\.r(?P<digits>\d{2})$", re.IGNORECASE)
+_STRIP_INNER_ROM_EXTS: frozenset[str] = frozenset({
+    ".bin", ".img", ".iso", ".raw", ".mdf", ".cue", ".gdi", ".chd", ".rvz", ".gcz", ".ciso", ".cso", ".zso",
+    ".wbfs", ".pbp", ".gba", ".nds", ".3ds", ".cci", ".cia", ".nes", ".fds", ".sfc", ".smc", ".n64", ".z64", ".v64",
+    ".nsp", ".xci", ".nsz", ".xcz", ".wua", ".wux", ".wud", ".vpk", ".pkg", ".gb", ".gbc", ".md", ".gen", ".sms", ".gg", ".pce",
+})
+
+
+def classify_multipart_archive(path: Path) -> tuple[Path, list[Path]] | None:
+    """
+    Detect multi-volume split archives and return `(primary_volume, sorted_existing_volumes)`:
+      - Modern RAR: `Game.part01.rar` / `Game.part1.rar` (primary) + `Game.part02.rar`+ (secondary)
+      - Legacy RAR: `Game.rar` (primary) + `Game.r00`..`Game.r99` (secondary)
+      - Split 7z/ZIP/RAR: `Game.7z.001` / `Game.zip.001` (primary) + `.002`..`.099` (secondary)
+
+    Returns `None` for single-volume standalone archives or non-archive files.
+    """
+    name = path.name
+    parent = path.parent
+
+    def _iter_sibling_files() -> list[Path]:
+        if not parent.is_dir():
+            return []
+        try:
+            return [p for p in parent.iterdir() if p.is_file()]
+        except OSError:
+            return []
+
+    # 1. Modern RAR (`*.part01.rar`, `*.part1.rar`, `*.part02.rar`, ...)
+    m_part = _PART_RAR_RE.match(name)
+    if m_part:
+        base = m_part.group("base")
+        digits = m_part.group("digits")
+        base_low = base.lower()
+        found: list[tuple[int, Path]] = []
+        primary: Path | None = None
+        for sib in _iter_sibling_files():
+            sm = _PART_RAR_RE.match(sib.name)
+            if sm and sm.group("base").lower() == base_low:
+                num = int(sm.group("digits"))
+                res_sib = sib.resolve()
+                found.append((num, res_sib))
+                if num == 1:
+                    primary = res_sib
+        found.sort(key=lambda item: (item[0], item[1].name.lower()))
+        if primary is None:
+            pad = max(1, len(digits))
+            primary = (parent / f"{base}.part{'1'.zfill(pad)}.rar").resolve()
+        return primary, [p for _, p in found]
+
+    # 2. Split 7z / ZIP / RAR (`*.7z.001`, `*.zip.001`, `*.rar.001`, `.002`...)
+    m_split = _SPLIT_NUM_ARCHIVE_RE.match(name)
+    if m_split:
+        base = m_split.group("base")
+        base_low = base.lower()
+        found = []
+        primary = None
+        for sib in _iter_sibling_files():
+            sm = _SPLIT_NUM_ARCHIVE_RE.match(sib.name)
+            if sm and sm.group("base").lower() == base_low:
+                num = int(sm.group("digits"))
+                res_sib = sib.resolve()
+                found.append((num, res_sib))
+                if num == 1:
+                    primary = res_sib
+        found.sort(key=lambda item: (item[0], item[1].name.lower()))
+        if primary is None:
+            primary = (parent / f"{base}.001").resolve()
+        return primary, [p for _, p in found]
+
+    # 3. Legacy split RAR (`*.rar` + `*.r00`..`*.r99`)
+    m_leg = _LEGACY_RAR_VOL_RE.match(name)
+    if m_leg:
+        base = m_leg.group("base")
+        base_low = base.lower()
+        primary = None
+        r_vols: list[tuple[int, Path]] = []
+        for sib in _iter_sibling_files():
+            if sib.suffix.lower() == ".rar" and sib.stem.lower() == base_low and not _PART_RAR_RE.match(sib.name):
+                primary = sib.resolve()
+            else:
+                lm = _LEGACY_RAR_VOL_RE.match(sib.name)
+                if lm and lm.group("base").lower() == base_low:
+                    r_vols.append((int(lm.group("digits")), sib.resolve()))
+        r_vols.sort(key=lambda item: (item[0], item[1].name.lower()))
+        if primary is None:
+            primary = (parent / f"{base}.rar").resolve()
+            parts = [p for _, p in r_vols]
+        else:
+            parts = [primary, *[p for _, p in r_vols]]
+        return primary, parts
+
+    if path.suffix.lower() == ".rar":
+        base_low = path.stem.lower()
+        r_vols = []
+        for sib in _iter_sibling_files():
+            lm = _LEGACY_RAR_VOL_RE.match(sib.name)
+            if lm and lm.group("base").lower() == base_low:
+                r_vols.append((int(lm.group("digits")), sib.resolve()))
+        if r_vols:
+            r_vols.sort(key=lambda item: (item[0], item[1].name.lower()))
+            res_self = path.resolve()
+            return res_self, [res_self, *[p for _, p in r_vols]]
+
+    return None
+
+
+def is_secondary_multipart_volume(path: Path) -> bool:
+    """Return True if `path` is a non-primary volume of a split archive (`.part02.rar`, `.r00`, `.7z.002`)."""
+    name = path.name
+    m_part = _PART_RAR_RE.match(name)
+    if m_part:
+        return int(m_part.group("digits")) >= 2
+    m_split = _SPLIT_NUM_ARCHIVE_RE.match(name)
+    if m_split:
+        return int(m_split.group("digits")) >= 2
+    if _LEGACY_RAR_VOL_RE.match(name):
+        return True
+    return False
+
+
+def strip_archive_suffixes(filename: str) -> str:
+    """
+    Strip multi-volume and single-stream archive suffixes to recover the clean outer title stem:
+      - `'Game (USA).part01.rar'` -> `'Game (USA)'`
+      - `'Game (USA).7z.001'`     -> `'Game (USA)'`
+      - `'Game (USA).bin.ecm'`    -> `'Game (USA)'`
+      - `'Game (USA).iso.gz'`     -> `'Game (USA)'`
+    """
+    m_part = _PART_RAR_RE.match(filename)
+    if m_part:
+        return m_part.group("base")
+    m_split = _SPLIT_NUM_ARCHIVE_RE.match(filename)
+    if m_split:
+        inner_base = m_split.group("base")
+        return Path(inner_base).stem
+    p = Path(filename)
+    ext = p.suffix.lower()
+    if ext in SINGLE_STREAM_ARCHIVE_EXTENSIONS:
+        inner = Path(p.stem)
+        if inner.suffix.lower() in _STRIP_INNER_ROM_EXTS:
+            return inner.stem
+        return p.stem
+    if ext in SUPPORTED_ARCHIVE_EXTENSIONS:
+        return p.stem
+    return p.stem
+
+
 def is_archive(path: Path) -> bool:
-    """Return True if `path` has a supported archive extension (`.zip`, `.7z`, `.rar`)."""
-    return path.suffix.lower() in SUPPORTED_ARCHIVE_EXTENSIONS
+    """
+    Return True if `path` is a supported archive container (`.zip`, `.7z`, `.rar`,
+    single-stream `.gz`/`.xz`/`.bz2`/`.zst`/`.ecm`, or split primary `.7z.001`/`.zip.001`/`.rar.001`).
+    """
+    if path.suffix.lower() in SUPPORTED_ARCHIVE_EXTENSIONS:
+        return True
+    m_split = _SPLIT_NUM_ARCHIVE_RE.match(path.name)
+    return bool(m_split and int(m_split.group("digits")) == 1)
+
+
+def _single_stream_inner_name(archive_path: Path) -> str:
+    """Return the decompressed filename for a single-stream `.ecm`/`.gz`/`.xz`/`.bz2`/`.zst` file."""
+    ext = archive_path.suffix.lower()
+    stem = archive_path.stem
+    if ext == ".ecm":
+        if Path(stem).suffix:
+            return stem
+        return f"{stem}.bin"
+    return stem or f"{archive_path.name}.out"
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Neill Corlett un-ECM (Mode 1 & Mode 2 XA EDC/ECC reconstruction)
+# ---------------------------------------------------------------------------
+_ECM_CD_SYNC: bytes = b"\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00"
+
+
+def _init_ecm_tables() -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+    edc_lut: list[int] = [0] * 256
+    ecc_f_lut: list[int] = [0] * 256
+    ecc_b_lut: list[int] = [0] * 256
+    for i in range(256):
+        j = (i << 1) ^ (0x11D if (i & 0x80) else 0)
+        ecc_f_lut[i] = j
+        ecc_b_lut[i ^ j] = i
+        edc = i
+        for _ in range(8):
+            edc = (edc >> 1) ^ (0xD8018001 if (edc & 1) else 0)
+        edc_lut[i] = edc
+    return tuple(edc_lut), tuple(ecc_f_lut), tuple(ecc_b_lut)
+
+
+_ECM_EDC_LUT, _ECM_ECC_F_LUT, _ECM_ECC_B_LUT = _init_ecm_tables()
+
+
+def _ecm_edc_update(edc: int, data: bytes | bytearray | memoryview) -> int:
+    lut = _ECM_EDC_LUT
+    for b in data:
+        edc = ((edc >> 8) ^ lut[(edc ^ b) & 0xFF]) & 0xFFFFFFFF
+    return edc
+
+
+def _ecm_ecc_writepq(
+    address: bytes,
+    data: memoryview,
+    major_count: int,
+    minor_count: int,
+    major_mult: int,
+    minor_inc: int,
+    dest: bytearray,
+    dest_offset: int,
+) -> None:
+    size = major_count * minor_count
+    f_lut = _ECM_ECC_F_LUT
+    b_lut = _ECM_ECC_B_LUT
+    for major in range(major_count):
+        index = (major >> 1) * major_mult + (major & 1)
+        ecc_a = 0
+        ecc_b = 0
+        for _ in range(minor_count):
+            temp = address[index] if index < 4 else data[index - 4]
+            index += minor_inc
+            if index >= size:
+                index -= size
+            ecc_a ^= temp
+            ecc_b ^= temp
+            ecc_a = f_lut[ecc_a]
+        ecc_a = b_lut[f_lut[ecc_a] ^ ecc_b]
+        dest[dest_offset + major] = ecc_a
+        dest[dest_offset + major + major_count] = ecc_a ^ ecc_b
+
+
+def _ecm_eccedc_generate(sector: bytearray, sector_type: int) -> None:
+    """Reconstruct CD-ROM EDC and Reed-Solomon P/Q ECC parity bytes in-place inside `sector`."""
+    view = memoryview(sector)
+    if sector_type == 1:
+        edc = _ecm_edc_update(0, view[0x000:0x810])
+        sector[0x810:0x814] = edc.to_bytes(4, "little")
+        sector[0x814:0x81C] = b"\x00\x00\x00\x00\x00\x00\x00\x00"
+        addr = bytes(sector[0x00C:0x010])
+        _ecm_ecc_writepq(addr, view[0x010:0x81C], 86, 24, 2, 86, sector, 0x81C)
+        _ecm_ecc_writepq(addr, view[0x010:0x8C8], 52, 43, 86, 88, sector, 0x8C8)
+    elif sector_type == 2:
+        sector[0x010:0x014] = sector[0x014:0x018]
+        edc = _ecm_edc_update(0, view[0x010:0x818])
+        sector[0x818:0x81C] = edc.to_bytes(4, "little")
+        zero_addr = b"\x00\x00\x00\x00"
+        _ecm_ecc_writepq(zero_addr, view[0x010:0x81C], 86, 24, 2, 86, sector, 0x81C)
+        _ecm_ecc_writepq(zero_addr, view[0x010:0x8C8], 52, 43, 86, 88, sector, 0x8C8)
+    elif sector_type == 3:
+        sector[0x010:0x014] = sector[0x014:0x018]
+        edc = _ecm_edc_update(0, view[0x010:0x92C])
+        sector[0x92C:0x930] = edc.to_bytes(4, "little")
+
+
+def _read_exact(fh: BinaryIO, length: int, context: str) -> bytes:
+    buf = fh.read(length)
+    if len(buf) != length:
+        raise ArchiveError(f"Unexpected EOF in ECM stream while reading {context}")
+    return buf
+
+
+def unecm_stream(
+    src_fh: BinaryIO,
+    dst_fh: BinaryIO,
+    *,
+    max_output_bytes: int | None = None,
+) -> int:
+    """
+    Pure-Python Neill Corlett un-ECM decoder reconstructing Mode 1 (2352B) and Mode 2 XA
+    Form 1 / Form 2 (2336B) CD-ROM sectors with full EDC and Reed-Solomon P/Q ECC verification.
+
+    When `max_output_bytes` is set (header preview mode), stops cleanly once that many output
+    bytes have been written without requiring the trailing full-stream EDC footer.
+    """
+    magic = src_fh.read(4)
+    if magic != b"ECM\x00":
+        raise ArchiveError(f"Invalid ECM header magic: {magic!r}")
+
+    running_edc = 0
+    written = 0
+    sector = bytearray(2352)
+    sector[0x000:0x00C] = _ECM_CD_SYNC
+
+    def _emit(chunk: bytes | bytearray | memoryview) -> bool:
+        nonlocal running_edc, written
+        if max_output_bytes is not None:
+            rem = max_output_bytes - written
+            if rem <= 0:
+                return True
+            if len(chunk) > rem:
+                chunk = chunk[:rem]
+            dst_fh.write(chunk)
+            written += len(chunk)
+            return written >= max_output_bytes
+        dst_fh.write(chunk)
+        running_edc = _ecm_edc_update(running_edc, chunk)
+        written += len(chunk)
+        return False
+
+    while True:
+        first_b = src_fh.read(1)
+        if not first_b:
+            raise ArchiveError("Unexpected EOF in ECM stream before end-of-stream marker")
+        c = first_b[0]
+        sec_type = c & 0x03
+        num = (c >> 2) & 0x1F
+        bits = 5
+        while c & 0x80:
+            nxt = src_fh.read(1)
+            if not nxt:
+                raise ArchiveError("Unexpected EOF in ECM variable-length chunk header")
+            c = nxt[0]
+            num |= (c & 0x7F) << bits
+            bits += 7
+            if bits > 40:
+                raise ArchiveError("Corrupt ECM chunk header (overflow)")
+
+        if num == 0xFFFFFFFF:
+            footer = _read_exact(src_fh, 4, "final EDC footer")
+            if max_output_bytes is None:
+                expected_edc = int.from_bytes(footer, "little")
+                if running_edc != expected_edc:
+                    raise ArchiveError(
+                        f"ECM stream EDC checksum mismatch: expected 0x{expected_edc:08X}, "
+                        f"computed 0x{running_edc:08X}"
+                    )
+            return written
+
+        count = num + 1
+        if sec_type == 0:
+            rem = count
+            while rem > 0:
+                take = min(rem, 65536)
+                chunk = _read_exact(src_fh, take, "literal bytes")
+                rem -= take
+                if _emit(chunk):
+                    return written
+        elif sec_type == 1:
+            for _ in range(count):
+                sector[0x00C:0x00F] = _read_exact(src_fh, 3, "Mode 1 MSF address")
+                sector[0x00F] = 0x01
+                sector[0x010:0x810] = _read_exact(src_fh, 2048, "Mode 1 user data")
+                _ecm_eccedc_generate(sector, 1)
+                if _emit(sector):
+                    return written
+        elif sec_type == 2:
+            for _ in range(count):
+                sector[0x014:0x818] = _read_exact(src_fh, 2052, "Mode 2 Form 1 sector")
+                _ecm_eccedc_generate(sector, 2)
+                if _emit(memoryview(sector)[0x010:0x930]):
+                    return written
+        else:  # sec_type == 3
+            for _ in range(count):
+                sector[0x014:0x92C] = _read_exact(src_fh, 2328, "Mode 2 Form 2 sector")
+                _ecm_eccedc_generate(sector, 3)
+                if _emit(memoryview(sector)[0x010:0x930]):
+                    return written
+
+
+def _open_zstd_reader(archive_path: Path):
+    """Return a binary context-manager reader for `.zst` via Python 3.14 `compression.zstd` or `zstandard`."""
+    try:
+        from compression import zstd as _stdlib_zstd  # type: ignore[import-not-found]
+
+        return _stdlib_zstd.open(archive_path, "rb")
+    except ImportError:
+        pass
+    try:
+        import zstandard  # type: ignore[import-not-found]
+
+        fh = archive_path.open("rb")
+        dctx = zstandard.ZstdDecompressor()
+        reader = dctx.stream_reader(fh, closefd=True)
+        return reader
+    except ImportError:
+        return None
+
+
+def _decompress_single_stream(
+    archive_path: Path,
+    out_path: Path,
+    seven_zip_bin: Path | None,
+    *,
+    limit_bytes: int | None = None,
+) -> int:
+    """Decompress a single-stream `.ecm`, `.gz`, `.xz`, `.bz2`, or `.zst` file into `out_path`."""
+    ext = archive_path.suffix.lower()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if ext == ".ecm":
+        with archive_path.open("rb") as src_fh, out_path.open("wb") as dst_fh:
+            return unecm_stream(src_fh, dst_fh, max_output_bytes=limit_bytes)
+
+    def _copy_stream(src_fh: BinaryIO) -> int:
+        written = 0
+        with out_path.open("wb") as dst_fh:
+            while True:
+                want = 262144 if limit_bytes is None else min(262144, limit_bytes - written)
+                if want <= 0:
+                    break
+                chunk = src_fh.read(want)
+                if not chunk:
+                    break
+                dst_fh.write(chunk)
+                written += len(chunk)
+        return written
+
+    try:
+        if ext == ".gz":
+            with gzip.open(archive_path, "rb") as src_fh:
+                return _copy_stream(src_fh)
+        if ext == ".xz":
+            with lzma.open(archive_path, "rb") as src_fh:
+                return _copy_stream(src_fh)
+        if ext == ".bz2":
+            with bz2.open(archive_path, "rb") as src_fh:
+                return _copy_stream(src_fh)
+        if ext == ".zst":
+            zst_reader = _open_zstd_reader(archive_path)
+            if zst_reader is not None:
+                with zst_reader as src_fh:
+                    return _copy_stream(src_fh)
+            if seven_zip_bin is not None:
+                if limit_bytes is not None:
+                    cmd = [str(seven_zip_bin), "e", "-so", "-y", str(archive_path)]
+                    stream_stdout_slice(cmd, out_path, limit_bytes)
+                    return out_path.stat().st_size if out_path.is_file() else 0
+                cmd = [str(seven_zip_bin), "e", "-y", f"-o{out_path.parent}", str(archive_path)]
+                proc = run_capture(cmd, timeout=None)
+                if proc.returncode != 0:
+                    detail = ((proc.stderr or proc.stdout) if isinstance(proc.stderr, str) else "").strip()
+                    raise ArchiveError(f"`7z e` failed on `{archive_path.name}`: {detail}")
+                return out_path.stat().st_size if out_path.is_file() else 0
+            raise ArchiveError(
+                f"Cannot decompress `{archive_path.name}`: requires Python 3.14 `compression.zstd`, `zstandard`, or `7z`."
+            )
+    except ArchiveError:
+        raise
+    except Exception as exc:
+        raise ArchiveError(f"Failed decompressing `{archive_path.name}`: {exc}") from exc
+
+    raise ArchiveError(f"Unsupported single-stream format: {ext}")
 
 
 def _normalize_internal_path(raw_path: str) -> str:
@@ -311,8 +756,31 @@ def _list_archive_entries_cached(
                 return _list_via_7z(resolved_path, seven_zip_bin)
             raise ArchiveError(f"Corrupt or unsupported `.zip` archive: {resolved_path.name}")
 
-    if ext in (".7z", ".rar"):
+    if ext in (".7z", ".rar") or _SPLIT_NUM_ARCHIVE_RE.match(resolved_path.name):
         return _list_via_7z(resolved_path, seven_zip_bin)
+
+    if ext == ".ecm":
+        try:
+            with resolved_path.open("rb") as fh:
+                magic = fh.read(4)
+        except OSError as exc:
+            raise ArchiveError(f"Failed reading `{resolved_path.name}`: {exc}") from exc
+        if magic != b"ECM\x00":
+            raise ArchiveError(f"Invalid ECM archive `{resolved_path.name}` (missing `ECM\\0` magic)")
+        return (ArchiveEntry(path=_single_stream_inner_name(resolved_path), size=max(size, 1), is_dir=False),)
+
+    if ext in (".gz", ".xz", ".bz2", ".zst"):
+        est_size = max(size, 1)
+        if ext == ".gz" and size >= 18:
+            try:
+                with resolved_path.open("rb") as fh:
+                    fh.seek(-4, os.SEEK_END)
+                    isize = int.from_bytes(fh.read(4), "little")
+                    if isize > est_size:
+                        est_size = isize
+            except OSError:
+                pass
+        return (ArchiveEntry(path=_single_stream_inner_name(resolved_path), size=est_size, is_dir=False),)
 
     raise ArchiveError(f"Unsupported archive format: {resolved_path.suffix}")
 
@@ -346,10 +814,13 @@ def inspect_archive(archive_path: Path, config: PipelineConfig) -> ArchiveInspec
     entries = list_archive_entries(archive_path, config.binaries.seven_zip)
     total_bytes = sum(e.size for e in entries if not e.is_dir)
 
-    is_arcade, arcade_sys, method, reason = classify_arcade_archive(
-        archive_path.stem,
-        entries,
-    )
+    if archive_path.suffix.lower() in SINGLE_STREAM_ARCHIVE_EXTENSIONS:
+        is_arcade, arcade_sys, method, reason = False, None, None, "Single-stream compressed image"
+    else:
+        is_arcade, arcade_sys, method, reason = classify_arcade_archive(
+            strip_archive_suffixes(archive_path.name),
+            entries,
+        )
 
     return ArchiveInspection(
         archive_path=archive_path,
@@ -439,7 +910,12 @@ def extract_archive_to_staging(
     ext = inspection.archive_path.suffix.lower()
 
     try:
-        if seven_zip is not None:
+        if ext in SINGLE_STREAM_ARCHIVE_EXTENSIONS:
+            inner_name = _single_stream_inner_name(inspection.archive_path)
+            safe_parts = _safe_host_rel_parts(PurePosixPath(inner_name).parts, config.platform_key)
+            target_path = job_dir / Path(*safe_parts)
+            _decompress_single_stream(inspection.archive_path, target_path, seven_zip, limit_bytes=None)
+        elif seven_zip is not None:
             cmd = [
                 str(seven_zip),
                 "x",
@@ -680,6 +1156,22 @@ def extract_header_preview_to_staging(
         return out_path
 
     try:
+        if ext in SINGLE_STREAM_ARCHIVE_EXTENSIONS:
+            entry = file_entries[0] if file_entries else ArchiveEntry(
+                path=_single_stream_inner_name(inspection.archive_path),
+                size=max(inspection.total_uncompressed_bytes, 1),
+                is_dir=False,
+            )
+            out_path = _dest_for(entry)
+            written = _decompress_single_stream(
+                inspection.archive_path,
+                out_path,
+                seven_zip,
+                limit_bytes=preview_limit_bytes,
+            )
+            logical_sizes[out_path.resolve()] = max(entry.size, written)
+            return preview_dir, logical_sizes
+
         if ext == ".zip":
             try:
                 with zipfile.ZipFile(inspection.archive_path, "r") as zf:

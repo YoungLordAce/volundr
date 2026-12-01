@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 # Supported archive container extensions (`archive_handler.py`)
-SUPPORTED_ARCHIVE_EXTENSIONS: frozenset[str] = frozenset({".zip", ".7z", ".rar"})
+SUPPORTED_ARCHIVE_EXTENSIONS: frozenset[str] = frozenset({
+    ".zip", ".7z", ".rar", ".gz", ".xz", ".bz2", ".zst", ".ecm",
+})
+
+# Single-stream compressed wrappers (decompress one inner file directly alongside siblings)
+SINGLE_STREAM_ARCHIVE_EXTENSIONS: frozenset[str] = frozenset({
+    ".gz", ".xz", ".bz2", ".zst", ".ecm",
+})
 
 # Supported ROM patch formats (`patcher.py`)
 PATCH_EXTENSIONS: frozenset[str] = frozenset({
@@ -107,17 +114,119 @@ DEFAULT_XDELTA3_RELPATHS: tuple[str, ...] = (
 # When present directly inside `watch_dir`, their children are processed individually
 # instead of treating the entire platform folder as one game unit.
 WATCH_PLATFORM_BUCKETS: frozenset[str] = frozenset({
-    "psx", "ps2", "ps3", "psp", "psvita", "vita", "switch", "switch-2", "gc", "ngc", "wii", "wiiu",
-    "3ds", "nds", "n64", "snes", "sfam", "nes", "famicom", "fds", "satellaview", "g-and-w",
+    "psx", "ps1", "ps2", "ps3", "psp", "psvita", "vita", "switch", "switch-2", "gc", "ngc", "gamecube",
+    "wii", "wiiu", "3ds", "nds", "n64", "snes", "sfam", "nes", "famicom", "fds", "satellaview", "g-and-w",
     "gba", "gb", "gbc", "virtualboy", "saturn", "dreamcast", "dc", "segacd", "sg1000",
-    "pcenginecd", "tg16", "turbografx-cd", "turbografx-16-slash-pc-engine-cd", "turbografx16--1",
-    "arcade", "fbneo", "cps1", "cps2", "cps3", "neogeo", "neogeomvs", "neogeoaes", "neo-geo-cd",
-    "genesis", "genesis-slash-megadrive", "megadrive", "gamegear", "sms", "sega32", "3do",
-    "xbox", "xbox360", "atari2600", "atari5200", "atari7800", "lynx", "colecovision", "vectrex",
-    "cdi", "wonderswan-color", "msx", "ngp",
+    "pcenginecd", "pcengine", "tg16", "turbografx-cd", "turbografx-16-slash-pc-engine-cd", "turbografx16--1",
+    "arcade", "fbneo", "cps1", "cps2", "cps3", "neogeo", "neogeomvs", "neogeoaes", "neo-geo-cd", "neogeocd",
+    "genesis", "genesis-slash-megadrive", "megadrive", "gamegear", "sms", "sega32", "sega32x", "3do",
+    "xbox", "xbox360", "atari2600", "atari5200", "atari7800", "lynx", "jaguar", "colecovision", "vectrex",
+    "cdi", "wonderswan", "wonderswan-color", "wonderswancolor", "msx", "ngp", "ngpc",
 })
+
+# Canonical `system_id` mapping for ROMarr/Gamarr `drop/<platform>/` bucket hints (Tier-3 tiebreaker)
+WATCH_PLATFORM_BUCKET_SYSTEM_MAP: dict[str, str] = {
+    "psx": "psx",
+    "ps1": "psx",
+    "ps2": "ps2",
+    "ps3": "ps3",
+    "psp": "psp",
+    "psvita": "psvita",
+    "vita": "psvita",
+    "switch": "switch",
+    "gc": "gc",
+    "ngc": "gc",
+    "gamecube": "gc",
+    "wii": "wii",
+    "wiiu": "wiiu",
+    "3ds": "3ds",
+    "nds": "nds",
+    "n64": "n64",
+    "snes": "snes",
+    "sfam": "snes",
+    "nes": "nes",
+    "famicom": "nes",
+    "fds": "nes",
+    "gba": "gba",
+    "gb": "gb",
+    "gbc": "gbc",
+    "virtualboy": "virtualboy",
+    "saturn": "saturn",
+    "dreamcast": "dreamcast",
+    "dc": "dreamcast",
+    "segacd": "segacd",
+    "sg1000": "sg1000",
+    "pcenginecd": "pcenginecd",
+    "turbografx-cd": "pcenginecd",
+    "turbografx-16-slash-pc-engine-cd": "pcenginecd",
+    "pcengine": "pcengine",
+    "tg16": "pcengine",
+    "turbografx16--1": "pcengine",
+    "arcade": "fbneo",
+    "fbneo": "fbneo",
+    "cps1": "cps1",
+    "cps2": "cps2",
+    "cps3": "cps3",
+    "neogeo": "neogeo",
+    "neogeomvs": "neogeo",
+    "neogeoaes": "neogeo",
+    "neo-geo-cd": "neogeocd",
+    "neogeocd": "neogeocd",
+    "genesis": "genesis",
+    "genesis-slash-megadrive": "genesis",
+    "megadrive": "genesis",
+    "gamegear": "gamegear",
+    "sms": "sms",
+    "sega32": "sega32x",
+    "sega32x": "sega32x",
+    "3do": "3do",
+    "xbox": "xbox",
+    "atari2600": "atari2600",
+    "atari5200": "atari5200",
+    "atari7800": "atari7800",
+    "lynx": "lynx",
+    "jaguar": "jaguar",
+    "colecovision": "colecovision",
+    "vectrex": "vectrex",
+    "cdi": "cdi",
+    "wonderswan": "wonderswan",
+    "wonderswan-color": "wonderswancolor",
+    "wonderswancolor": "wonderswancolor",
+    "msx": "msx",
+    "ngp": "ngp",
+    "ngpc": "ngpc",
+}
 
 
 def is_syncthing_temp(filename: str) -> bool:
     """Return True if `filename` is a Syncthing temporary file (`~syncthing~*` or `.syncthing.*`)."""
     return filename.lower().startswith(SYNCTHING_TEMP_PREFIXES)
+
+
+def resolve_platform_hint_for_path(
+    path,
+    watch_dir,
+    systems: dict | None = None,
+) -> str | None:
+    """
+    If `path` resides inside a 1-level ROMarr/Gamarr platform bucket under `watch_dir`
+    (e.g. `drop/psx/Game.chd`, `drop/pcenginecd/Track.zip`), map the bucket folder name
+    to a canonical `system_id` Tier-3 hint. Returns `None` if not in a recognized bucket.
+    """
+    try:
+        rel = path.resolve().relative_to(watch_dir.resolve())
+    except (OSError, ValueError):
+        return None
+    if len(rel.parts) < 2:
+        return None
+    bucket = rel.parts[0].lower()
+    mapped = WATCH_PLATFORM_BUCKET_SYSTEM_MAP.get(bucket)
+    if mapped:
+        return mapped
+    if systems:
+        if bucket in systems:
+            return bucket
+        for sys_id, sys_cfg in systems.items():
+            if getattr(sys_cfg, "folder", "").lower() == bucket:
+                return sys_id
+    return None
