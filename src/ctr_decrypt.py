@@ -549,6 +549,38 @@ def _decrypt_span(fin: BinaryIO, fout: BinaryIO, length: int, key: bytes, iv_int
         remaining -= len(buf)
 
 
+def _decrypt_span_at_offset(
+    fin: BinaryIO,
+    fout: BinaryIO,
+    length: int,
+    key: bytes,
+    section_iv: int,
+    byte_offset: int,
+    aes_mod,
+) -> None:
+    """Decrypt `length` bytes starting at `byte_offset` inside an AES-CTR section (handles non-16B offsets)."""
+    if length <= 0:
+        return
+    block_idx = byte_offset // 16
+    skip_bytes = byte_offset % 16
+    cipher = aes_mod.new(
+        key,
+        aes_mod.MODE_CTR,
+        nonce=b"",
+        initial_value=(section_iv + block_idx).to_bytes(16, "big"),
+    )
+    if skip_bytes:
+        # Advance keystream past the unaligned prefix bytes within the first 16-byte AES block
+        cipher.decrypt(b"\x00" * skip_bytes)
+    remaining = length
+    while remaining > 0:
+        buf = fin.read(min(_CHUNK_SIZE, remaining))
+        if not buf:
+            raise CtrDecryptionError("Unexpected EOF while decrypting 3DS NCCH section.")
+        fout.write(cipher.decrypt(buf))
+        remaining -= len(buf)
+
+
 def _ncch_section_iv(hdr: bytes, ncch_ver: int, section_type: int, rel_offset: int) -> int:
     """Compute initial 128-bit big-endian CTR counter for an NCCH section."""
     if ncch_ver == 1:
@@ -559,21 +591,29 @@ def _ncch_section_iv(hdr: bytes, ncch_ver: int, section_type: int, rel_offset: i
     return int.from_bytes(base_iv, "big")
 
 
-def _parse_exefs_code_span(exefs_hdr: bytes) -> tuple[int, int] | None:
-    """Locate `.code` offset/size (relative to ExeFS start) inside decrypted 0x200 ExeFS header."""
+def _parse_exefs_secondary_spans(exefs_hdr: bytes, exefs_len: int) -> list[tuple[int, int]]:
+    """
+    Locate exact unpadded `(start, end)` byte spans (relative to ExeFS start) encrypted with the
+    secondary NCCH keyslot. Per 3DS hardware / `pyctr`, every ExeFS entry EXCEPT `icon` and `banner`
+    (normally `.code`, plus any non-standard entries like `logo`) uses the secondary key for its
+    exact unpadded `size` bytes while padding and `icon`/`banner` use the primary key.
+    """
+    spans: list[tuple[int, int]] = []
     for idx in range(10):
         entry = exefs_hdr[idx * 16 : (idx + 1) * 16]
         name = entry[0:8].split(b"\x00", 1)[0]
-        if name == b".code":
-            rel_off = int.from_bytes(entry[8:12], "little")
-            size = int.from_bytes(entry[12:16], "little")
-            if size == 0:
-                return None
-            # ExeFS files start after the 0x200-byte header and are padded to 0x200 units
-            start = 0x200 + rel_off
-            padded_len = ((size + 0x1FF) // 0x200) * 0x200
-            return start, start + padded_len
-    return None
+        if not name or name in (b"icon", b"banner"):
+            continue
+        rel_off = int.from_bytes(entry[8:12], "little")
+        size = int.from_bytes(entry[12:16], "little")
+        if size == 0:
+            continue
+        start = 0x200 + rel_off
+        end = min(start + size, exefs_len)
+        if start < end:
+            spans.append((start, end))
+    spans.sort()
+    return spans
 
 
 def _resolve_partition_keys(
@@ -709,24 +749,23 @@ def _decrypt_ncch_stream(
             part_cursor += 0x200
 
             exefs_pos = 0x200
-            code_span = _parse_exefs_code_span(dec_exefs_hdr)
-            if code_span is not None and code_span[1] <= exefs_len:
-                c_start, c_end = code_span
-                if c_start > exefs_pos:
-                    _decrypt_span(
-                        fin, fout, c_start - exefs_pos,
-                        primary_key, exefs_iv + (exefs_pos // 16), aes_mod,
+            for sec_start, sec_end in _parse_exefs_secondary_spans(dec_exefs_hdr, exefs_len):
+                if sec_start > exefs_pos:
+                    _decrypt_span_at_offset(
+                        fin, fout, sec_start - exefs_pos,
+                        primary_key, exefs_iv, exefs_pos, aes_mod,
                     )
-                    exefs_pos = c_start
-                _decrypt_span(
-                    fin, fout, c_end - c_start,
-                    secondary_key, exefs_iv + (c_start // 16), aes_mod,
-                )
-                exefs_pos = c_end
+                    exefs_pos = sec_start
+                if sec_end > exefs_pos:
+                    _decrypt_span_at_offset(
+                        fin, fout, sec_end - exefs_pos,
+                        secondary_key, exefs_iv, exefs_pos, aes_mod,
+                    )
+                    exefs_pos = sec_end
             if exefs_pos < exefs_len:
-                _decrypt_span(
+                _decrypt_span_at_offset(
                     fin, fout, exefs_len - exefs_pos,
-                    primary_key, exefs_iv + (exefs_pos // 16), aes_mod,
+                    primary_key, exefs_iv, exefs_pos, aes_mod,
                 )
             part_cursor += exefs_len - 0x200
 
@@ -876,18 +915,21 @@ def _build_ncsd_header(
         tid_off = 0x190 + cindex * 8
         hdr[tid_off : tid_off + 8] = prog_id.to_bytes(8, "little")
 
-    # 0x188..0x18F: Partition flags (flags[4]=1 inner device, flags[5]=1 card1, flags[6]=0 -> 0x200 media unit)
+    # 0x188..0x18F: Partition flags (flags[3]=1 NorFlash, flags[4]=1 CTR, flags[5]=1 Card1, flags[6]=0 -> 0x200 MU, flags[7]=1)
+    hdr[0x18B] = 0x01
     hdr[0x18C] = 0x01
     hdr[0x18D] = 0x01
     hdr[0x18E] = 0x00  # Media unit size = 0x200 * 2^0 = 512 bytes
+    hdr[0x18F] = 0x01
 
-    # 0x200..0x3FF: Card Info Header (card1 writable address + used size)
+    # 0x200..0x3FF: Card Info Header (Card1 writable address + filled size)
     hdr[0x200:0x204] = (0xFFFFFFFF).to_bytes(4, "little")
     hdr[0x300:0x304] = min(total_size_bytes, 0xFFFFFFFF).to_bytes(4, "little")
 
-    # 0x1000..0x11FF: Copy of Partition 0 NCCH header (standard CCI Card Info layout)
+    # 0x1000..0x11FF: InitialData (0x1000..0x1007 TitleID LE; 0x1100..0x11FF copy of Part 0 NCCH header excluding 0x100 RSA sig)
+    hdr[0x1000:0x1008] = title_id_int.to_bytes(8, "little")
     if len(part0_ncch_hdr) >= 0x200:
-        hdr[0x1000:0x1200] = part0_ncch_hdr[:0x200]
+        hdr[0x1100:0x1200] = part0_ncch_hdr[0x100:0x200]
 
     return bytes(hdr)
 

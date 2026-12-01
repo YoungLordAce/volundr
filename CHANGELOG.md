@@ -3,6 +3,14 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [Unreleased]
+
+### Changed
+- **Prioritized `boot9.bin` in 3DS Key Setup & Honest `Partial (.3ds only)` Status (`src/keys_manager.py`):** Recommended `boot9.bin` as the primary Nintendo 3DS key file (preferred first during **Auto-Detect from Emulators**) and updated the Keys Manager to show **`Partial (.3ds only)`** when an imported `aes_keys.txt` lacks eShop `.cia` ticket keys (`slot0x3DKeyX` / `common0`) instead of a misleading green `Ready ✓`.
+
+### Fixed
+- **Byte-Accurate 3DS ExeFS Split Decryption & NCSD Card Info Header (`src/ctr_decrypt.py`):** Fixed 7.x+/SeedCrypto ExeFS decryption to use exact unpadded per-entry byte ranges for all non-`icon`/`banner` files (eliminating trailing-padding byte corruption after `.code` so decrypted NCCH partitions match `pyctr` `FullDecrypted` byte-for-byte with 0 diffs), and corrected `_build_ncsd_header()` `InitialData` (`0x1000` TitleID LE, `0x1100` NCCH header copy without RSA signature) and `CardDevice` flags (`0x18B`/`0x18F`).
+
 ## [0.4.2] - 2026-12-01
 
 ### Added

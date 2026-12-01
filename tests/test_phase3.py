@@ -576,6 +576,11 @@ class Phase3Tests(unittest.TestCase):
             self.assertFalse(out_b.action_required)
             is_enc_b, _, _ = inspect_3ds_header(expected_b)
             self.assertFalse(is_enc_b)
+            # Verify spec-accurate NCSD Card Info / InitialData header (0x18B=CardDevice, 0x1100=NCCH header copy)
+            cci_b_hdr = expected_b.read_bytes()[:0x1200]
+            self.assertEqual(cci_b_hdr[0x18B], 0x01)
+            self.assertEqual(cci_b_hdr[0x1000:0x1008], tid_le)
+            self.assertEqual(cci_b_hdr[0x1100:0x1104], b"NCCH")
 
             # Case C: aes_keys.txt using `common0` normal key (without slot0x3DKeyX) -> decrypted .cci!
             keys_file.write_text(

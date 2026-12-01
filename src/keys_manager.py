@@ -463,7 +463,7 @@ def detect_emulator_keys(
 
     found_kinds: set[str] = set(already_have_kinds)
     detected: list[DetectedEmulatorKey] = []
-    candidate_names = ("prod.keys", "aes_keys.txt", "boot9.bin", "seeddb.bin")
+    candidate_names = ("prod.keys", "boot9.bin", "aes_keys.txt", "seeddb.bin")
 
     for emu_name, folder in roots:
         if not folder.is_dir():
@@ -491,6 +491,37 @@ def get_key_slot_statuses(config: PipelineConfig) -> tuple[KeySlotStatus, ...]:
     sw_path = config.binaries.squirrel_keys
     ctr_path = config.binaries.ctr_keys
     seed_path = config.binaries.ctr_seeddb
+
+    # Evaluate 3DS key completeness (`boot9.bin` has all slots; partial `aes_keys.txt` lacks eShop `.cia` keys)
+    from src.ctr_decrypt import CtrDecryptionError, _resolve_boot9_path, load_ctr_keys
+
+    boot9_path = _resolve_boot9_path(config)
+    if boot9_path is not None:
+        ctr_state = "ready"
+        ctr_badge = "Ready ✓"
+        ctr_detail = f"Ready ({boot9_path.name})"
+        ctr_installed = True
+    elif ctr_path is not None and ctr_path.is_file():
+        ctr_installed = True
+        try:
+            loaded_ctr = load_ctr_keys(ctr_path)
+            if loaded_ctr.can_decrypt_cia_tickets:
+                ctr_state = "ready"
+                ctr_badge = "Ready ✓"
+                ctr_detail = f"Ready ({ctr_path.name})"
+            else:
+                ctr_state = "partial"
+                ctr_badge = "Partial (.3ds only)"
+                ctr_detail = f"{ctr_path.name} lacks eShop .cia keys — import boot9.bin instead"
+        except CtrDecryptionError:
+            ctr_state = "partial"
+            ctr_badge = "Partial"
+            ctr_detail = f"Unrecognized format in {ctr_path.name} — import boot9.bin instead"
+    else:
+        ctr_state = "optional"
+        ctr_badge = "Optional"
+        ctr_detail = "Not imported yet"
+        ctr_installed = False
     vita_dir = root / PSVITA_TOOLS_RELDIR
     tsv_files = sorted(vita_dir.glob("*.tsv")) if vita_dir.is_dir() else []
     tsv_lower_map = {p.name.lower(): p.name for p in tsv_files}
@@ -531,13 +562,13 @@ def get_key_slot_statuses(config: PipelineConfig) -> tuple[KeySlotStatus, ...]:
         KeySlotStatus(
             slot_id=KEY_KIND_CTR_KEYS,
             console="Nintendo 3DS",
-            file_hint="aes_keys.txt or boot9.bin",
-            installed=ctr_path is not None,
-            detail=f"Ready ({ctr_path.name})" if ctr_path else "Not imported yet",
-            benefit="Only needed for encrypted .3ds & eShop .cia games (decrypted .3ds/.cci work without keys).",
-            file_filter="3DS Keys (aes_keys.txt boot9.bin *.zip);;All Files (*)",
-            state="ready" if ctr_path is not None else "optional",
-            badge_text="Ready ✓" if ctr_path is not None else "Optional",
+            file_hint="boot9.bin (recommended)",
+            installed=ctr_installed,
+            detail=ctr_detail,
+            benefit="Decrypts encrypted .3ds & eShop .cia games (boot9.bin covers all keys; decrypted .3ds/.cci work without keys).",
+            file_filter="3DS Keys (boot9.bin aes_keys.txt *.zip);;All Files (*)",
+            state=ctr_state,
+            badge_text=ctr_badge,
         ),
         KeySlotStatus(
             slot_id=KEY_KIND_CTR_SEEDDB,

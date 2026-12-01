@@ -249,6 +249,19 @@ class KeysManagerTests(unittest.TestCase):
             self.assertEqual(slots_full["psvita_tsv"].state, "ready")
             self.assertEqual(slots_full["psvita_tsv"].badge_text, "Ready ✓")
 
+            # Partial aes_keys.txt (missing slot0x3DKeyX) must show Partial (.3ds only), not Ready ✓
+            from unittest.mock import patch
+
+            ctr_dir = root / "tools" / "3ds"
+            ctr_dir.mkdir(parents=True, exist_ok=True)
+            partial_aes = ctr_dir / "aes_keys.txt"
+            partial_aes.write_bytes(_SAMPLE_AES_KEYS)
+            with patch("src.ctr_decrypt._resolve_boot9_path", return_value=None):
+                cfg_partial = dc_replace(reloaded, binaries=dc_replace(reloaded.binaries, ctr_keys=partial_aes))
+                slots_ctr = {s.slot_id: s for s in get_key_slot_statuses(cfg_partial)}
+            self.assertEqual(slots_ctr["ctr_keys"].state, "partial")
+            self.assertEqual(slots_ctr["ctr_keys"].badge_text, "Partial (.3ds only)")
+
 
 if __name__ == "__main__":
     unittest.main()
