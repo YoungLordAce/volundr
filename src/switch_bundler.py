@@ -5,9 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from enum import StrEnum
 import functools
+import io
 import os
 from pathlib import Path
 import re
+import tempfile
+from typing import BinaryIO
 import zipfile
 
 from src.archive_handler import ArchiveError, is_archive, list_archive_entries
@@ -17,6 +20,7 @@ from src.constants import (
     is_syncthing_temp,
 )
 from src.models import PipelineConfig
+from src.runner import stream_stdout_slice
 
 SWITCH_PACKAGE_EXTENSIONS: frozenset[str] = frozenset({".nsp", ".xci", ".nsz", ".xcz"})
 
@@ -27,7 +31,9 @@ SWITCH_OFFSET_MASK = 0x0000000000001FFF
 _BRACKET_TID_RE = re.compile(r"\[\s*(01[0-9A-Fa-f]{14})\s*\]")
 _ANY_TID_RE = re.compile(r"(?<![0-9A-Fa-f])(01[0-9A-Fa-f]{14})(?![0-9A-Fa-f])")
 _TIK_FILENAME_RE = re.compile(r"^(01[0-9A-Fa-f]{14})[0-9A-Fa-f]{16}\.tik$", re.IGNORECASE)
+_HFS0_TIK_ANY_RE = re.compile(r"(01[0-9A-Fa-f]{14})[0-9A-Fa-f]{16}\.tik\b", re.IGNORECASE)
 _PFS0_XML_TID_RE = re.compile(rb"(?i)<Id>\s*(?:0x)?(01[0-9A-Fa-f]{14})\s*</Id>")
+_HEADER_KEY_RE = re.compile(r"^\s*header_key\s*=\s*([0-9A-Fa-f]{64})\s*(?:#.*)?$")
 _VERSION_TAG_RE = re.compile(r"[\[\(]\s*v(\d+)\s*[\]\)]", re.IGNORECASE)
 
 # NSC_Builder content summary tag, e.g. `(1G+1U+5D)`, `(5D)`, `(1U+2D)`
@@ -229,18 +235,308 @@ def extract_title_ids_from_pfs0_bytes(header: bytes) -> tuple[str, ...]:
     return tuple(found)
 
 
+@functools.lru_cache(maxsize=16)
+def _load_switch_header_key_cached(
+    resolved_path: Path,
+    mtime_ns: int,
+    size: int,
+) -> bytes | None:
+    """Parse `header_key` (32 bytes / 64 hex chars) from `prod.keys` or `keys.txt`."""
+    _ = (mtime_ns, size)
+    try:
+        text = resolved_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        m = _HEADER_KEY_RE.match(line)
+        if m:
+            try:
+                return bytes.fromhex(m.group(1))
+            except ValueError:
+                return None
+    return None
+
+
+def _load_switch_header_key(keys_path: Path | None) -> bytes | None:
+    """Return the 32-byte Switch `header_key` from `keys_path` if present and valid."""
+    if keys_path is None:
+        return None
+    try:
+        if not keys_path.is_file():
+            return None
+        st = keys_path.stat()
+        return _load_switch_header_key_cached(keys_path.resolve(), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _decrypt_nca_xts_sector(
+    sector_bytes: bytes,
+    header_key: bytes,
+    sector_index: int,
+) -> bytes | None:
+    """
+    Decrypt a 512-byte (`0x200`) Switch NCA header sector using Nintendo AES-128-XTS
+    (big-endian 16-byte sector number tweak input, IEEE 1619 GF(2^128) tweak multiplication).
+    """
+    if len(sector_bytes) != 0x200 or len(header_key) != 32:
+        return None
+    try:
+        from Crypto.Cipher import AES  # type: ignore[import-not-found]
+    except ImportError:
+        try:
+            from Cryptodome.Cipher import AES  # type: ignore[import-not-found]
+        except ImportError:
+            return None
+
+    aes_data = AES.new(header_key[:16], AES.MODE_ECB)
+    aes_tweak = AES.new(header_key[16:32], AES.MODE_ECB)
+
+    tweak = bytearray(aes_tweak.encrypt(sector_index.to_bytes(16, "big")))
+    out = bytearray(0x200)
+    for off in range(0, 0x200, 16):
+        xored = bytes(sector_bytes[off + i] ^ tweak[i] for i in range(16))
+        dec = aes_data.decrypt(xored)
+        for i in range(16):
+            out[off + i] = dec[i] ^ tweak[i]
+        # Multiply tweak by alpha in GF(2^128) (poly x^128 + x^7 + x^2 + x + 1 -> 0x87)
+        carry = 0
+        for i in range(16):
+            b = tweak[i]
+            tweak[i] = ((b << 1) | carry) & 0xFF
+            carry = (b >> 7) & 1
+        if carry:
+            tweak[0] ^= 0x87
+    return bytes(out)
+
+
+def _parse_hfs0_entries(
+    fh: BinaryIO,
+    hfs0_offset: int,
+    file_size: int | None = None,
+) -> tuple[int, list[tuple[str, int, int]]] | None:
+    """
+    Parse a Switch `HFS0` partition table at `hfs0_offset`.
+
+    Returns `(data_start_offset, [(entry_name, rel_offset, entry_size), ...])` or `None`.
+    """
+    if hfs0_offset < 0 or (file_size is not None and hfs0_offset + 16 > file_size):
+        return None
+    try:
+        fh.seek(hfs0_offset)
+        hdr = fh.read(16)
+    except OSError:
+        return None
+    if len(hdr) < 16 or hdr[:4] != b"HFS0":
+        return None
+
+    num_files = int.from_bytes(hdr[4:8], "little")
+    str_table_size = int.from_bytes(hdr[8:12], "little")
+    if num_files <= 0 or num_files > 4096 or str_table_size <= 0 or str_table_size > 1_048_576:
+        return None
+
+    entry_table_len = num_files * 64
+    if file_size is not None and hfs0_offset + 16 + entry_table_len + str_table_size > file_size:
+        return None
+
+    try:
+        entry_table = fh.read(entry_table_len)
+        str_table = fh.read(str_table_size)
+    except OSError:
+        return None
+    if len(entry_table) < entry_table_len or len(str_table) < str_table_size:
+        return None
+
+    data_start = hfs0_offset + 16 + entry_table_len + str_table_size
+    entries: list[tuple[str, int, int]] = []
+    for i in range(num_files):
+        base = i * 64
+        rel_off = int.from_bytes(entry_table[base : base + 8], "little")
+        entry_size = int.from_bytes(entry_table[base + 8 : base + 16], "little")
+        str_off = int.from_bytes(entry_table[base + 16 : base + 20], "little")
+        if str_off >= str_table_size:
+            continue
+        nul = str_table.find(b"\x00", str_off)
+        raw_name = str_table[str_off : (nul if nul != -1 else str_table_size)]
+        name = raw_name.decode("ascii", errors="ignore").strip()
+        if name:
+            entries.append((name, rel_off, entry_size))
+
+    return data_start, entries
+
+
+def extract_title_ids_from_xci_stream(
+    fh: BinaryIO,
+    *,
+    keys_path: Path | None = None,
+    file_size: int | None = None,
+) -> tuple[str, ...]:
+    """
+    Extract Switch TitleIDs from a seekable `.xci`/`.xcz` binary stream:
+      1. Verify `HEAD` at `0x100` (or `0x00` if pre-trimmed GameCard headerless) and read `hfs0_offset`.
+      2. Parse root `HFS0` and seek directly to the `"secure"` partition (bypassing large `"update"` partitions).
+      3. Extract TitleIDs from `<rights_id>.tik` entries and embedded `cnmt.xml` `<Id>` tags.
+      4. Optional key-assisted cartridge NCA fallback: if no `.tik`/`.xml` exists and `prod.keys`
+         (`header_key`) is available, decrypt bytes `0x200..0x400` (sector 1) of `.cnmt.nca` / `.nca`
+         via Nintendo AES-128-XTS, verify `NCA3`/`NCA2` magic, and read `uint64_le ProgramId` at `0x210`.
+    """
+    try:
+        fh.seek(0)
+        hdr = fh.read(0x200)
+    except OSError:
+        return ()
+
+    head_pos: int | None = None
+    if len(hdr) >= 0x138 and hdr[0x100:0x104] == b"HEAD":
+        head_pos = 0x100
+    elif len(hdr) >= 0x38 and hdr[0x00:0x04] == b"HEAD":
+        head_pos = 0x00
+
+    found: list[str] = []
+    if head_pos is not None:
+        hfs0_offset = int.from_bytes(hdr[head_pos + 0x30 : head_pos + 0x38], "little")
+        root_hfs0 = _parse_hfs0_entries(fh, hfs0_offset, file_size=file_size)
+        if root_hfs0 is None and head_pos == 0 and hfs0_offset >= 0x100:
+            root_hfs0 = _parse_hfs0_entries(fh, hfs0_offset - 0x100, file_size=file_size)
+
+        if root_hfs0 is not None:
+            root_data_start, root_entries = root_hfs0
+            secure_entry = next(
+                ((rel_off, sz) for name, rel_off, sz in root_entries if name.lower() == "secure"),
+                None,
+            )
+            if secure_entry is not None:
+                secure_abs = root_data_start + secure_entry[0]
+                sec_hfs0 = _parse_hfs0_entries(fh, secure_abs, file_size=file_size)
+                if sec_hfs0 is not None:
+                    sec_data_start, sec_entries = sec_hfs0
+
+                    # 3a. Scan `secure` HFS0 string table for `<16-hex-tid><16-hex>.tik`
+                    for name, _rel_off, _sz in sec_entries:
+                        tik_match = _TIK_FILENAME_RE.match(name)
+                        if tik_match:
+                            tid = tik_match.group(1).upper()
+                            if tid not in found:
+                                found.append(tid)
+
+                    # 3b. Scan `cnmt.xml` / `.xml` entries in `secure` for `<Id>0x...</Id>`
+                    xml_scanned = 0
+                    for name, rel_off, sz in sec_entries:
+                        if xml_scanned >= 64:
+                            break
+                        if not name.lower().endswith(".xml") or sz <= 0 or sz > 524288:
+                            continue
+                        xml_abs = sec_data_start + rel_off
+                        if file_size is not None and xml_abs >= file_size:
+                            continue
+                        try:
+                            fh.seek(xml_abs)
+                            xml_bytes = fh.read(sz)
+                        except OSError:
+                            continue
+                        xml_scanned += 1
+                        for m in _PFS0_XML_TID_RE.finditer(xml_bytes):
+                            tid = m.group(1).decode("ascii", errors="ignore").upper()
+                            if tid.startswith("01") and tid not in found:
+                                found.append(tid)
+
+                    if found:
+                        return tuple(found)
+
+                    # 4. Optional Key-Assisted Cartridge NCA Fallback (`header_key` in prod.keys)
+                    header_key = _load_switch_header_key(keys_path)
+                    if header_key is not None:
+                        cnmt_ncas = sorted(
+                            (
+                                (name, rel_off, sz)
+                                for name, rel_off, sz in sec_entries
+                                if name.lower().endswith(".cnmt.nca") and sz >= 0x400
+                            ),
+                            key=lambda item: item[2],
+                        )
+                        other_ncas = sorted(
+                            (
+                                (name, rel_off, sz)
+                                for name, rel_off, sz in sec_entries
+                                if name.lower().endswith(".nca")
+                                and not name.lower().endswith(".cnmt.nca")
+                                and sz >= 0x400
+                            ),
+                            key=lambda item: item[2],
+                        )
+                        for group in (cnmt_ncas[:32], other_ncas[:8]):
+                            for _name, rel_off, _sz in group:
+                                sec1_abs = sec_data_start + rel_off + 0x200
+                                if file_size is not None and sec1_abs + 0x200 > file_size:
+                                    continue
+                                try:
+                                    fh.seek(sec1_abs)
+                                    sec1 = fh.read(0x200)
+                                except OSError:
+                                    continue
+                                if len(sec1) != 0x200:
+                                    continue
+                                dec = _decrypt_nca_xts_sector(sec1, header_key, sector_index=1)
+                                if dec is None or dec[0:4] not in (b"NCA3", b"NCA2", b"NCA0"):
+                                    continue
+                                prog_id = int.from_bytes(dec[0x10:0x18], "little")
+                                tid = f"{prog_id:016X}"
+                                if tid.startswith("01") and tid not in found:
+                                    found.append(tid)
+                            if found:
+                                return tuple(found)
+
+    # Fallback raw scan of initial 256 KiB for non-standard / headerless `.xci` stubs
+    try:
+        fh.seek(0)
+        head_blob = fh.read(262144)
+    except OSError:
+        return ()
+
+    for m in _PFS0_XML_TID_RE.finditer(head_blob):
+        tid = m.group(1).decode("ascii", errors="ignore").upper()
+        if tid.startswith("01") and tid not in found:
+            found.append(tid)
+    if found:
+        return tuple(found)
+
+    text_ascii = head_blob.decode("ascii", errors="ignore")
+    for m in _HFS0_TIK_ANY_RE.finditer(text_ascii):
+        tid = m.group(1).upper()
+        if tid not in found:
+            found.append(tid)
+    return tuple(found)
+
+
+def extract_title_ids_from_xci(
+    file_path: Path,
+    keys_path: Path | None = None,
+) -> tuple[str, ...]:
+    """Extract Switch TitleIDs from an `.xci`/`.xcz` file via `HEAD` + `HFS0` + optional NCA XTS."""
+    try:
+        file_size = file_path.stat().st_size
+        if file_size <= 0:
+            return ()
+        with file_path.open("rb") as fh:
+            return extract_title_ids_from_xci_stream(fh, keys_path=keys_path, file_size=file_size)
+    except OSError:
+        return ()
+
+
 @functools.lru_cache(maxsize=4096)
 def _extract_switch_tids_with_source_cached(
     resolved_path: Path,
     mtime_ns: int,
     size: int,
+    keys_path: Path | None = None,
 ) -> tuple[tuple[str, ...], bool]:
     """
     Bounded cache (`maxsize=4096`) returning `(title_ids, from_binary)` keyed on
-    `(path, mtime_ns, size)`. `from_binary=True` when extracted from binary `PFS0`/`HFS0`/`NCA`
-    headers, and `False` when scraped from the filename.
+    `(path, mtime_ns, size, keys_path)`. `from_binary=True` when extracted from binary
+    `PFS0`/`HFS0`/`NCA` headers, and `False` when scraped from the filename.
     """
-    if resolved_path.suffix.lower() in (".nsp", ".nsz") and size > 0:
+    ext = resolved_path.suffix.lower()
+    if ext in (".nsp", ".nsz") and size > 0:
         try:
             with resolved_path.open("rb") as fh:
                 head = fh.read(131072)
@@ -249,6 +545,10 @@ def _extract_switch_tids_with_source_cached(
                 return pfs0_tids, True
         except OSError:
             pass
+    elif ext in (".xci", ".xcz") and size > 0:
+        xci_tids = extract_title_ids_from_xci(resolved_path, keys_path=keys_path)
+        if xci_tids:
+            return xci_tids, True
 
     by_name = extract_title_ids_from_name(resolved_path.name)
     if by_name:
@@ -262,18 +562,25 @@ def _extract_switch_tids_cached(
     resolved_path: Path,
     mtime_ns: int,
     size: int,
+    keys_path: Path | None = None,
 ) -> tuple[str, ...]:
-    """Bounded cache (`maxsize=4096`) for Switch TitleID extraction keyed on `(path, mtime_ns, size)`."""
-    tids, _ = _extract_switch_tids_with_source_cached(resolved_path, mtime_ns, size)
+    """Bounded cache (`maxsize=4096`) for Switch TitleID extraction keyed on `(path, mtime_ns, size, keys_path)`."""
+    tids, _ = _extract_switch_tids_with_source_cached(resolved_path, mtime_ns, size, keys_path)
     return tids
 
 
-def _extract_switch_tids_with_source(file_path: Path) -> tuple[tuple[str, ...], bool]:
+def _extract_switch_tids_with_source(
+    file_path: Path,
+    keys_path: Path | None = None,
+) -> tuple[tuple[str, ...], bool]:
     """Return `(title_ids, from_binary)` for `file_path`."""
+    resolved_keys = keys_path.resolve() if keys_path is not None and keys_path.is_file() else None
     try:
         st = file_path.stat()
         if file_path.is_file():
-            return _extract_switch_tids_with_source_cached(file_path.resolve(), st.st_mtime_ns, st.st_size)
+            return _extract_switch_tids_with_source_cached(
+                file_path.resolve(), st.st_mtime_ns, st.st_size, resolved_keys
+            )
     except OSError:
         pass
 
@@ -284,9 +591,12 @@ def _extract_switch_tids_with_source(file_path: Path) -> tuple[tuple[str, ...], 
     return (), False
 
 
-def extract_switch_title_ids_from_file(file_path: Path) -> tuple[str, ...]:
-    """Extract Switch TitleIDs from `file_path`'s `PFS0` `.tik`/`cnmt.xml` header or filename."""
-    tids, _ = _extract_switch_tids_with_source(file_path)
+def extract_switch_title_ids_from_file(
+    file_path: Path,
+    keys_path: Path | None = None,
+) -> tuple[str, ...]:
+    """Extract Switch TitleIDs from `file_path`'s `PFS0`/`HFS0`/`NCA` header or filename."""
+    tids, _ = _extract_switch_tids_with_source(file_path, keys_path=keys_path)
     return tids
 
 
@@ -464,16 +774,19 @@ def _probe_switch_file_cached(
     mtime_ns: int,
     size: int,
     seven_zip_bin: Path | None,
+    keys_path: Path | None = None,
 ) -> SwitchSourceInfo | None:
     """
     Bounded cache (`maxsize=4096`) for probing a single Switch package or archive,
-    keyed on `(resolved_path, mtime_ns, size, seven_zip_bin)`.
+    keyed on `(resolved_path, mtime_ns, size, seven_zip_bin, keys_path)`.
     """
     ext = resolved_path.suffix.lower()
 
     # 1. Loose Switch package (`.nsp`, `.xci`, `.nsz`, `.xcz`)
     if ext in SWITCH_PACKAGE_EXTENSIONS:
-        tids_tuple, from_binary = _extract_switch_tids_with_source_cached(resolved_path, mtime_ns, size)
+        tids_tuple, from_binary = _extract_switch_tids_with_source_cached(
+            resolved_path, mtime_ns, size, keys_path
+        )
         return _summarize_tids(
             list(tids_tuple),
             [resolved_path.name],
@@ -510,20 +823,74 @@ def _probe_switch_file_cached(
         if not tids:
             tids.extend(extract_title_ids_from_name(resolved_path.name))
 
-        # Fast stdlib zip header peek to discover real internal TitleIDs
+        # Fast stdlib zip header peek to discover real internal TitleIDs (`.nsp` & `.xci`)
+        zip_peeked = False
         if ext == ".zip":
             try:
                 with zipfile.ZipFile(resolved_path, "r") as zf:
-                    pfs0_tids: list[str] = []
+                    zip_tids: list[str] = []
                     for e in actionable:
                         if e.suffix in (".nsp", ".nsz"):
                             with zf.open(e.path) as zef:
-                                pfs0_tids.extend(extract_title_ids_from_pfs0_bytes(zef.read(131072)))
-                    if pfs0_tids:
-                        tids = pfs0_tids
+                                zip_tids.extend(extract_title_ids_from_pfs0_bytes(zef.read(131072)))
+                        elif e.suffix in (".xci", ".xcz"):
+                            with zf.open(e.path) as zef:
+                                buf = zef.read(262144)
+                                zip_tids.extend(
+                                    extract_title_ids_from_xci_stream(
+                                        io.BytesIO(buf),
+                                        keys_path=keys_path,
+                                        file_size=len(buf),
+                                    )
+                                )
+                    zip_peeked = True
+                    if zip_tids:
+                        tids = zip_tids
                         from_binary = True
             except (zipfile.BadZipFile, KeyError, OSError, NotImplementedError):
                 pass
+
+        # Stream-only 7z header peek for `.7z`, `.rar`, or unsupported `.zip` compression methods
+        if not zip_peeked and seven_zip_bin is not None and seven_zip_bin.is_file():
+            streamed_tids: list[str] = []
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    hdr_path = Path(tmp_dir) / "switch_hdr.bin"
+                    for e in actionable[:16]:
+                        internal_arg = e.path.replace("/", "\\") if os.name == "nt" else e.path
+                        cmd = [
+                            str(seven_zip_bin),
+                            "e",
+                            "-so",
+                            "-spd",
+                            "-y",
+                            "-sccUTF-8",
+                            str(resolved_path),
+                            internal_arg,
+                        ]
+                        limit = 131072 if e.suffix in (".nsp", ".nsz") else 262144
+                        try:
+                            stream_stdout_slice(cmd, hdr_path, limit)
+                            hdr_bytes = hdr_path.read_bytes() if hdr_path.is_file() else b""
+                        except OSError:
+                            continue
+                        if not hdr_bytes:
+                            continue
+                        if e.suffix in (".nsp", ".nsz"):
+                            streamed_tids.extend(extract_title_ids_from_pfs0_bytes(hdr_bytes))
+                        elif e.suffix in (".xci", ".xcz"):
+                            streamed_tids.extend(
+                                extract_title_ids_from_xci_stream(
+                                    io.BytesIO(hdr_bytes),
+                                    keys_path=keys_path,
+                                    file_size=len(hdr_bytes),
+                                )
+                            )
+            except OSError:
+                pass
+            if streamed_tids:
+                tids = streamed_tids
+                from_binary = True
 
         return _summarize_tids(
             tids,
@@ -555,11 +922,14 @@ def probe_switch_source(path: Path, config: PipelineConfig) -> SwitchSourceInfo 
             resolved = path.resolve()
         except OSError:
             return None
+        sw_keys = config.binaries.squirrel_keys
+        resolved_keys = sw_keys.resolve() if sw_keys is not None and sw_keys.is_file() else None
         info = _probe_switch_file_cached(
             resolved,
             st.st_mtime_ns,
             st.st_size,
             config.binaries.seven_zip,
+            resolved_keys,
         )
         if info is not None and info.path != path:
             return replace(info, path=path)
@@ -706,6 +1076,7 @@ def _find_nas_switch_family_files_cached(
     family_id: str,
     clean_hint: str | None,
     seven_zip_bin: Path | None,
+    keys_path: Path | None = None,
 ) -> tuple[Path | None, tuple[Path, ...]]:
     """
     Bounded cache (`maxsize=64`) for NAS Switch family lookup keyed on directory entry
@@ -719,7 +1090,7 @@ def _find_nas_switch_family_files_cached(
     norm_hint = _normalize_switch_title_key(clean_hint) if clean_hint else ""
     for fname, mtime_ns, size in dir_signature:
         entry = switch_dir / fname
-        info = _probe_switch_file_cached(entry.resolve(), mtime_ns, size, seven_zip_bin)
+        info = _probe_switch_file_cached(entry.resolve(), mtime_ns, size, seven_zip_bin, keys_path)
         # Hard veto: NEVER title-match a NAS file that has a known, different family_id!
         if info is not None and info.family_ids and family_id not in info.family_ids:
             continue
@@ -796,11 +1167,14 @@ def find_nas_switch_family_files(
         if game_title_hint is not None
         else None
     )
+    sw_keys = config.binaries.squirrel_keys
+    resolved_keys = sw_keys.resolve() if sw_keys is not None and sw_keys.is_file() else None
     donor, matching_tuple = _find_nas_switch_family_files_cached(
         switch_dir,
         dir_signature,
         family_id,
         clean_hint,
         config.binaries.seven_zip,
+        resolved_keys,
     )
     return donor, list(matching_tuple)

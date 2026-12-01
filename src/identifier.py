@@ -17,6 +17,22 @@ import zipfile
 import zlib
 
 from src.archive_handler import is_archive
+from src.binary_headers import (
+    BinaryHeaderMatch,
+    CorruptDownload,
+    OpticalMetadata,
+    STRICT_MAGIC_EXTENSIONS,
+    parse_dreamcast_metadata,
+    parse_gc_wii_metadata,
+    parse_pbp_metadata,
+    parse_psp_sfo_metadata,
+    parse_saturn_metadata,
+    parse_sfo_bytes,
+    parse_system_cnf_metadata,
+    read_iso9660_file,
+    sniff_binary_header,
+    sniff_corrupt_or_html,
+)
 from src.constants import IGNORED_FILENAMES, IGNORED_SIDECAR_EXTENSIONS
 from src.ctr_decrypt import inspect_3ds_header, inspect_cia_header
 from src.models import DetectionMethod, IdentificationResult
@@ -24,10 +40,11 @@ from src.runner import run_capture
 from src.switch_bundler import (
     classify_switch_title_id,
     extract_switch_title_ids_from_file,
+    extract_title_ids_from_pfs0_bytes,
     switch_package_sort_key,
 )
 
-# Unambiguous single-system file extensions
+# Unambiguous single-system file extensions (Tier-4 fallback when Tier-1 magic is absent)
 UNAMBIGUOUS_EXTENSION_MAP: dict[str, str] = {
     # Nintendo handhelds
     ".gba": "gba",
@@ -35,9 +52,12 @@ UNAMBIGUOUS_EXTENSION_MAP: dict[str, str] = {
     ".nds": "nds",
     ".dsi": "nds",
     ".ids": "nds",
+    ".srl": "nds",
     ".3ds": "3ds",
     ".cci": "3ds",
     ".zcci": "3ds",
+    ".cxi": "3ds",
+    ".cfa": "3ds",
     ".3dsx": "3ds",
     ".cia": "3ds",
     # Nintendo consoles
@@ -66,8 +86,7 @@ UNAMBIGUOUS_EXTENSION_MAP: dict[str, str] = {
     ".xci": "switch",
     ".nsz": "switch",
     ".xcz": "switch",
-    # Sony PSP & PS Vita
-    ".cso": "psp",
+    # Sony PS Vita
     ".vpk": "psvita",
     ".dpt": "psvita",
     # Sega Dreamcast descriptor
@@ -79,7 +98,8 @@ COMPRESSED_SWITCH_EXTENSIONS: frozenset[str] = frozenset({".nsz", ".xcz"})
 
 # Extensions requiring binary magic / header inspection
 AMBIGUOUS_DISC_EXTENSIONS: frozenset[str] = frozenset({
-    ".iso", ".bin", ".img", ".mdf", ".raw", ".ciso", ".rvz", ".wia", ".gcz", ".pbp", ".chd", ".pkg",
+    ".iso", ".bin", ".img", ".mdf", ".raw", ".ciso", ".cso", ".zso",
+    ".rvz", ".wia", ".gcz", ".pbp", ".chd", ".pkg",
 })
 
 # Binary Magic Constants
@@ -609,24 +629,25 @@ def _check_3ds_encryption(file_path: Path) -> tuple[bool, str]:
     return is_enc, detail
 
 
-def _sniff_rvz_or_wia(fh: BinaryIO) -> tuple[str | None, str]:
+def _sniff_rvz_or_wia(fh: BinaryIO) -> tuple[str | None, str, OpticalMetadata]:
     """Identify already-compressed Dolphin `.rvz` / `.wia` files (`gc` vs `wii`)."""
     fh.seek(0)
     header = fh.read(0xD8)
     if len(header) < 0x78 or header[:4] not in (b"RVZ\x01", b"WIA\x01"):
-        return None, ""
+        return None, "", OpticalMetadata()
     fmt = header[:3].decode("ascii")
     # `wia_disc_t` begins at 0x48: uint32_be disc_type (1 = GC, 2 = Wii), dhead[128] at 0x58
     disc_type = int.from_bytes(header[0x48:0x4C], "big")
     dhead = header[0x58:0xD8]
+    meta = parse_gc_wii_metadata(dhead)
     if dhead[0x18:0x1C] == WII_MAGIC or disc_type == 2:
-        return "wii", f"{fmt} container header (`disc_type=Wii`)"
+        return "wii", f"{fmt} container header (`disc_type=Wii`)", meta
     if dhead[0x1C:0x20] == GC_MAGIC or disc_type == 1:
-        return "gc", f"{fmt} container header (`disc_type=GameCube`)"
-    return None, ""
+        return "gc", f"{fmt} container header (`disc_type=GameCube`)", meta
+    return None, "", OpticalMetadata()
 
 
-def _sniff_gcz(fh: BinaryIO) -> tuple[str | None, str]:
+def _sniff_gcz(fh: BinaryIO) -> tuple[str | None, str, OpticalMetadata]:
     """
     Identify Dolphin `.gcz` compressed GameCube/Wii disc images.
 
@@ -642,12 +663,12 @@ def _sniff_gcz(fh: BinaryIO) -> tuple[str | None, str]:
     fh.seek(0)
     hdr = fh.read(0x20)
     if len(hdr) < 0x20:
-        return None, ""
+        return None, "", OpticalMetadata()
     magic, sub_type, comp_data_size, data_size, block_size, num_blocks = struct.unpack(
         "<IIQQII", hdr
     )
     if magic != 0xB10BC001 or block_size == 0 or num_blocks == 0 or num_blocks > 10_000_000:
-        return None, ""
+        return None, "", OpticalMetadata()
 
     dhead = b""
     off_bytes = fh.read(16 if num_blocks >= 2 else 8)
@@ -659,7 +680,7 @@ def _sniff_gcz(fh: BinaryIO) -> tuple[str | None, str]:
         try:
             fh.seek(data_start + off0)
             if is_uncompressed:
-                dhead = fh.read(64)
+                dhead = fh.read(0x60)
             else:
                 if num_blocks >= 2 and len(off_bytes) >= 16:
                     raw_off1 = int.from_bytes(off_bytes[8:16], "little")
@@ -667,50 +688,54 @@ def _sniff_gcz(fh: BinaryIO) -> tuple[str | None, str]:
                     comp_len = off1 - off0 if off1 > off0 else min(block_size + 1024, 65536)
                 else:
                     comp_len = comp_data_size - off0 if comp_data_size > off0 else min(block_size + 1024, 65536)
-                read_len = max(64, min(comp_len, 65536))
+                read_len = max(0x60, min(comp_len, 65536))
                 comp_chunk = fh.read(read_len)
                 if comp_chunk:
-                    dhead = zlib.decompressobj().decompress(comp_chunk, 64)
+                    dhead = zlib.decompressobj().decompress(comp_chunk, 0x60)
         except (OSError, zlib.error):
             dhead = b""
 
+    meta = parse_gc_wii_metadata(dhead)
     if len(dhead) >= 0x1C and dhead[0x18:0x1C] == WII_MAGIC:
-        return "wii", "Dolphin GCZ container (Wii magic `0x5D1C9EA3` in block 0)"
+        return "wii", "Dolphin GCZ container (Wii magic `0x5D1C9EA3` in block 0)", meta
     if len(dhead) >= 0x20 and dhead[0x1C:0x20] == GC_MAGIC:
-        return "gc", "Dolphin GCZ container (GameCube magic `0xC2339F3D` in block 0)"
+        return "gc", "Dolphin GCZ container (GameCube magic `0xC2339F3D` in block 0)", meta
 
     if sub_type == 1 or data_size > 1_600_000_000:
-        return "wii", f"Dolphin GCZ container header (`sub_type={sub_type}`, {data_size / (1024**3):.2f} GiB -> wii)"
-    return "gc", f"Dolphin GCZ container header (`sub_type={sub_type}`, {data_size / (1024**3):.2f} GiB -> gc)"
+        return "wii", f"Dolphin GCZ container header (`sub_type={sub_type}`, {data_size / (1024**3):.2f} GiB -> wii)", meta
+    return "gc", f"Dolphin GCZ container header (`sub_type={sub_type}`, {data_size / (1024**3):.2f} GiB -> gc)", meta
 
 
-def _sniff_ciso(fh: BinaryIO) -> tuple[str | None, str]:
-    """Disambiguate `.ciso` between GameCube/Wii CISO (0x8000 header) and PSP CISO."""
+def _sniff_ciso(fh: BinaryIO) -> tuple[str | None, str, OpticalMetadata]:
+    """Identify Dolphin GameCube/Wii CISO containers (`0x8000` header)."""
     fh.seek(0)
-    head = fh.read(0x8040)
+    head = fh.read(0x8060)
     if len(head) < 32 or head[:4] != b"CISO":
-        return None, ""
+        return None, "", OpticalMetadata()
     if len(head) >= 0x8020:
+        dhead = head[0x8000:0x8060]
+        meta = parse_gc_wii_metadata(dhead)
         if head[0x8018:0x801C] == WII_MAGIC:
-            return "wii", "CISO container with Wii magic `0x5D1C9EA3` at `0x8018`"
+            return "wii", "CISO container with Wii magic `0x5D1C9EA3` at `0x8018`", meta
         if head[0x801C:0x8020] == GC_MAGIC:
-            return "gc", "CISO container with GameCube magic `0xC2339F3D` at `0x801C`"
-    return "psp", "PSP CISO compressed UMD header"
+            return "gc", "CISO container with GameCube magic `0xC2339F3D` at `0x801C`", meta
+    return None, "", OpticalMetadata()
 
 
-def _sniff_pbp(fh: BinaryIO) -> tuple[str | None, str]:
+def _sniff_pbp(fh: BinaryIO) -> tuple[str | None, str, OpticalMetadata]:
     """Disambiguate Sony `.pbp` EBOOTs between PS1 Classics (`psx`) and native PSP (`psp`)."""
     fh.seek(0)
     head = fh.read(40)
     if len(head) < 40 or head[:4] != b"\x00PBP":
-        return None, ""
+        return None, "", OpticalMetadata()
+    meta = parse_pbp_metadata(fh)
     psar_offset = int.from_bytes(head[36:40], "little")
     if psar_offset > 0:
         fh.seek(psar_offset)
         psar_sig = fh.read(16)
         if psar_sig.startswith((b"PSISOIMG0000", b"PSTITLEIMG0000")):
-            return "psx", f"Sony PBP EBOOT containing PS1 `{psar_sig[:12].decode('ascii', 'ignore')}`"
-    return "psp", "Sony PBP native PSP EBOOT"
+            return "psx", f"Sony PBP EBOOT containing PS1 `{psar_sig[:12].decode('ascii', 'ignore')}`", meta
+    return "psp", "Sony PBP native PSP EBOOT", meta
 
 
 def _parse_iso9660_root_entries(dir_bytes: bytes) -> dict[str, tuple[int, int, int]]:
@@ -748,50 +773,85 @@ def _parse_iso9660_root_entries(dir_bytes: bytes) -> dict[str, tuple[int, int, i
     return entries
 
 
+def _extract_psp_iso_metadata(
+    reader: SectorReader,
+    root_entries: dict[str, tuple[int, int, int]],
+) -> OpticalMetadata:
+    """Extract PSP `PARAM.SFO` (or fallback `UMD_DATA.BIN` serial) from an ISO9660 reader."""
+    try:
+        sfo_bytes = read_iso9660_file(reader, ("PSP_GAME", "PARAM.SFO"))
+    except TruncatedPreviewError:
+        sfo_bytes = None
+    meta = parse_psp_sfo_metadata(sfo_bytes) if sfo_bytes else OpticalMetadata()
+    if meta.product_serial is None and "UMD_DATA.BIN" in root_entries:
+        umd_lba, umd_len, _ = root_entries["UMD_DATA.BIN"]
+        if umd_lba > 0 and umd_len > 0:
+            try:
+                umd_bytes = reader.read_logical_bytes(umd_lba, min(umd_len, 64))
+            except TruncatedPreviewError:
+                umd_bytes = b""
+            raw_id = umd_bytes.split(b"|", 1)[0].split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip().upper()
+            if re.fullmatch(r"[A-Z]{4}-[0-9]{5}", raw_id):
+                return OpticalMetadata(
+                    internal_title=meta.internal_title,
+                    product_serial=raw_id,
+                    disc_number=meta.disc_number,
+                    disc_total=meta.disc_total,
+                )
+    return meta
+
+
 def _inspect_iso9660(
     reader: SectorReader,
     effective_size: int,
     via_cue: bool,
     file_suffix: str,
-) -> tuple[str | None, DetectionMethod, str, str | None]:
+) -> tuple[str | None, DetectionMethod, str, str | None, OpticalMetadata]:
     """
     Inspect ISO9660 Primary Volume Descriptor, Root Directory, and `SYSTEM.CNF`
     to accurately distinguish `psp`, `ps2`, and `psx`.
 
-    Returns `(system_id, method, reason, disc_media_type)`.
+    Returns `(system_id, method, reason, disc_media_type, optical_metadata)`.
     """
     pvd = reader.read_sector(reader.pvd_lba)
     if len(pvd) < 2048 or pvd[:6] != b"\x01CD001":
-        return None, DetectionMethod.UNIDENTIFIED, "", None
+        return None, DetectionMethod.UNIDENTIFIED, "", None, OpticalMetadata()
 
     sys_ident = pvd[8:40].decode("latin-1", errors="ignore").strip().upper()
     vol_ident = pvd[40:72].decode("latin-1", errors="ignore").strip()
 
-    # 1. PSP Check via PVD System Identifier
-    if "PSP GAME" in sys_ident:
-        return (
-            "psp",
-            DetectionMethod.ISO9660_INSPECTION,
-            f"ISO9660 PVD System Identifier = '{sys_ident}' (Vol='{vol_ident}')",
-            "dvd",
-        )
-
-    # 2. Parse Root Directory Record (PVD offset 156..190)
+    # 1. Parse Root Directory Record (PVD offset 156..190)
     root_rec = pvd[156:190]
     root_lba = int.from_bytes(root_rec[2:6], "little")
     root_len = min(int.from_bytes(root_rec[10:14], "little"), 65536)
 
     root_entries: dict[str, tuple[int, int, int]] = {}
     if root_lba > 0 and root_len > 0:
-        root_bytes = reader.read_logical_bytes(root_lba, root_len)
-        root_entries = _parse_iso9660_root_entries(root_bytes)
+        try:
+            root_bytes = reader.read_logical_bytes(root_lba, root_len)
+            root_entries = _parse_iso9660_root_entries(root_bytes)
+        except TruncatedPreviewError:
+            root_entries = {}
+
+    # 2. PSP Check via PVD System Identifier or Root Directory
+    if "PSP GAME" in sys_ident:
+        meta = _extract_psp_iso_metadata(reader, root_entries)
+        return (
+            "psp",
+            DetectionMethod.ISO9660_INSPECTION,
+            f"ISO9660 PVD System Identifier = '{sys_ident}' (Vol='{vol_ident}')",
+            "dvd",
+            meta,
+        )
 
     if "PSP_GAME" in root_entries or "UMD_DATA.BIN" in root_entries:
+        meta = _extract_psp_iso_metadata(reader, root_entries)
         return (
             "psp",
             DetectionMethod.ISO9660_INSPECTION,
             "ISO9660 root directory contains PSP structure (`PSP_GAME` / `UMD_DATA.BIN`)",
             "dvd",
+            meta,
         )
 
     avail_after_base = max(0, reader.actual_file_size - reader.base_byte_offset)
@@ -804,6 +864,7 @@ def _inspect_iso9660(
         cnf_lba, cnf_len, _ = root_entries["SYSTEM.CNF"]
         if cnf_lba > 0 and cnf_len > 0:
             system_cnf_bytes = reader.read_logical_bytes(cnf_lba, min(cnf_len, 4096))
+            meta = parse_system_cnf_metadata(system_cnf_bytes)
             if _BOOT2_RE.search(system_cnf_bytes):
                 is_cd = effective_size < 750 * 1024 * 1024 and (
                     via_cue or reader.sector_size == 2352 or not has_udf
@@ -814,6 +875,7 @@ def _inspect_iso9660(
                     DetectionMethod.ISO9660_INSPECTION,
                     f"ISO9660 `SYSTEM.CNF` contains `BOOT2` (PS2 {media.upper()}, {effective_size / (1024**2):.0f} MiB)",
                     media,
+                    meta,
                 )
             if _BOOT1_RE.search(system_cnf_bytes):
                 return (
@@ -821,15 +883,18 @@ def _inspect_iso9660(
                     DetectionMethod.ISO9660_INSPECTION,
                     "ISO9660 `SYSTEM.CNF` contains `BOOT` (without `BOOT2` -> PlayStation 1)",
                     "cd",
+                    meta,
                 )
 
     # Fallback scan of buffered initial sectors (17..64) if directory record was non-standard
     if b"PSP_GAME" in initial_window:
+        meta = _extract_psp_iso_metadata(reader, root_entries)
         return (
             "psp",
             DetectionMethod.ISO9660_INSPECTION,
             "Found `PSP_GAME` directory record in initial ISO9660 sectors",
             "dvd",
+            meta,
         )
 
     if _BOOT2_RE.search(initial_window):
@@ -842,6 +907,7 @@ def _inspect_iso9660(
             DetectionMethod.ISO9660_INSPECTION,
             f"ISO9660 `SYSTEM.CNF` contains `BOOT2` (PS2 {media.upper()}, {effective_size / (1024**2):.0f} MiB)",
             media,
+            parse_system_cnf_metadata(initial_window),
         )
 
     if _BOOT1_RE.search(initial_window):
@@ -850,6 +916,7 @@ def _inspect_iso9660(
             DetectionMethod.ISO9660_INSPECTION,
             "ISO9660 `SYSTEM.CNF` contains `BOOT` (without `BOOT2` -> PlayStation 1)",
             "cd",
+            parse_system_cnf_metadata(initial_window),
         )
 
     # 4. PlayStation PVD + UDF / Size / Structure Fallbacks (Spec Section 4C)
@@ -862,6 +929,7 @@ def _inspect_iso9660(
                 DetectionMethod.ISO9660_INSPECTION,
                 f"ISO9660 PVD='PLAYSTATION' + DVD size/UDF ({effective_size / (1024**2):.0f} MiB) -> ps2",
                 "dvd",
+                OpticalMetadata(),
             )
         if via_cue or reader.sector_size == 2352 or file_suffix in (".bin", ".img", ".iso"):
             return (
@@ -869,9 +937,10 @@ def _inspect_iso9660(
                 DetectionMethod.ISO9660_INSPECTION,
                 f"ISO9660 PVD='PLAYSTATION' CD image ({effective_size / (1024**2):.0f} MiB) -> psx",
                 "cd",
+                OpticalMetadata(),
             )
 
-    return None, DetectionMethod.UNIDENTIFIED, "", None
+    return None, DetectionMethod.UNIDENTIFIED, "", None, OpticalMetadata()
 
 
 def _read_chd_v5_metadata(fh: BinaryIO, meta_offset: int) -> list[tuple[bytes, bytes]]:
@@ -957,14 +1026,14 @@ def _compute_chd_data_track_offsets(
 def _sniff_chd(
     chd_path: Path,
     chdman_bin: Path | None,
-) -> tuple[str | None, DetectionMethod, str, str | None]:
+) -> tuple[str | None, DetectionMethod, str, str | None, OpticalMetadata]:
     """
     Inspect a pre-compressed `.chd` container:
       1. Read CHD v5 header (`MComprHD`) and walk uncompressed metadata linked list in pure Python:
          - `CHGD` immediately identifies Dreamcast GD-ROM (even without `chdman`!).
          - `CHT2`/`CHTR`/`CHCD` computes exact `-isb` byte offset of the first non-AUDIO track.
       2. If `chdman` is available, extract 4 MiB starting at `data_start_byte` via
-         `chdman extractraw -isb <offset> -ib 4194304` and pass to `sniff_disc_image()`.
+         `chdman extractraw -isb <offset> -ib 4194304` and pass to `_sniff_disc_image_with_meta()`.
     """
     meta_entries: list[tuple[bytes, bytes]] = []
     unit_bytes = 2448
@@ -972,7 +1041,7 @@ def _sniff_chd(
         with chd_path.open("rb") as fh:
             hdr = fh.read(64)
             if len(hdr) < 64 or hdr[:8] != b"MComprHD":
-                return None, DetectionMethod.UNIDENTIFIED, "Invalid CHD header signature", None
+                return None, DetectionMethod.UNIDENTIFIED, "Invalid CHD header signature", None, OpticalMetadata()
             version = int.from_bytes(hdr[12:16], "big")
             logical_bytes = int.from_bytes(hdr[32:40], "big") if version == 5 else chd_path.stat().st_size
             if version == 5:
@@ -981,7 +1050,7 @@ def _sniff_chd(
                 if meta_offset > 0:
                     meta_entries = _read_chd_v5_metadata(fh, meta_offset)
     except OSError:
-        return None, DetectionMethod.UNIDENTIFIED, "", None
+        return None, DetectionMethod.UNIDENTIFIED, "", None, OpticalMetadata()
 
     # Pure-Python GD-ROM detection (works even without `chdman` installed!)
     if any(tag == b"CHGD" for tag, _ in meta_entries):
@@ -990,6 +1059,7 @@ def _sniff_chd(
             DetectionMethod.BINARY_MAGIC,
             "CHD v5 GD-ROM metadata tag (`CHGD`)",
             "cd",
+            OpticalMetadata(),
         )
 
     if chdman_bin is None or not chdman_bin.is_file():
@@ -998,6 +1068,7 @@ def _sniff_chd(
             DetectionMethod.UNIDENTIFIED,
             "`chdman` binary required to inspect internal sectors of `.chd` files",
             None,
+            OpticalMetadata(),
         )
 
     candidate_offsets = _compute_chd_data_track_offsets(meta_entries, unit_bytes)
@@ -1026,16 +1097,181 @@ def _sniff_chd(
             try:
                 proc = run_capture(cmd, timeout=30.0)
             except (OSError, subprocess.TimeoutExpired):
-                return None, DetectionMethod.UNIDENTIFIED, "Timed out running `chdman extractraw`", None
+                return None, DetectionMethod.UNIDENTIFIED, "Timed out running `chdman extractraw`", None, OpticalMetadata()
 
             if proc.returncode != 0 or not raw_slice.is_file():
                 continue
 
-            sys_id, method, reason, media = sniff_disc_image(raw_slice, logical_size=logical_bytes)
+            sys_id, method, reason, media, opt_meta = _sniff_disc_image_with_meta(
+                raw_slice, logical_size=logical_bytes
+            )
             if sys_id:
-                return sys_id, method, f"Inside `.chd`: {reason}", media
+                return sys_id, method, f"Inside `.chd`: {reason}", media, opt_meta
 
-    return None, DetectionMethod.UNIDENTIFIED, f"Unrecognized disc payload inside `{chd_path.name}`", None
+    return (
+        None,
+        DetectionMethod.UNIDENTIFIED,
+        f"Unrecognized disc payload inside `{chd_path.name}`",
+        None,
+        OpticalMetadata(),
+    )
+
+
+def _sniff_disc_image_with_meta(
+    track_path: Path,
+    logical_size: int | None = None,
+    via_cue: bool = False,
+    chdman_bin: Path | None = None,
+    base_byte_offset: int = 0,
+) -> tuple[str | None, DetectionMethod, str, str | None, OpticalMetadata]:
+    """
+    Binary magic-byte and ISO9660 volume sniffer for optical disc images and disc containers,
+    also returning parsed `OpticalMetadata` (internal title, serial, disc number/total).
+    """
+    ext = track_path.suffix.lower()
+    try:
+        actual_size = track_path.stat().st_size
+    except OSError:
+        return None, DetectionMethod.UNIDENTIFIED, f"Unable to stat `{track_path.name}`", None, OpticalMetadata()
+    if actual_size <= 0:
+        return None, DetectionMethod.UNIDENTIFIED, f"Empty file `{track_path.name}`", None, OpticalMetadata()
+
+    effective_size = logical_size if logical_size is not None else actual_size
+
+    with track_path.open("rb") as fh:
+        magic8 = fh.read(8) if base_byte_offset == 0 else b""
+
+        # Container-specific headers detected by binary magic regardless of filename extension
+        if base_byte_offset == 0 and (ext == ".chd" or magic8 == b"MComprHD"):
+            pass  # Handled below once file handle is closed (so chdman can open on Windows)
+        else:
+            if base_byte_offset == 0 and (ext in (".rvz", ".wia") or magic8[:4] in (b"RVZ\x01", b"WIA\x01")):
+                sys_id, reason, meta = _sniff_rvz_or_wia(fh)
+                if sys_id:
+                    return sys_id, DetectionMethod.BINARY_MAGIC, reason, "dvd", meta
+
+            if base_byte_offset == 0 and (ext == ".gcz" or magic8[:4] == b"\x01\xc0\x0b\xb1"):
+                sys_id, reason, meta = _sniff_gcz(fh)
+                if sys_id:
+                    return sys_id, DetectionMethod.BINARY_MAGIC, reason, "dvd", meta
+
+            if base_byte_offset == 0 and (ext == ".ciso" or magic8[:4] == b"CISO"):
+                sys_id, reason, meta = _sniff_ciso(fh)
+                if sys_id:
+                    return sys_id, DetectionMethod.BINARY_MAGIC, reason, "dvd", meta
+
+            if base_byte_offset == 0 and (ext == ".pbp" or magic8[:4] == b"\x00PBP"):
+                sys_id, reason, meta = _sniff_pbp(fh)
+                if sys_id:
+                    return sys_id, DetectionMethod.BINARY_MAGIC, reason, "cd", meta
+
+            reader = SectorReader(fh, actual_size, effective_size, base_byte_offset=base_byte_offset)
+            raw0 = reader.read_raw(0, 0x60)
+            sec0 = reader.read_sector(0)
+
+            # 1. Wii WBFS or Raw Disc Magic (`0x5D1C9EA3` at offset 0x18)
+            if raw0[:4] == b"WBFS":
+                wbfs_dhead = reader.read_raw(0x200, 0x60)
+                wbfs_meta = (
+                    parse_gc_wii_metadata(wbfs_dhead)
+                    if len(wbfs_dhead) >= 0x20 and wbfs_dhead[0x18:0x1C] == WII_MAGIC
+                    else OpticalMetadata()
+                )
+                return "wii", DetectionMethod.BINARY_MAGIC, "WBFS header magic at offset `0x00`", "dvd", wbfs_meta
+            if len(raw0) >= 0x1C and raw0[0x18:0x1C] == WII_MAGIC:
+                return (
+                    "wii",
+                    DetectionMethod.BINARY_MAGIC,
+                    "Wii magic `0x5D1C9EA3` at offset `0x18`",
+                    "dvd",
+                    parse_gc_wii_metadata(raw0),
+                )
+
+            # 2. GameCube Raw Disc Magic (`0xC2339F3D` at offset 0x1C)
+            if len(raw0) >= 0x20 and raw0[0x1C:0x20] == GC_MAGIC:
+                return (
+                    "gc",
+                    DetectionMethod.BINARY_MAGIC,
+                    "GameCube magic `0xC2339F3D` at offset `0x1C`",
+                    "dvd",
+                    parse_gc_wii_metadata(raw0),
+                )
+
+            # 3. Sega Saturn / Dreamcast / Sega CD at offset 0x00 or 0x10
+            header_slices = (raw0[:32], raw0[0x10:0x30], sec0[:32])
+            if any(s.startswith(b"SEGA SEGASATURN") for s in header_slices):
+                if sec0.startswith(b"SEGA SEGASATURN"):
+                    sat_buf = sec0
+                elif raw0[0x10:0x30].startswith(b"SEGA SEGASATURN"):
+                    sat_buf = reader.read_raw(0x10, 0xE0)
+                else:
+                    sat_buf = reader.read_raw(0, 0xE0)
+                return (
+                    "saturn",
+                    DetectionMethod.BINARY_MAGIC,
+                    "ASCII magic `'SEGA SEGASATURN'` in sector 0",
+                    "cd",
+                    parse_saturn_metadata(sat_buf),
+                )
+            if any(s.startswith(b"SEGA SEGAKATANA") for s in header_slices):
+                if sec0.startswith(b"SEGA SEGAKATANA"):
+                    dc_buf = sec0
+                elif raw0[0x10:0x30].startswith(b"SEGA SEGAKATANA"):
+                    dc_buf = reader.read_raw(0x10, 0x100)
+                else:
+                    dc_buf = reader.read_raw(0, 0x100)
+                return (
+                    "dreamcast",
+                    DetectionMethod.BINARY_MAGIC,
+                    "ASCII magic `'SEGA SEGAKATANA'` in sector 0",
+                    "cd",
+                    parse_dreamcast_metadata(dc_buf),
+                )
+            is_cd_context = via_cue or reader.sector_size != 2048 or reader.has_iso9660_pvd or ext == ".iso"
+            if any(s.startswith((b"SEGADISCSYSTEM", b"SEGABOOTDISC", b"SEGADATADISC")) for s in header_slices) or (
+                is_cd_context
+                and len(sec0) >= 0x110
+                and sec0[0x100:0x110] in (b"SEGA MEGA DRIVE ", b"SEGA GENESIS    ")
+            ):
+                return (
+                    "segacd",
+                    DetectionMethod.BINARY_MAGIC,
+                    "ASCII magic `'SEGADISCSYSTEM'` / `'SEGABOOTDISC'` / `'SEGADATADISC'` in sector 0",
+                    "cd",
+                    OpticalMetadata(),
+                )
+
+            # 4. PC Engine CD / TurboGrafx-CD IPL signature in Sector 0 or Sector 1
+            sec1 = reader.read_sector(1)
+            if b"PC Engine CD-ROM SYSTEM" in sec0 or b"PC Engine CD-ROM SYSTEM" in sec1:
+                return (
+                    "pcenginecd",
+                    DetectionMethod.BINARY_MAGIC,
+                    "NEC IPL signature `'PC Engine CD-ROM SYSTEM'` in boot sector",
+                    "cd",
+                    OpticalMetadata(),
+                )
+
+            # 5. PSP vs PS1 vs PS2 via ISO9660 PVD & `SYSTEM.CNF`
+            if reader.has_iso9660_pvd:
+                sys_id, method, reason, media, iso_meta = _inspect_iso9660(
+                    reader,
+                    effective_size=effective_size,
+                    via_cue=via_cue,
+                    file_suffix=ext,
+                )
+                if sys_id is not None:
+                    return sys_id, method, reason, media, iso_meta
+
+            return (
+                None,
+                DetectionMethod.UNIDENTIFIED,
+                f"No known console binary signature matched `{track_path.name}`",
+                None,
+                OpticalMetadata(),
+            )
+
+    return _sniff_chd(track_path, chdman_bin)
 
 
 def sniff_disc_image(
@@ -1050,105 +1286,14 @@ def sniff_disc_image(
 
     Returns `(system_id, detection_method, reason, disc_media_type)`.
     """
-    ext = track_path.suffix.lower()
-    if ext == ".chd":
-        return _sniff_chd(track_path, chdman_bin)
-
-    actual_size = track_path.stat().st_size
-    effective_size = logical_size if logical_size is not None else actual_size
-
-    with track_path.open("rb") as fh:
-        # Container-specific headers first (.rvz, .wia, .gcz, .ciso, .pbp, .wbfs)
-        if ext in (".rvz", ".wia"):
-            sys_id, reason = _sniff_rvz_or_wia(fh)
-            if sys_id:
-                return sys_id, DetectionMethod.BINARY_MAGIC, reason, "dvd"
-
-        if ext == ".gcz":
-            sys_id, reason = _sniff_gcz(fh)
-            if sys_id:
-                return sys_id, DetectionMethod.BINARY_MAGIC, reason, "dvd"
-
-        if ext == ".ciso":
-            sys_id, reason = _sniff_ciso(fh)
-            if sys_id:
-                return sys_id, DetectionMethod.BINARY_MAGIC, reason, "dvd"
-
-        if ext == ".pbp":
-            sys_id, reason = _sniff_pbp(fh)
-            if sys_id:
-                return sys_id, DetectionMethod.BINARY_MAGIC, reason, "cd"
-
-        reader = SectorReader(fh, actual_size, effective_size, base_byte_offset=base_byte_offset)
-        raw0 = reader.read_raw(0, 64)
-        sec0 = reader.read_sector(0)
-
-        # 1. Wii WBFS or Raw Disc Magic (`0x5D1C9EA3` at offset 0x18)
-        if raw0[:4] == b"WBFS":
-            return "wii", DetectionMethod.BINARY_MAGIC, "WBFS header magic at offset `0x00`", "dvd"
-        if len(raw0) >= 0x1C and raw0[0x18:0x1C] == WII_MAGIC:
-            return "wii", DetectionMethod.BINARY_MAGIC, "Wii magic `0x5D1C9EA3` at offset `0x18`", "dvd"
-
-        # 2. GameCube Raw Disc Magic (`0xC2339F3D` at offset 0x1C)
-        if len(raw0) >= 0x20 and raw0[0x1C:0x20] == GC_MAGIC:
-            return "gc", DetectionMethod.BINARY_MAGIC, "GameCube magic `0xC2339F3D` at offset `0x1C`", "dvd"
-
-        # 3. Sega Saturn / Dreamcast / Sega CD at offset 0x00 or 0x10
-        header_slices = (raw0[:32], raw0[0x10:0x30], sec0[:32])
-        if any(s.startswith(b"SEGA SEGASATURN") for s in header_slices):
-            return (
-                "saturn",
-                DetectionMethod.BINARY_MAGIC,
-                "ASCII magic `'SEGA SEGASATURN'` in sector 0",
-                "cd",
-            )
-        if any(s.startswith(b"SEGA SEGAKATANA") for s in header_slices):
-            return (
-                "dreamcast",
-                DetectionMethod.BINARY_MAGIC,
-                "ASCII magic `'SEGA SEGAKATANA'` in sector 0",
-                "cd",
-            )
-        is_cd_context = via_cue or reader.sector_size != 2048 or reader.has_iso9660_pvd or ext == ".iso"
-        if any(s.startswith((b"SEGADISCSYSTEM", b"SEGABOOTDISC", b"SEGADATADISC")) for s in header_slices) or (
-            is_cd_context
-            and len(sec0) >= 0x110
-            and sec0[0x100:0x110] in (b"SEGA MEGA DRIVE ", b"SEGA GENESIS    ")
-        ):
-            return (
-                "segacd",
-                DetectionMethod.BINARY_MAGIC,
-                "ASCII magic `'SEGADISCSYSTEM'` / `'SEGABOOTDISC'` / `'SEGADATADISC'` in sector 0",
-                "cd",
-            )
-
-        # 4. PC Engine CD / TurboGrafx-CD IPL signature in Sector 0 or Sector 1
-        sec1 = reader.read_sector(1)
-        if b"PC Engine CD-ROM SYSTEM" in sec0 or b"PC Engine CD-ROM SYSTEM" in sec1:
-            return (
-                "pcenginecd",
-                DetectionMethod.BINARY_MAGIC,
-                "NEC IPL signature `'PC Engine CD-ROM SYSTEM'` in boot sector",
-                "cd",
-            )
-
-        # 5. PSP vs PS1 vs PS2 via ISO9660 PVD & `SYSTEM.CNF`
-        if reader.has_iso9660_pvd:
-            sys_id, method, reason, media = _inspect_iso9660(
-                reader,
-                effective_size=effective_size,
-                via_cue=via_cue,
-                file_suffix=ext,
-            )
-            if sys_id is not None:
-                return sys_id, method, reason, media
-
-    return (
-        None,
-        DetectionMethod.UNIDENTIFIED,
-        f"No known console binary signature matched `{track_path.name}`",
-        None,
+    sys_id, method, reason, media, _meta = _sniff_disc_image_with_meta(
+        track_path,
+        logical_size=logical_size,
+        via_cue=via_cue,
+        chdman_bin=chdman_bin,
+        base_byte_offset=base_byte_offset,
     )
+    return sys_id, method, reason, media
 
 
 def _prioritize_data_tracks(tracks: list[CueTrack], *, is_gdi: bool = False) -> list[CueTrack]:
@@ -1168,8 +1313,8 @@ def _sniff_descriptor_data_tracks(
     is_gdi: bool,
     logical_size: int | None,
     logical_sizes: dict[Path, int] | None,
-) -> tuple[str | None, str, str | None, Path]:
-    """Iterate prioritized non-audio data tracks until `sniff_disc_image` matches."""
+) -> tuple[str | None, str, str | None, Path, OpticalMetadata]:
+    """Iterate prioritized non-audio data tracks until `_sniff_disc_image_with_meta` matches."""
     ordered = _prioritize_data_tracks(tracks, is_gdi=is_gdi)
     last_reason = ""
     last_path = ordered[0].path
@@ -1181,7 +1326,7 @@ def _sniff_descriptor_data_tracks(
             offsets_to_try.append(0)
         for off in offsets_to_try:
             try:
-                sys_id, _, reason, media = sniff_disc_image(
+                sys_id, _, reason, media, opt_meta = _sniff_disc_image_with_meta(
                     trk.path,
                     logical_size=trk_size,
                     via_cue=True,
@@ -1192,9 +1337,102 @@ def _sniff_descriptor_data_tracks(
             last_reason = reason
             last_path = trk.path
             if sys_id is not None:
-                return sys_id, reason, media, trk.path
+                return sys_id, reason, media, trk.path, opt_meta
 
-    return None, last_reason, None, last_path
+    return None, last_reason, None, last_path, OpticalMetadata()
+
+
+def _sniff_switch_container(file_path: Path, ext: str) -> IdentificationResult | None:
+    """Detect Nintendo Switch `PFS0` (`.nsp`/`.nsz`) and `HEAD`+`HFS0` (`.xci`/`.xcz`) binary headers."""
+    try:
+        with file_path.open("rb") as fh:
+            head = fh.read(0x200)
+            if len(head) >= 16 and head[:4] == b"PFS0":
+                num_files = int.from_bytes(head[4:8], "little")
+                str_table_size = int.from_bytes(head[8:12], "little")
+                if 0 < num_files <= 4096 and 0 < str_table_size <= 262144:
+                    fh.seek(0)
+                    pfs0_tids = extract_title_ids_from_pfs0_bytes(fh.read(131072))
+                    is_comp = ext in COMPRESSED_SWITCH_EXTENSIONS
+                    tid_note = f" [{pfs0_tids[0]}]" if pfs0_tids else ""
+                    return IdentificationResult(
+                        system_id="switch",
+                        method=DetectionMethod.BINARY_MAGIC,
+                        confidence="high",
+                        reason=f"Switch `PFS0` container header ({num_files} entries{tid_note})",
+                        primary_file=file_path,
+                        is_compressed_switch=is_comp,
+                        product_serial=pfs0_tids[0] if pfs0_tids else None,
+                    )
+
+            head_pos: int | None = None
+            if len(head) >= 0x138 and head[0x100:0x104] == b"HEAD":
+                head_pos = 0x100
+            elif ext in (".xci", ".xcz") and len(head) >= 0x38 and head[0x00:0x04] == b"HEAD":
+                head_pos = 0x00
+
+            if head_pos is not None:
+                hfs0_off = int.from_bytes(head[head_pos + 0x30 : head_pos + 0x38], "little")
+                if hfs0_off >= 0x20:
+                    fh.seek(hfs0_off)
+                    hfs_magic = fh.read(4)
+                    if hfs_magic != b"HFS0" and head_pos == 0 and hfs0_off >= 0x100:
+                        fh.seek(hfs0_off - 0x100)
+                        hfs_magic = fh.read(4)
+                    if hfs_magic == b"HFS0":
+                        is_comp = ext in COMPRESSED_SWITCH_EXTENSIONS
+                        tids = extract_switch_title_ids_from_file(file_path)
+                        tid_note = f" [{tids[0]}]" if tids else ""
+                        return IdentificationResult(
+                            system_id="switch",
+                            method=DetectionMethod.BINARY_MAGIC,
+                            confidence="high",
+                            reason=f"Switch GameCard `HEAD` + `HFS0` header{tid_note}",
+                            primary_file=file_path,
+                            is_compressed_switch=is_comp,
+                            product_serial=tids[0] if tids else None,
+                        )
+    except OSError:
+        pass
+    return None
+
+
+def _build_binary_header_result(file_path: Path, match: BinaryHeaderMatch) -> IdentificationResult:
+    """Convert a Tier-1 `BinaryHeaderMatch` into a full `IdentificationResult`."""
+    flags = match.extra_flags
+    fmt = str(flags.get("format") or "")
+    is_enc_3ds = False
+    is_zk_3ds = False
+    is_cia = False
+    cia_tid: str | None = None
+    cia_cat: str | None = None
+
+    if match.system_id == "3ds":
+        if fmt == "cia":
+            is_cia = True
+            cia_tid = flags.get("title_id")
+            cia_cat = flags.get("cia_category")
+        elif fmt in ("ncsd", "cxi", "cfa"):
+            is_enc_3ds = bool(flags.get("is_encrypted", False))
+            is_zk_3ds = bool(flags.get("is_zerokey", False))
+
+    return IdentificationResult(
+        system_id=match.system_id,
+        method=DetectionMethod.BINARY_MAGIC,
+        confidence="high",
+        reason=match.reason,
+        primary_file=file_path,
+        disc_media_type=flags.get("disc_media_type"),
+        is_encrypted_3ds=is_enc_3ds,
+        is_zerokey_3ds=is_zk_3ds,
+        is_installable_cia=is_cia,
+        cia_title_id=cia_tid,
+        cia_category=cia_cat,
+        internal_title=match.internal_title,
+        product_serial=match.product_serial,
+        binary_disc_number=match.disc_number,
+        binary_disc_total=match.disc_total,
+    )
 
 
 def identify_single_file(
@@ -1204,7 +1442,15 @@ def identify_single_file(
     project_root: Path | None = None,
     logical_sizes: dict[Path, int] | None = None,
 ) -> IdentificationResult:
-    """Identify a standalone file (unambiguous extension, `.cue`/`.gdi`, or binary disc image)."""
+    """
+    Identify a standalone file using strict 4-tier binary-first precedence:
+      1. Descriptor sheets (`.gdi`, `.cue`) -> sniff non-audio data tracks via Tier 1.
+      2. Tier 1 binary verification (`binary_headers`, Sony `.pkg`, Switch `PFS0`/`HEAD`,
+         and optical `sniff_disc_image`) on ALL non-descriptor files regardless of extension.
+         Corrupt HTML/XML/JSON error pages and DOOM WADs are immediately quarantined.
+      3. Tier 4 `UNAMBIGUOUS_EXTENSION_MAP` fallback (`confidence="medium"`) ONLY for formats
+         lacking universal magic headers when binary corruption checks pass.
+    """
     ext = file_path.suffix.lower()
 
     # 1. `.gdi` Dreamcast descriptor
@@ -1219,7 +1465,7 @@ def identify_single_file(
                 primary_file=file_path,
             )
         unique_paths = tuple(dict.fromkeys(t.path for t in gdi_tracks))
-        sys_id, reason, media, matched_path = _sniff_descriptor_data_tracks(
+        sys_id, reason, media, matched_path, opt_meta = _sniff_descriptor_data_tracks(
             gdi_tracks,
             is_gdi=True,
             logical_size=logical_size,
@@ -1239,6 +1485,10 @@ def identify_single_file(
             primary_file=file_path,
             companion_files=unique_paths,
             disc_media_type=media or "cd",
+            internal_title=opt_meta.internal_title,
+            product_serial=opt_meta.product_serial,
+            binary_disc_number=opt_meta.disc_number,
+            binary_disc_total=opt_meta.disc_total,
         )
 
     # 2. `.cue` CD descriptor -> iterate non-audio data tracks and sniff binary headers!
@@ -1253,7 +1503,7 @@ def identify_single_file(
                 primary_file=file_path,
             )
         unique_paths = tuple(dict.fromkeys(t.path for t in cue_tracks))
-        sys_id, reason, media, matched_path = _sniff_descriptor_data_tracks(
+        sys_id, reason, media, matched_path, opt_meta = _sniff_descriptor_data_tracks(
             cue_tracks,
             is_gdi=False,
             logical_size=logical_size,
@@ -1285,67 +1535,33 @@ def identify_single_file(
             primary_file=file_path,
             companion_files=all_companions,
             disc_media_type=media or "cd",
+            internal_title=opt_meta.internal_title,
+            product_serial=opt_meta.product_serial,
+            binary_disc_number=opt_meta.disc_number,
+            binary_disc_total=opt_meta.disc_total,
         )
 
-    # 3. Unambiguous Console / Handheld Extensions
-    if ext in UNAMBIGUOUS_EXTENSION_MAP:
-        sys_id = UNAMBIGUOUS_EXTENSION_MAP[ext]
-        is_enc_3ds = False
-        is_zk_3ds = False
-        is_cia = ext == ".cia"
-        cia_tid: str | None = None
-        cia_cat: str | None = None
-        is_comp_sw = ext in COMPRESSED_SWITCH_EXTENSIONS
-        vita_tid: str | None = None
-        vita_ver: str | None = None
-        vita_cat: str | None = None
-        vita_title: str | None = None
-        reason = f"Unambiguous extension `{ext}` -> {sys_id}"
-
-        if sys_id == "3ds" and ext in (".3ds", ".cci"):
-            is_enc_3ds, is_zk_3ds, enc_detail = inspect_3ds_header(file_path)
-            reason = f"`{ext}` -> 3ds ({enc_detail})"
-        elif is_cia:
-            cia_info = inspect_cia_header(file_path)
-            if cia_info is not None:
-                cia_tid = cia_info.title_id
-                cia_cat = cia_info.category
-                reason = cia_info.detail
-            else:
-                reason = "`.cia` installable 3DS package (update/DLC/title)"
-        elif is_comp_sw:
-            reason = f"Compressed Switch package `{ext}` (requires decompression for Eden)"
-        elif ext == ".vpk":
-            vita_tid, vita_ver, vita_cat, vita_title = _inspect_vpk_package(file_path)
-            if vita_tid:
-                ver_tag = f" v{vita_ver}" if vita_ver else ""
-                title_tag = f" `{vita_title}`" if vita_title else ""
-                reason = f"PS Vita `.vpk` package{title_tag} [{vita_tid}{ver_tag}]"
-        elif ext == ".dpt":
-            vita_tid, vita_title = _inspect_vita_dpt_file(file_path)
-            if vita_tid:
-                reason = f"Cocoon FE `.dpt` Vita tag `{vita_title or file_path.stem}` [{vita_tid}]"
-
+    # 3. Tier 1 — Deterministic Binary Header & Corruption Verification (ALL non-descriptor files!)
+    bin_hit = sniff_binary_header(file_path, ext=ext)
+    if isinstance(bin_hit, CorruptDownload):
         return IdentificationResult(
-            system_id=sys_id,
-            method=DetectionMethod.UNAMBIGUOUS_EXTENSION,
-            confidence="high",
-            reason=reason,
+            system_id=None,
+            method=DetectionMethod.UNIDENTIFIED,
+            confidence="low",
+            reason=bin_hit.reason,
             primary_file=file_path,
-            is_encrypted_3ds=is_enc_3ds,
-            is_zerokey_3ds=is_zk_3ds,
-            is_installable_cia=is_cia,
-            cia_title_id=cia_tid,
-            cia_category=cia_cat,
-            is_compressed_switch=is_comp_sw,
-            vita_title_id=vita_tid,
-            vita_app_version=vita_ver,
-            vita_category=vita_cat,
-            vita_clean_title=vita_title,
         )
+    if isinstance(bin_hit, BinaryHeaderMatch):
+        return _build_binary_header_result(file_path, bin_hit)
 
-    # 3b. Sony `.pkg` package -> Binary Magic (`\x7fPKG` + Content ID at offset 0x30 + embedded `\x00PSF`)
-    if ext == ".pkg":
+    # 3b. Tier 1 — Sony `.pkg` package (`\x7fPKG` + Content ID at 0x30 + embedded `\x00PSF`)
+    try:
+        with file_path.open("rb") as _fh:
+            _lead4 = _fh.read(4)
+    except OSError:
+        _lead4 = b""
+
+    if ext == ".pkg" or _lead4 == b"\x7fPKG":
         pkg_info = _inspect_sony_pkg_header(file_path, project_root=project_root)
         if pkg_info is not None:
             v_tid, v_ver, v_cat, v_title, v_cid, v_zrif, pkg_reason = pkg_info
@@ -1363,29 +1579,127 @@ def identify_single_file(
                 vita_clean_title=v_title,
                 vita_content_id=v_cid,
                 vita_zrif=v_zrif,
+                internal_title=v_title,
+                product_serial=v_tid,
             )
-        return IdentificationResult(
-            system_id=None,
-            method=DetectionMethod.UNIDENTIFIED,
-            confidence="low",
-            reason=f"`.pkg` file `{file_path.name}` is not a recognized PS Vita package",
-            primary_file=file_path,
-        )
+        if ext == ".pkg":
+            return IdentificationResult(
+                system_id=None,
+                method=DetectionMethod.UNIDENTIFIED,
+                confidence="low",
+                reason=f"`.pkg` file `{file_path.name}` is not a recognized PS Vita package",
+                primary_file=file_path,
+            )
 
-    # 4. Ambiguous Disc / Container Extensions -> Binary Sniffing
-    if ext in AMBIGUOUS_DISC_EXTENSIONS:
-        sys_id, method, reason, media = sniff_disc_image(
+    # 3c. Tier 1 — Nintendo Switch container binary magic (`PFS0` / `HEAD`+`HFS0`)
+    sw_hit = _sniff_switch_container(file_path, ext)
+    if sw_hit is not None:
+        return sw_hit
+
+    # 3d. Tier 1 — Optical Disc & Container Sniffing (runs regardless of extension!)
+    try:
+        disc_sys, disc_method, disc_reason, disc_media, disc_meta = _sniff_disc_image_with_meta(
             file_path,
             logical_size=logical_size,
             chdman_bin=chdman_bin,
         )
+    except TruncatedPreviewError:
+        if ext in AMBIGUOUS_DISC_EXTENSIONS:
+            raise
+        disc_sys, disc_method, disc_reason, disc_media, disc_meta = (
+            None,
+            DetectionMethod.UNIDENTIFIED,
+            "",
+            None,
+            OpticalMetadata(),
+        )
+    if disc_sys is not None:
+        return IdentificationResult(
+            system_id=disc_sys,
+            method=disc_method,
+            confidence="high",
+            reason=disc_reason,
+            primary_file=file_path,
+            disc_media_type=disc_media,
+            internal_title=disc_meta.internal_title,
+            product_serial=disc_meta.product_serial,
+            binary_disc_number=disc_meta.disc_number,
+            binary_disc_total=disc_meta.disc_total,
+        )
+
+    if ext in AMBIGUOUS_DISC_EXTENSIONS:
+        return IdentificationResult(
+            system_id=None,
+            method=DetectionMethod.UNIDENTIFIED,
+            confidence="low",
+            reason=disc_reason,
+            primary_file=file_path,
+            disc_media_type=disc_media,
+        )
+
+    # 4. Tier 4 — Extension Fallback (ONLY when Tier 1 found no magic & file passed corruption checks)
+    if ext in UNAMBIGUOUS_EXTENSION_MAP:
+        try:
+            actual_size = file_path.stat().st_size
+        except OSError:
+            actual_size = 0
+        is_truncated_preview = logical_size is not None and actual_size < logical_size
+
+        # Formats with mandatory binary magic MUST NOT fall back to extension alone
+        if ext in STRICT_MAGIC_EXTENSIONS:
+            if ext == ".wua" and is_truncated_preview:
+                return IdentificationResult(
+                    system_id="wiiu",
+                    method=DetectionMethod.UNAMBIGUOUS_EXTENSION,
+                    confidence="medium",
+                    reason="Wii U `.wua` archive preview slice (ZArchive footer beyond preview window)",
+                    primary_file=file_path,
+                )
+            return IdentificationResult(
+                system_id=None,
+                method=DetectionMethod.UNIDENTIFIED,
+                confidence="low",
+                reason=f"File `{file_path.name}` has `{ext}` extension but failed Tier-1 binary header verification",
+                primary_file=file_path,
+            )
+
+        sys_id = UNAMBIGUOUS_EXTENSION_MAP[ext]
+        is_comp_sw = ext in COMPRESSED_SWITCH_EXTENSIONS
+        vita_tid: str | None = None
+        vita_ver: str | None = None
+        vita_cat: str | None = None
+        vita_title: str | None = None
+        confidence = "medium"
+        reason = f"Extension fallback `{ext}` -> {sys_id}"
+
+        if is_comp_sw:
+            reason = f"Compressed Switch package `{ext}` (requires decompression for Eden)"
+        elif ext == ".vpk":
+            vita_tid, vita_ver, vita_cat, vita_title = _inspect_vpk_package(file_path)
+            if vita_tid:
+                confidence = "high"
+                ver_tag = f" v{vita_ver}" if vita_ver else ""
+                title_tag = f" `{vita_title}`" if vita_title else ""
+                reason = f"PS Vita `.vpk` package{title_tag} [{vita_tid}{ver_tag}]"
+        elif ext == ".dpt":
+            vita_tid, vita_title = _inspect_vita_dpt_file(file_path)
+            if vita_tid:
+                confidence = "high"
+                reason = f"Cocoon FE `.dpt` Vita tag `{vita_title or file_path.stem}` [{vita_tid}]"
+
         return IdentificationResult(
             system_id=sys_id,
-            method=method,
-            confidence="high" if sys_id else "low",
+            method=DetectionMethod.UNAMBIGUOUS_EXTENSION,
+            confidence=confidence,
             reason=reason,
             primary_file=file_path,
-            disc_media_type=media,
+            is_compressed_switch=is_comp_sw,
+            vita_title_id=vita_tid,
+            vita_app_version=vita_ver,
+            vita_category=vita_cat,
+            vita_clean_title=vita_title,
+            internal_title=vita_title,
+            product_serial=vita_tid,
         )
 
     return IdentificationResult(
@@ -1456,55 +1770,6 @@ def _is_wiiu_encrypted_nus_blob(file_path: Path, title_root: Path) -> bool:
 
 
 _VITA_TITLE_ID_RE = re.compile(r"\b(PCS[A-I]\d{5}|VLJM\d{5}|VLJS\d{5}|VLAS\d{5}|VCAS\d{5}|VCJS\d{5})\b", re.IGNORECASE)
-
-
-def parse_sfo_bytes(data: bytes) -> dict[str, str | int]:
-    """
-    Parse a Sony `param.sfo` (`\\x00PSF` v1.1) binary table into a `{key: value}` dict.
-
-    Supports UTF-8 special (`0x0004`), UTF-8 null-terminated (`0x0204`), and `uint32` (`0x0404`).
-    """
-    if len(data) < 20 or data[:4] != b"\x00PSF":
-        return {}
-    key_table_off = int.from_bytes(data[8:12], "little")
-    data_table_off = int.from_bytes(data[12:16], "little")
-    num_entries = int.from_bytes(data[16:20], "little")
-    if num_entries <= 0 or num_entries > 512:
-        return {}
-
-    parsed: dict[str, str | int] = {}
-    for i in range(num_entries):
-        entry_off = 20 + (i * 16)
-        if entry_off + 16 > len(data):
-            break
-        key_rel = int.from_bytes(data[entry_off : entry_off + 2], "little")
-        param_fmt = int.from_bytes(data[entry_off + 2 : entry_off + 4], "little")
-        param_len = int.from_bytes(data[entry_off + 4 : entry_off + 8], "little")
-        data_rel = int.from_bytes(data[entry_off + 12 : entry_off + 16], "little")
-
-        k_start = key_table_off + key_rel
-        if k_start >= len(data):
-            continue
-        k_end = data.find(b"\x00", k_start)
-        if k_end == -1:
-            k_end = len(data)
-        key = data[k_start:k_end].decode("utf-8", errors="ignore").strip()
-        if not key:
-            continue
-
-        v_start = data_table_off + data_rel
-        v_end = min(v_start + param_len, len(data))
-        if v_start >= len(data) or v_end < v_start:
-            continue
-        raw_val = data[v_start:v_end]
-
-        if param_fmt in (0x0004, 0x0204):
-            val_str = raw_val.rstrip(b"\x00").decode("utf-8", errors="ignore").strip()
-            parsed[key] = val_str
-        elif param_fmt == 0x0404 and len(raw_val) >= 4:
-            parsed[key] = int.from_bytes(raw_val[:4], "little")
-
-    return parsed
 
 
 def _extract_vita_sfo_metadata(
@@ -2053,6 +2318,13 @@ def _detect_switch_family_bundles(
     switch_files = [p for p in all_files if p.suffix.lower() in SWITCH_EXTENSIONS and p not in claimed]
     switch_groups: dict[tuple[str, str], list[Path]] = {}
     for sw_path in switch_files:
+        try:
+            with sw_path.open("rb") as _fh:
+                _head64 = _fh.read(64)
+            if sniff_corrupt_or_html(_head64, ext=sw_path.suffix.lower()) is not None:
+                continue  # Leave corrupt HTML/web error pages for Pass 3 quarantine
+        except OSError:
+            pass
         tids = extract_switch_title_ids_from_file(sw_path)
         if tids:
             fam_id, _ = classify_switch_title_id(tids[0])

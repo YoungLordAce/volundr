@@ -98,6 +98,10 @@ class IdentificationResult:
     vita_clean_title: str | None = None
     vita_content_id: str | None = None
     vita_zrif: str | None = None
+    internal_title: str | None = None
+    product_serial: str | None = None
+    binary_disc_number: int | None = None
+    binary_disc_total: int | None = None
 
     @property
     def is_identified(self) -> bool:

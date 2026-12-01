@@ -97,9 +97,9 @@ class WiiUTests(unittest.TestCase):
             cfg = self._make_isolated_config(root)
 
             wua_src = cfg.paths.watch_dir / "Mario Kart 8 (USA) (axekin.com).wua"
-            wua_src.write_bytes(b"WUA_PAYLOAD" * 16)
+            wua_src.write_bytes(b"WUA_PAYLOAD" * 16 + b"\x16\x9f\x52\xd6")
             wux_src = cfg.paths.watch_dir / "Pikmin 3 (Europe).wux"
-            wux_src.write_bytes(b"WUX_PAYLOAD" * 16)
+            wux_src.write_bytes(b"WUX0" + b"WUX_PAYLOAD" * 16)
 
             self.assertEqual(identify_single_file(wua_src).system_id, "wiiu")
             self.assertEqual(identify_single_file(wux_src).system_id, "wiiu")
@@ -410,7 +410,7 @@ class WiiUTests(unittest.TestCase):
 
             # 3. Standalone .wua file -> Route .wua as-is
             wua_file = root / "Wind Waker HD.wua"
-            wua_file.write_bytes(b"WUA_PAYLOAD")
+            wua_file.write_bytes(b"WUA_PAYLOAD" + b"\x16\x9f\x52\xd6")
             wua_res = identify_single_file(wua_file)
             action_passthrough = cli_main._describe_planned_action(wua_res, cfg_with_zarchive, from_archive=False)
             self.assertIn("Route .wua as-is ->", action_passthrough)

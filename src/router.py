@@ -1286,10 +1286,11 @@ def ingest_switch_bundle(
                 _collect_candidate_file(extr_file)
 
         # 3. Group Switch packages by Horizon OS `family_id`
+        sw_keys = config.binaries.squirrel_keys
         family_map: dict[str, list[Path]] = {}
         untagged_switch: list[Path] = []
         for sw_file in gathered_switch_files:
-            tids = extract_switch_title_ids_from_file(sw_file)
+            tids = extract_switch_title_ids_from_file(sw_file, keys_path=sw_keys)
             if tids:
                 fam_id, _ = classify_switch_title_id(tids[0])
                 family_map.setdefault(fam_id, []).append(sw_file)
@@ -1325,7 +1326,7 @@ def ingest_switch_bundle(
                 if has_explicit_base_tag(pkg.name):
                     has_base_pkg = True
                     break
-                tids = extract_switch_title_ids_from_file(pkg)
+                tids = extract_switch_title_ids_from_file(pkg, keys_path=sw_keys)
                 if not tids:
                     # Untagged Switch package (e.g. No-Intro `.xci` without TitleID in filename)
                     has_base_pkg = True
@@ -1355,7 +1356,7 @@ def ingest_switch_bundle(
                 # archives whose outer filename lacked a `[v...]` tag).
                 pkg_roles: set[SwitchContentRole] = set()
                 for pkg in pkg_list:
-                    pkg_tids = extract_switch_title_ids_from_file(pkg)
+                    pkg_tids = extract_switch_title_ids_from_file(pkg, keys_path=sw_keys)
                     for t in pkg_tids:
                         _, r_pkg = classify_switch_title_id(t)
                         pkg_roles.add(r_pkg)

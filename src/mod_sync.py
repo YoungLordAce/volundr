@@ -46,6 +46,7 @@ from src.switch_bundler import (
     SWITCH_PACKAGE_EXTENSIONS,
     classify_switch_title_id,
     extract_switch_title_ids_from_file,
+    extract_title_ids_from_xci,
 )
 
 USER_AGENT = "Volundr-ModSync/1.0 (+https://github.com/YoungLordAce/volundr)"
@@ -55,8 +56,6 @@ HTTP_TIMEOUT_SECONDS = 30.0
 
 _SWITCH_TID_RE = re.compile(r"(?<![0-9A-Fa-f])(01[0-9A-Fa-f]{14})(?![0-9A-Fa-f])")
 _CTR_TID_RE = re.compile(r"(?<![0-9A-Fa-f])(00040000[0-9A-Fa-f]{8})(?![0-9A-Fa-f])", re.IGNORECASE)
-_HFS0_TIK_RE = re.compile(r"(01[0-9A-Fa-f]{14})[0-9A-Fa-f]{16}\.tik", re.IGNORECASE)
-_HFS0_XML_TID_RE = re.compile(rb"<Id>\s*0x(01[0-9A-Fa-f]{14})\s*</Id>", re.IGNORECASE)
 
 _ULTRAWIDE_FOLDER_RE = re.compile(
     r"(?:(?:16\s*[.:x_\-/]\s*10|18\s*[.:x_\-/]\s*9|19\.5\s*[.:x_\-/]\s*9|"
@@ -296,29 +295,12 @@ def _normalize_title_key(text: str) -> str:
     return re.sub(r"\s{2,}", " ", re.sub(r"[^a-z0-9]+", " ", text.lower())).strip()
 
 
-def _extract_switch_tids_from_xci_hfs0(file_path: Path) -> tuple[str, ...]:
-    """Lightweight pure-Python fallback to sniff Switch Title IDs from an `.xci` header/HFS0."""
-    try:
-        with file_path.open("rb") as fh:
-            head = fh.read(262144)
-    except OSError:
-        return ()
-
-    found: list[str] = []
-    # Check embedded XML `<Id>0x01...</Id>` or `<rights_id>.tik` strings in first 256 KiB
-    for m in _HFS0_XML_TID_RE.finditer(head):
-        tid = m.group(1).decode("ascii", errors="ignore").upper()
-        if tid not in found:
-            found.append(tid)
-    if found:
-        return tuple(found)
-
-    text_ascii = head.decode("ascii", errors="ignore")
-    for m in _HFS0_TIK_RE.finditer(text_ascii):
-        tid = m.group(1).upper()
-        if tid not in found:
-            found.append(tid)
-    return tuple(found)
+def _extract_switch_tids_from_xci_hfs0(
+    file_path: Path,
+    keys_path: Path | None = None,
+) -> tuple[str, ...]:
+    """Delegate `.xci`/`.xcz` binary Title ID extraction to `switch_bundler.extract_title_ids_from_xci`."""
+    return extract_title_ids_from_xci(file_path, keys_path=keys_path)
 
 
 def _extract_3ds_title_id(file_path: Path) -> str | None:
@@ -378,12 +360,13 @@ def scan_owned_games(system_id: str, config: PipelineConfig) -> list[OwnedGame]:
                 yield entry
 
     if sys_norm == "switch":
+        sw_keys = config.binaries.squirrel_keys
         for f in _iter_rom_files(sys_dir):
             if f.suffix.lower() not in SWITCH_PACKAGE_EXTENSIONS:
                 continue
-            tids = extract_switch_title_ids_from_file(f)
+            tids = extract_switch_title_ids_from_file(f, keys_path=sw_keys)
             if not tids and f.suffix.lower() in (".xci", ".xcz"):
-                tids = _extract_switch_tids_from_xci_hfs0(f)
+                tids = _extract_switch_tids_from_xci_hfs0(f, keys_path=sw_keys)
             for raw_tid in tids:
                 try:
                     family_id, _role = classify_switch_title_id(raw_tid)

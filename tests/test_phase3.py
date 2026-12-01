@@ -210,9 +210,20 @@ class Phase3Tests(unittest.TestCase):
             self.assertTrue((cfg.paths.library_root / "3ds" / "MarioKart7.cci").is_file())
             self.assertFalse(dec_3ds.exists())
 
-            # 2. Installable .cia -> 3ds/_cia_install/
+            # 2. Installable Update .cia -> 3ds/_cia_install/
             cia = cfg.paths.watch_dir / "MarioKart7_Update_v1.2.cia"
-            cia.write_bytes(b"CIA_PACKAGE_PAYLOAD" * 64)
+            tmd_sig = (0x00010004).to_bytes(4, "big") + (b"\x00" * 0x100) + (b"\x00" * 0x3C)
+            tmd_body = bytearray(0x9C4 + 0x30)
+            tmd_body[0x4C:0x54] = (0x0004000E00030800).to_bytes(8, "big")  # Update TID
+            tmd_body[0x9E:0xA0] = (1).to_bytes(2, "big")
+            tmd_body[0x9C4 + 8 : 0x9C4 + 16] = (0x200).to_bytes(8, "big")
+            tmd_raw = tmd_sig + bytes(tmd_body)
+            cia_hdr = bytearray(0x2040)
+            cia_hdr[0x00:0x04] = (0x2020).to_bytes(4, "little")
+            cia_hdr[0x10:0x14] = len(tmd_raw).to_bytes(4, "little")
+            cia_hdr[0x18:0x20] = (0x200).to_bytes(8, "little")
+            tmd_pad = ((len(tmd_raw) + 63) & ~63) - len(tmd_raw)
+            cia.write_bytes(bytes(cia_hdr) + tmd_raw + (b"\x00" * tmd_pad) + (b"\x00" * 0x200))
             ingest_target(cia, cfg)
             self.assertTrue(
                 (cfg.paths.library_root / "3ds" / "_cia_install" / cia.name).is_file()
