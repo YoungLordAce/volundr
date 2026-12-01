@@ -30,6 +30,8 @@ _SEC_CRYPTO_KEYSLOTS: dict[int, int] = {
 
 _SLOT_KEYX_RE = re.compile(r"^slot(?:0x)?([0-9a-f]{2})keyx$", re.IGNORECASE)
 _SLOT_KEY_RE = re.compile(r"^slot(?:0x)?([0-9a-f]{2})key$", re.IGNORECASE)
+_COMMON_KEYY_RE = re.compile(r"^slot(?:0x)?3dkeyy([0-5])$", re.IGNORECASE)
+_COMMON_NORMAL_RE = re.compile(r"^common(?:key)?([0-5])$", re.IGNORECASE)
 
 # Signature type -> total signature block length (4B type + sig + padding to 0x40 boundary)
 _CIA_SIG_BLOCK_SIZES: dict[int, int] = {
@@ -132,6 +134,13 @@ class CtrKeyStore:
     generator: int = _DEFAULT_GENERATOR
     key_x: dict[int, bytes] = field(default_factory=dict)
     normal_key: dict[int, bytes] = field(default_factory=dict)
+    common_key_y: dict[int, bytes] = field(default_factory=dict)
+    common_normal: dict[int, bytes] = field(default_factory=dict)
+
+    @property
+    def can_decrypt_cia_tickets(self) -> bool:
+        """Return True if this keystore can decrypt CIA ticket titlekeys (slot 0x3D KeyX or common0..5)."""
+        return (0x3D in self.key_x) or bool(self.common_normal)
 
     def derive_key(self, slot: int, key_y: bytes) -> bytes:
         if slot in self.normal_key:
@@ -237,8 +246,18 @@ def _load_keys_from_text(keys_path: Path) -> CtrKeyStore:
         m_k = _SLOT_KEY_RE.match(k_low)
         if m_k:
             store.normal_key[int(m_k.group(1), 16)] = key_bytes
+            continue
 
-    if not store.key_x and not store.normal_key:
+        m_cky = _COMMON_KEYY_RE.match(k_low)
+        if m_cky:
+            store.common_key_y[int(m_cky.group(1))] = key_bytes
+            continue
+
+        m_cn = _COMMON_NORMAL_RE.match(k_low)
+        if m_cn:
+            store.common_normal[int(m_cn.group(1))] = key_bytes
+
+    if not store.key_x and not store.normal_key and not store.common_normal:
         raise CtrDecryptionError(
             f"No valid 3DS AES keyslots found in `{keys_path}` (expected `slot0x2CKeyX=...`)."
         )
@@ -486,8 +505,20 @@ def can_convert_cia_game_to_cci(file_path: Path, config: PipelineConfig) -> tupl
         return False, f"`.cia` category `{info.category}` stays in `{config.conversion.cia_subdir}`"
 
     if info.cia_encrypted:
-        if _resolve_boot9_path(config) is None:
-            return False, "Encrypted `.cia` requires `boot9.bin` in `tools/3ds/`"
+        has_ticket_key = _resolve_boot9_path(config) is not None
+        if not has_ticket_key:
+            key_path = _resolve_ctr_keys_path(config)
+            if key_path is None:
+                return False, "Encrypted `.cia` requires `boot9.bin` or `aes_keys.txt` in `tools/3ds/`"
+            try:
+                loaded_keys = load_ctr_keys(key_path)
+            except CtrDecryptionError as exc:
+                return False, str(exc)
+            if not loaded_keys.can_decrypt_cia_tickets:
+                return (
+                    False,
+                    f"Encrypted `.cia` requires `boot9.bin` or `slot0x3DKeyX` / `common0` in `{key_path.name}`",
+                )
         from src.runner import has_module
 
         if not has_module("pyctr"):
@@ -896,13 +927,15 @@ def convert_cia_to_cci(
     keys = load_ctr_keys(key_path) if key_path is not None else None
 
     cia_reader = None
+    cia_fh: BinaryIO | None = None
     if info.cia_encrypted:
-        if boot9_path is None:
+        if boot9_path is None and (keys is None or not keys.can_decrypt_cia_tickets):
             raise CtrDecryptionError(
-                f"Encrypted 3DS `.cia` `{input_path.name}` requires `boot9.bin` in `tools/3ds/`."
+                f"Encrypted 3DS `.cia` `{input_path.name}` requires `boot9.bin` "
+                "(or `slot0x3DKeyX` / `common0` in `aes_keys.txt`) in `tools/3ds/`."
             )
         try:
-            from pyctr.crypto import CryptoEngine, load_seeddb  # type: ignore[import-not-found]
+            from pyctr.crypto import CryptoEngine, Keyslot, load_seeddb  # type: ignore[import-not-found]
             from pyctr.crypto.seeddb import MissingSeedError  # type: ignore[import-not-found]
             from pyctr.type.cia import CIAReader  # type: ignore[import-not-found]
         except ImportError as exc:
@@ -911,16 +944,56 @@ def convert_cia_to_cci(
             ) from exc
 
         if seeddb_path is not None:
-            load_seeddb(str(seeddb_path))
+            with seeddb_path.open("rb") as sfh:
+                load_seeddb(sfh)
 
-        engine = CryptoEngine(boot9=str(boot9_path))
+        if boot9_path is not None:
+            engine = CryptoEngine(boot9=str(boot9_path))
+        else:
+            assert keys is not None
+
+            class _AesKeysCryptoEngine(CryptoEngine):
+                def load_encrypted_titlekey(self, titlekey: bytes, common_key_index: int, title_id):
+                    tid_bytes = bytes.fromhex(title_id) if isinstance(title_id, str) else title_id
+                    if 0x3D in keys.key_x:
+                        if common_key_index in keys.common_key_y:
+                            normal = scramble_3ds_key(
+                                keys.key_x[0x3D], keys.common_key_y[common_key_index], keys.generator
+                            )
+                            self.set_normal_key(Keyslot.CommonKey, normal)
+                            cipher = self.create_cbc_cipher(Keyslot.CommonKey, tid_bytes + (b"\x00" * 8))
+                            self.set_normal_key(Keyslot.DecryptedTitlekey, cipher.decrypt(titlekey))
+                            return
+                        super().load_encrypted_titlekey(titlekey, common_key_index, tid_bytes)
+                        return
+                    if common_key_index in keys.common_normal:
+                        self.set_normal_key(Keyslot.CommonKey, keys.common_normal[common_key_index])
+                        cipher = self.create_cbc_cipher(Keyslot.CommonKey, tid_bytes + (b"\x00" * 8))
+                        self.set_normal_key(Keyslot.DecryptedTitlekey, cipher.decrypt(titlekey))
+                        return
+                    raise CtrDecryptionError(
+                        f"Missing 3DS common key index {common_key_index} (`slot0x3DKeyX` or `common{common_key_index}`) in `{keys.source_path.name}`."
+                    )
+
+            engine = _AesKeysCryptoEngine(setup_b9_keys=False)
+            for slot_id, kx_bytes in keys.key_x.items():
+                engine.set_keyslot("x", slot_id, kx_bytes)
+            for slot_id, nk_bytes in keys.normal_key.items():
+                engine.set_normal_key(slot_id, nk_bytes)
+
+        cia_fh = input_path.open("rb")
         try:
-            cia_reader = CIAReader(input_path, crypto=engine)
+            cia_reader = CIAReader(cia_fh, closefd=False, crypto=engine, load_contents=False)
         except MissingSeedError as exc:
+            cia_fh.close()
             raise CtrMissingSeedError(
                 f"3DS SeedCrypto eShop game `{input_path.name}` [{info.title_id}] requires `seeddb.bin` in `tools/3ds/`."
             ) from exc
+        except CtrDecryptionError:
+            cia_fh.close()
+            raise
         except Exception as exc:
+            cia_fh.close()
             raise CtrDecryptionError(f"Failed opening `.cia` `{input_path.name}`: {exc}") from exc
 
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -985,6 +1058,8 @@ def convert_cia_to_cci(
                     raw_fh.close()
                 if cia_reader is not None:
                     cia_reader.close()
+                if cia_fh is not None:
+                    cia_fh.close()
 
             # Write finalized 16 KiB NCSD header at offset 0
             ncsd_header = _build_ncsd_header(
@@ -1005,11 +1080,11 @@ def convert_cia_to_cci(
             )
 
         try:
-            from pyctr.type.cci import CCIReader  # type: ignore[import-not-found]
+            from pyctr.type.cci import CCIReader, CCISection  # type: ignore[import-not-found]
 
             with out_cci.open("rb") as cci_fh:
-                with CCIReader(cci_fh) as cci_check:
-                    if 0 not in cci_check.contents:
+                with CCIReader(cci_fh, closefd=False, load_contents=False) as cci_check:
+                    if CCISection.Application not in cci_check.sections and 0 not in cci_check.sections:
                         raise CtrDecryptionError(
                             f"CCI verification failed: Partition 0 missing in `{out_cci.name}`."
                         )

@@ -11,6 +11,9 @@ Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATC
 ### Changed
 - **Forged Status & Color-Coded Event Log:** Updated GUI status badges, desktop notifications, CLI output, and Live Event Log messages from `ROUTED` / `Routed` to **`FORGED`** / **`Forged`**, color-coded Live Event Log lines (**blue** for `ℹ Tip:`, **amber** for `⚠ Action Needed` / `Quarantined`, **green** for `✔ Forged` / `🔑 Installed`, **red** for `✖ ERROR`), and added a helpful Vita3K install tip for updates/DLC routed to `psvita/_updates_dlc/`.
 
+### Fixed
+- **Encrypted 3DS Base Game `.cia` Conversion with `aes_keys.txt` & Accurate Fallback Notices:** `convert_cia_to_cci()` and `can_convert_cia_game_to_cci()` now support CIA-encrypted eShop `.cia` games using **`aes_keys.txt`** (`slot0x3DKeyX` or `common0`–`common5`) in addition to `boot9.bin`—fixing users who had `aes_keys.txt` + `seeddb.bin` without `boot9.bin`. Also fixed `src/router.py`'s `Action Needed` notice so it reports the true fallback cause (missing `slot0x3DKeyX`/`boot9.bin`, missing `pyctr`, missing `seeddb.bin`, or missing Title ID seed inside an existing `seeddb.bin`) instead of blaming `seeddb.bin` unconditionally.
+
 ## [0.4.1] - 2026-11-30
 
 ### Added

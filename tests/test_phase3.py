@@ -452,6 +452,161 @@ class Phase3Tests(unittest.TestCase):
             seed_map = load_seeddb_map(seeddb)
             self.assertEqual(seed_map.get(0x0004000000165F00), seed_bytes)
 
+    def test_encrypted_cia_conversion_with_aes_keys_txt_and_accurate_notices(self) -> None:
+        from dataclasses import replace as dc_replace
+        import hashlib
+        from unittest.mock import patch
+        from Crypto.Cipher import AES
+        from pyctr.crypto.engine import common_key_y
+        from src.ctr_decrypt import inspect_3ds_header, scramble_3ds_key
+
+        title_id = 0x0004000000165F00
+        tid_be = title_id.to_bytes(8, "big")
+        tid_le = title_id.to_bytes(8, "little")
+        slot_3d_kx = bytes(range(0x10, 0x20))
+        slot_2c_kx = bytes(range(0x20, 0x30))
+        title_key = bytes(range(0x30, 0x40))
+        seed_bytes = bytes(range(0x40, 0x50))
+
+        # Build a valid SeedCrypto-encrypted NCCH partition (0x600 bytes: 0x200 hdr + 0x400 RomFS starting with "IVFC")
+        ncch = bytearray(0x600)
+        ncch_key_y = bytes(range(0x50, 0x60))
+        ncch[0x000:0x010] = ncch_key_y
+        ncch[0x100:0x104] = b"NCCH"
+        ncch[0x104:0x108] = (len(ncch) // 0x200).to_bytes(4, "little")
+        ncch[0x108:0x110] = tid_le
+        ncch[0x112:0x114] = (2).to_bytes(2, "little")  # NCCH v2
+        ncch[0x114:0x118] = hashlib.sha256(seed_bytes + tid_le).digest()[:4]
+        ncch[0x118:0x120] = tid_le
+        ncch[0x18B] = 0x00  # secondary slot 0x2C
+        ncch[0x18F] = 0x20  # SeedCrypto (0x20), encrypted (NoCrypto bit NOT set)
+        ncch[0x1B0:0x1B4] = (1).to_bytes(4, "little")  # RomFS at offset 0x200 (1 media unit)
+        ncch[0x1B4:0x1B8] = (2).to_bytes(4, "little")  # RomFS length 0x400 (2 media units)
+
+        sec_key_y = hashlib.sha256(ncch_key_y + seed_bytes).digest()[:16]
+        sec_normal = scramble_3ds_key(slot_2c_kx, sec_key_y)
+        romfs_iv = tid_le[::-1] + bytes([3]) + (b"\x00" * 7)
+        romfs_plain = b"IVFC" + (b"\xAB" * (0x400 - 4))
+        ncch[0x200:0x600] = AES.new(sec_normal, AES.MODE_CTR, nonce=b"", initial_value=romfs_iv).encrypt(romfs_plain)
+
+        # Encrypt CIA Ticket titlekey & Content 0 with AES-128-CBC (matching pyctr CIAReader)
+        common_normal_0 = scramble_3ds_key(slot_3d_kx, common_key_y[0].to_bytes(16, "big"))
+        enc_title_key = AES.new(common_normal_0, AES.MODE_CBC, iv=tid_be + (b"\x00" * 8)).encrypt(title_key)
+        enc_content = AES.new(title_key, AES.MODE_CBC, iv=b"\x00" * 16).encrypt(bytes(ncch))
+
+        header_size = 0x2020
+        cert_size = 0x40
+        tik_size = 0x350
+        ticket = bytearray(tik_size)
+        ticket[0x000:0x004] = (0x010004).to_bytes(4, "big")
+        ticket[0x1BF:0x1CF] = enc_title_key
+        ticket[0x1DC:0x1E4] = tid_be
+        ticket[0x1F1] = 0  # common_key_index 0 (eShop)
+
+        sig_block = (0x010004).to_bytes(4, "big") + (b"\x00" * 0x13C)
+        tmd_body = bytearray(0x9C4 + 0x30)
+        tmd_body[0x4C:0x54] = tid_be
+        tmd_body[0x9E:0xA0] = (1).to_bytes(2, "big")
+        rec = 0x9C4
+        tmd_body[rec : rec + 4] = (0).to_bytes(4, "big")
+        tmd_body[rec + 4 : rec + 6] = (0).to_bytes(2, "big")
+        tmd_body[rec + 6 : rec + 8] = (0x0001).to_bytes(2, "big")  # CIA-encrypted bit!
+        tmd_body[rec + 8 : rec + 16] = len(enc_content).to_bytes(8, "big")
+        tmd_body[rec + 16 : rec + 48] = hashlib.sha256(bytes(ncch)).digest()
+        # Content Info Record 0 (0xC4..0xE8): cindex_offset=0, command_count=1, sha256(chunk_records)
+        tmd_body[0xC4:0xC6] = (0).to_bytes(2, "big")
+        tmd_body[0xC6:0xC8] = (1).to_bytes(2, "big")
+        tmd_body[0xC8:0xE8] = hashlib.sha256(bytes(tmd_body[0x9C4 : 0x9C4 + 0x30])).digest()
+        # Content Info Records hash (0xA4..0xC4): sha256(all 64 Content Info Records 0xC4..0x9C4)
+        tmd_body[0xA4:0xC4] = hashlib.sha256(bytes(tmd_body[0xC4:0x9C4])).digest()
+        tmd_bytes = sig_block + bytes(tmd_body)
+
+        cia_hdr = bytearray(0x2040)
+        cia_hdr[0x00:0x04] = header_size.to_bytes(4, "little")
+        cia_hdr[0x08:0x0C] = cert_size.to_bytes(4, "little")
+        cia_hdr[0x0C:0x10] = tik_size.to_bytes(4, "little")
+        cia_hdr[0x10:0x14] = len(tmd_bytes).to_bytes(4, "little")
+        cia_hdr[0x18:0x20] = len(enc_content).to_bytes(8, "little")
+        cia_hdr[0x20] = 0x80  # content_index bit 0 active
+        tik_pad = ((tik_size + 63) & ~63) - tik_size
+        tmd_pad = ((len(tmd_bytes) + 63) & ~63) - len(tmd_bytes)
+        enc_cia_bytes = (
+            bytes(cia_hdr)
+            + (b"\x00" * cert_size)
+            + bytes(ticket)
+            + (b"\x00" * tik_pad)
+            + tmd_bytes
+            + (b"\x00" * tmd_pad)
+            + enc_content
+        )
+
+        with tempfile.TemporaryDirectory() as tmp, patch("src.ctr_decrypt._resolve_boot9_path", return_value=None):
+            root = Path(tmp)
+            cfg = self._make_isolated_config(root, PostProcessAction.MOVE)
+            ctr_dir = root / "tools" / "3ds"
+            ctr_dir.mkdir(parents=True, exist_ok=True)
+            seeddb = ctr_dir / "seeddb.bin"
+            seeddb.write_bytes(
+                (1).to_bytes(4, "little") + (b"\x00" * 12) + tid_le + seed_bytes + (b"\x00" * 8)
+            )
+
+            # Case A: Incomplete aes_keys.txt (missing slot0x3DKeyX) WITH seeddb.bin -> honest notice, never blames seeddb!
+            keys_file = ctr_dir / "aes_keys.txt"
+            keys_file.write_text(f"slot0x2CKeyX={slot_2c_kx.hex().upper()}\n", encoding="utf-8")
+            cfg_a = dc_replace(cfg, binaries=dc_replace(cfg.binaries, ctr_keys=keys_file, ctr_seeddb=seeddb))
+            cia_a = cfg_a.paths.watch_dir / "Conveni Dream (USA) (eShop).cia"
+            cia_a.write_bytes(enc_cia_bytes)
+            out_a = ingest_target(cia_a, cfg_a)
+            self.assertTrue(out_a.action_required)
+            joined_a = " ".join(out_a.user_notices)
+            self.assertIn("slot0x3DKeyX", joined_a)
+            self.assertNotIn("needs seeddb.bin", joined_a)
+
+            # Case B: Complete aes_keys.txt (slot0x3DKeyX + slot0x2CKeyX, NO boot9.bin) + seeddb.bin -> decrypted .cci!
+            keys_file.write_text(
+                f"slot0x2CKeyX={slot_2c_kx.hex().upper()}\n"
+                f"slot0x3DKeyX={slot_3d_kx.hex().upper()}\n",
+                encoding="utf-8",
+            )
+            cia_b = cfg_a.paths.watch_dir / "Conveni Dream B (USA) (eShop).cia"
+            cia_b.write_bytes(enc_cia_bytes)
+            out_b = ingest_target(cia_b, cfg_a)
+            expected_b = cfg_a.paths.library_root / "3ds" / "Conveni Dream B (USA) (eShop).cci"
+            self.assertTrue(expected_b.is_file())
+            self.assertFalse(out_b.action_required)
+            is_enc_b, _, _ = inspect_3ds_header(expected_b)
+            self.assertFalse(is_enc_b)
+
+            # Case C: aes_keys.txt using `common0` normal key (without slot0x3DKeyX) -> decrypted .cci!
+            keys_file.write_text(
+                f"slot0x2CKeyX={slot_2c_kx.hex().upper()}\n"
+                f"common0={common_normal_0.hex().upper()}\n",
+                encoding="utf-8",
+            )
+            cia_c = cfg_a.paths.watch_dir / "Conveni Dream C (USA) (eShop).cia"
+            cia_c.write_bytes(enc_cia_bytes)
+            out_c = ingest_target(cia_c, cfg_a)
+            expected_c = cfg_a.paths.library_root / "3ds" / "Conveni Dream C (USA) (eShop).cci"
+            self.assertTrue(expected_c.is_file())
+            self.assertFalse(out_c.action_required)
+
+            # Case D: seeddb.bin present, but missing THIS title's seed -> honest "doesn't contain a seed" notice!
+            other_seeddb = ctr_dir / "seeddb.bin"
+            other_seeddb.write_bytes(
+                (1).to_bytes(4, "little")
+                + (b"\x00" * 12)
+                + (0x0004000000999900).to_bytes(8, "little")
+                + seed_bytes
+                + (b"\x00" * 8)
+            )
+            cia_d = cfg_a.paths.watch_dir / "Conveni Dream D (USA) (eShop).cia"
+            cia_d.write_bytes(enc_cia_bytes)
+            out_d = ingest_target(cia_d, cfg_a)
+            self.assertTrue(out_d.action_required)
+            joined_d = " ".join(out_d.user_notices)
+            self.assertIn("doesn't contain a seed", joined_d)
+            self.assertIn("0004000000165f00", joined_d)
+
     def test_mangled_watermark_cue_healing_pbp_and_nas_m3u_cleanup(self) -> None:
         chdman = self.base_config.binaries.chdman
         psxpackager = self.base_config.binaries.psxpackager

@@ -49,7 +49,12 @@ from src.models import (
     PostProcessAction,
     RoutingOutcome,
 )
-from src.ctr_decrypt import can_decrypt_3ds, inspect_cia_header
+from src.ctr_decrypt import (
+    _resolve_seeddb_path,
+    can_convert_cia_game_to_cci,
+    can_decrypt_3ds,
+    inspect_cia_header,
+)
 from src.keys_manager import import_key_files, is_recognized_key_or_tsv_drop
 from src.switch_bundler import (
     SwitchContentRole,
@@ -370,18 +375,41 @@ def _derive_user_notices(
         if ext == ".cia" and ctr_folder in parts_low and (not cia_sub or parent_low == cia_sub):
             cia_info = inspect_cia_header(rf) if rf.is_file() else None
             if cia_info is not None and cia_info.category in ("game", "demo"):
-                if config.binaries.ctr_keys is None:
-                    _add(
-                        "Not a bad dump! Couldn't convert 3DS eShop game to .cci because 3DS keys "
-                        "(aes_keys.txt / boot9.bin) aren't imported yet. Open Tools & Keys -> "
-                        "Import Keys & .tsv... (or drop them into drop/), or install this .cia inside Azahar.",
-                        needs_action=True,
-                    )
-                else:
+                can_conv, conv_reason = can_convert_cia_game_to_cci(rf, config)
+                if not can_conv:
+                    if config.binaries.ctr_keys is None:
+                        _add(
+                            "Not a bad dump! Couldn't convert 3DS eShop game to .cci because 3DS keys "
+                            "(aes_keys.txt / boot9.bin) aren't imported yet. Open Tools & Keys -> "
+                            "Import Keys & .tsv... (or drop them into drop/), or install this .cia inside Azahar.",
+                            needs_action=True,
+                        )
+                    elif "pyctr" in conv_reason.lower() or "pycryptodome" in conv_reason.lower():
+                        _add(
+                            f"Not a bad dump! Couldn't convert 3DS eShop game to .cci ({conv_reason}). "
+                            "Re-run Settings -> Run Setup Wizard (check Python Dependencies), "
+                            "or install this .cia inside Azahar.",
+                            needs_action=True,
+                        )
+                    else:
+                        _add(
+                            f"Not a bad dump! Couldn't convert this encrypted 3DS eShop .cia to .cci ({conv_reason}). "
+                            "Import boot9.bin (or a complete aes_keys.txt with slot0x3DKeyX) in Tools & Keys -> "
+                            "Import Keys & .tsv..., or install this .cia inside Azahar.",
+                            needs_action=True,
+                        )
+                elif _resolve_seeddb_path(config) is None:
                     _add(
                         "Not a bad dump! This newer 3DS eShop game needs seeddb.bin to convert to .cci. "
                         "Import seeddb.bin in Tools & Keys -> Import Keys & .tsv... (or drop it into drop/), "
                         "or install this .cia inside Azahar.",
+                        needs_action=True,
+                    )
+                else:
+                    _add(
+                        f"Not a bad dump! Your seeddb.bin doesn't contain a seed for this 3DS eShop game "
+                        f"[{cia_info.title_id}]. Update seeddb.bin in Tools & Keys -> Import Keys & .tsv..., "
+                        "or install this .cia directly inside Azahar.",
                         needs_action=True,
                     )
             else:
