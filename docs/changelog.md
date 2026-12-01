@@ -3,7 +3,7 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
-## [Unreleased]
+## [0.4.3] - 2026-12-01
 
 ### Changed
 - **Prioritized `boot9.bin` in 3DS Key Setup & Honest `Partial (.3ds only)` Status (`src/keys_manager.py`):** Recommended `boot9.bin` as the primary Nintendo 3DS key file (preferred first during **Auto-Detect from Emulators**) and updated the Keys Manager to show **`Partial (.3ds only)`** when an imported `aes_keys.txt` lacks eShop `.cia` ticket keys (`slot0x3DKeyX` / `common0`) instead of a misleading green `Ready ✓`.
