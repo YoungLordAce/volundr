@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass
 import functools
 import re
 import shlex
+import struct
 from pathlib import Path
 import subprocess
 import tempfile
@@ -88,6 +90,13 @@ CD_SYNC_PATTERN = b"\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00"
 _BOOT2_RE = re.compile(rb"\bBOOT2\s*=", re.IGNORECASE)
 _BOOT1_RE = re.compile(rb"\bBOOT\s*=", re.IGNORECASE)
 _CUE_FILE_RE = re.compile(r"""^\s*FILE\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s+(\S+)""", re.IGNORECASE)
+_CUE_TRACK_RE = re.compile(r"^\s*TRACK\s+(\d+)\s+(\S+)", re.IGNORECASE)
+_CUE_INDEX_RE = re.compile(r"^\s*INDEX\s+(\d+)\s+(\d+):(\d+):(\d+)", re.IGNORECASE)
+_CHD_META_TRACK_RE = re.compile(r"\bTRACK:(\d+)\b", re.IGNORECASE)
+_CHD_META_TYPE_RE = re.compile(r"\bTYPE:(\S+)", re.IGNORECASE)
+_CHD_META_FRAMES_RE = re.compile(r"\bFRAMES:(\d+)\b", re.IGNORECASE)
+_CHD_META_PREGAP_RE = re.compile(r"\bPREGAP:(\d+)\b", re.IGNORECASE)
+_CHD_META_PGTYPE_RE = re.compile(r"\bPGTYPE:(\S+)", re.IGNORECASE)
 
 # ROM-site domain watermarks, e.g. `(axekin.com)`, `[romsite.net]`, or leading `axekin.com Gear Solid`
 _PROMO_TAG_RE = re.compile(
@@ -193,13 +202,22 @@ class SectorReader:
 
     Automatically detects sector size and user-data payload offset so callers can
     read logical 2048-byte sectors by LBA regardless of Mode 1 vs Mode 2 XA framing.
+    Supports an optional `base_byte_offset` for sniffing tracks embedded inside a
+    single-`.bin` multi-track image.
     """
 
-    def __init__(self, fh: BinaryIO, actual_file_size: int, logical_file_size: int) -> None:
+    def __init__(
+        self,
+        fh: BinaryIO,
+        actual_file_size: int,
+        logical_file_size: int,
+        base_byte_offset: int = 0,
+    ) -> None:
         self.fh = fh
         self.actual_file_size = actual_file_size
         self.logical_file_size = logical_file_size
-        self.sector_size, self.data_offset, self.has_iso9660_pvd = self._detect_geometry()
+        self.base_byte_offset = max(0, base_byte_offset)
+        self.sector_size, self.data_offset, self.has_iso9660_pvd, self.pvd_lba = self._detect_geometry()
 
     def _read_at(self, offset: int, length: int) -> bytes:
         if offset < 0:
@@ -213,8 +231,8 @@ class SectorReader:
         self.fh.seek(offset)
         return self.fh.read(length)
 
-    def _detect_geometry(self) -> tuple[int, int, bool]:
-        # 1. Check Sector 16 for ISO9660 Primary Volume Descriptor (`\x01CD001`)
+    def _detect_geometry(self) -> tuple[int, int, bool, int]:
+        # 1. Check Sectors 16..31 for ISO9660 Primary Volume Descriptor (`\x01CD001`)
         candidates = (
             (2048, 0),   # Standard cooked .iso (0x8000)
             (2352, 24),  # Raw CD Mode 2 XA Form 1 .bin (0x9318 — PS1 / PS2 CD)
@@ -224,25 +242,39 @@ class SectorReader:
             (2448, 0),   # CHD cooked Mode 1 CD frame (2048B data + padding + 96B subchannel)
             (2336, 8),   # Sectorless-sync Mode 2 .bin
         )
+        # Fast pass on Sector 16; if a Boot Record (`\x00CD001`) or other descriptor sits at 16,
+        # immediately scan Sectors 17..31 for the Primary Volume Descriptor (`\x01CD001`).
         for sec_size, data_off in candidates:
-            pvd_pos = 16 * sec_size + data_off
+            pvd_pos = self.base_byte_offset + 16 * sec_size + data_off
             sig = self._read_at(pvd_pos, 6)
             if sig == b"\x01CD001":
-                return sec_size, data_off, True
+                return sec_size, data_off, True, 16
+            if len(sig) == 6 and sig[1:6] == b"CD001":
+                for lba in range(17, 32):
+                    pos = self.base_byte_offset + lba * sec_size + data_off
+                    if self._read_at(pos, 6) == b"\x01CD001":
+                        return sec_size, data_off, True, lba
+
+        # Secondary scan across Sectors 17..31 in case Sector 16 was empty/non-standard
+        for sec_size, data_off in candidates:
+            for lba in range(17, 32):
+                pos = self.base_byte_offset + lba * sec_size + data_off
+                if self._read_at(pos, 6) == b"\x01CD001":
+                    return sec_size, data_off, True, lba
 
         # 2. Check Sector 0 for raw 2352-byte CD sync header even if non-ISO9660
-        head = self._read_at(0, 16)
+        head = self._read_at(self.base_byte_offset, 16)
         if len(head) == 16 and head[:12] == CD_SYNC_PATTERN:
             mode = head[15]
-            return 2352, (24 if mode == 2 else 16), False
+            return 2352, (24 if mode == 2 else 16), False, 16
 
-        return 2048, 0, False
+        return 2048, 0, False, 16
 
     def read_raw(self, offset: int, length: int) -> bytes:
-        return self._read_at(offset, length)
+        return self._read_at(self.base_byte_offset + offset, length)
 
     def read_sector(self, lba: int) -> bytes:
-        pos = lba * self.sector_size + self.data_offset
+        pos = self.base_byte_offset + lba * self.sector_size + self.data_offset
         return self._read_at(pos, 2048)
 
     def read_logical_bytes(self, start_lba: int, byte_length: int) -> bytes:
@@ -315,57 +347,114 @@ def _find_case_insensitive_file(directory: Path, target_name: str) -> Path | Non
     return None
 
 
-def parse_cue_tracks(cue_path: Path) -> list[Path]:
-    """
-    Parse `FILE "..."` directives from a `.cue` sheet and return existing track paths in order.
+@dataclass(frozen=True, slots=True)
+class CueTrack:
+    """Structured track descriptor parsed from a `.cue` or `.gdi` disc sheet."""
 
-    Includes automatic recovery for single-track and multi-track `.cue` files whose internal `FILE`
-    names were desynced from actual `.bin` filenames on disk by ROM-site watermark scripts.
+    path: Path
+    track_num: int
+    mode: str
+    index01_lba: int
+    byte_offset: int
+
+    @property
+    def is_audio(self) -> bool:
+        """True if this track is a Redbook CD-DA audio track rather than a data track."""
+        return self.mode.upper().startswith("AUDIO")
+
+
+def _sector_size_from_cue_mode(mode: str) -> int:
+    m = re.search(r"/(\d+)$", mode.strip())
+    if m:
+        val = int(m.group(1))
+        if val > 0:
+            return val
+    return 2352
+
+
+def parse_cue_sheet(cue_path: Path) -> list[CueTrack]:
     """
-    tracks: list[Path] = []
-    seen: set[Path] = set()
-    declared_names: list[str] = []
+    Parse a `.cue` sheet into structured `CueTrack` entries preserving track number,
+    mode (`MODE1/2352`, `MODE2/2352`, `AUDIO`, etc.), `INDEX 01` LBA, and byte offset
+    within the track's backing `.bin`/`.img` file.
+
+    Includes automatic recovery for single-track and multi-track `.cue` files whose internal
+    `FILE` names were desynced from actual `.bin` filenames on disk.
+    """
     try:
         text = cue_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return tracks
+        return []
+
+    # Each block: [raw_name, resolved_path_or_none, list_of_track_dicts]
+    file_blocks: list[list] = []
+    current_block: list | None = None
+    current_track: dict | None = None
 
     for line in text.splitlines():
-        match = _CUE_FILE_RE.match(line)
-        if not match:
+        file_m = _CUE_FILE_RE.match(line)
+        if file_m:
+            raw_name = file_m.group(1) or file_m.group(2) or file_m.group(3)
+            if not raw_name:
+                continue
+            resolved = _find_case_insensitive_file(cue_path.parent, raw_name)
+            current_block = [raw_name, resolved, []]
+            file_blocks.append(current_block)
+            current_track = None
             continue
-        raw_name = match.group(1) or match.group(2) or match.group(3)
-        if not raw_name:
-            continue
-        declared_names.append(raw_name)
-        resolved = _find_case_insensitive_file(cue_path.parent, raw_name)
-        if resolved is not None and resolved not in seen:
-            seen.add(resolved)
-            tracks.append(resolved)
 
-    # Fallback 1: Desynced single-FILE `.cue` sheets (e.g. `.cue` says `(axekin.com)` while `.bin` says `(Europe)`)
-    if len(declared_names) == 1 and not tracks:
+        if current_block is None:
+            continue
+
+        trk_m = _CUE_TRACK_RE.match(line)
+        if trk_m:
+            current_track = {
+                "track_num": int(trk_m.group(1)),
+                "mode": trk_m.group(2).upper(),
+                "index01_lba": None,
+                "first_index_lba": None,
+            }
+            current_block[2].append(current_track)
+            continue
+
+        idx_m = _CUE_INDEX_RE.match(line)
+        if idx_m and current_track is not None:
+            idx_num = int(idx_m.group(1))
+            mm, ss, ff = int(idx_m.group(2)), int(idx_m.group(3)), int(idx_m.group(4))
+            lba = (mm * 60 + ss) * 75 + ff
+            if current_track["first_index_lba"] is None:
+                current_track["first_index_lba"] = lba
+            if idx_num == 1:
+                current_track["index01_lba"] = lba
+
+    # Fallback 1: Desynced single-FILE `.cue` sheets
+    if len(file_blocks) == 1 and file_blocks[0][1] is None:
         cue_dir = cue_path.parent
+        recovered: Path | None = None
         # 1. Exact stem match (`<cue_stem>.bin` / `.img` / `.raw`)
         for track_ext in (".bin", ".img", ".raw"):
             same_stem = _find_case_insensitive_file(cue_dir, f"{cue_path.stem}{track_ext}")
             if same_stem is not None:
-                return [same_stem]
+                recovered = same_stem
+                break
 
-        # 2. Sole binary track in the same folder that shares title words with the `.cue`
-        try:
-            bin_siblings = [
-                p for p in cue_dir.iterdir()
-                if p.is_file() and p.suffix.lower() in (".bin", ".img", ".raw")
-            ]
-        except OSError:
-            bin_siblings = []
+        # 2. Sole binary track in the same folder -> resolve unconditionally even if names differ
+        if recovered is None:
+            try:
+                bin_siblings = [
+                    p for p in cue_dir.iterdir()
+                    if p.is_file() and p.suffix.lower() in (".bin", ".img", ".raw")
+                ]
+            except OSError:
+                bin_siblings = []
+            if len(bin_siblings) == 1:
+                recovered = bin_siblings[0]
 
-        if len(bin_siblings) == 1 and _shares_meaningful_title_words(cue_path.stem, bin_siblings[0].stem):
-            return [bin_siblings[0]]
+        if recovered is not None:
+            file_blocks[0][1] = recovered
 
     # Fallback 2: Desynced multi-track `.cue` sheets where count matches available binary tracks
-    if declared_names and len(tracks) < len(declared_names):
+    if file_blocks and any(b[1] is None for b in file_blocks):
         cue_dir = cue_path.parent
         try:
             bin_siblings = [
@@ -375,7 +464,7 @@ def parse_cue_tracks(cue_path: Path) -> list[Path]:
         except OSError:
             bin_siblings = []
 
-        if len(bin_siblings) == len(declared_names):
+        if len(bin_siblings) == len(file_blocks):
             if all(_shares_meaningful_title_words(cue_path.stem, b.stem) for b in bin_siblings):
                 def _track_sort_key(p: Path) -> tuple[int, str]:
                     m = re.search(r"\btrack\s*0*(\d+)\b", p.name, re.IGNORECASE)
@@ -383,15 +472,82 @@ def parse_cue_tracks(cue_path: Path) -> list[Path]:
                         return (int(m.group(1)), p.name.lower())
                     return (9999, p.name.lower())
 
-                return sorted(bin_siblings, key=_track_sort_key)
+                sorted_bins = sorted(bin_siblings, key=_track_sort_key)
+                for blk, bin_path in zip(file_blocks, sorted_bins):
+                    blk[1] = bin_path
 
+    cue_tracks: list[CueTrack] = []
+    fallback_track_num = 1
+    for _raw_name, resolved_path, trk_specs in file_blocks:
+        if resolved_path is None:
+            fallback_track_num += max(1, len(trk_specs))
+            continue
+        if not trk_specs:
+            cue_tracks.append(
+                CueTrack(
+                    path=resolved_path,
+                    track_num=fallback_track_num,
+                    mode="MODE1/2352",
+                    index01_lba=0,
+                    byte_offset=0,
+                )
+            )
+            fallback_track_num += 1
+            continue
+
+        # Determine file's sector size from its tracks (mixed-mode single-BIN tracks share 2352B)
+        first_spec = trk_specs[0]
+        base_lba = (
+            first_spec["first_index_lba"]
+            if first_spec["first_index_lba"] is not None
+            else (first_spec["index01_lba"] or 0)
+        )
+        # If first track starts at 00:00:00 (standard), `lba_delta == index01_lba`.
+        # If a standalone track file starts at an absolute disc timestamp without INDEX 00,
+        # subtracting `base_lba` keeps byte_offset relative to the file start.
+        file_sector_size = _sector_size_from_cue_mode(first_spec["mode"])
+        for spec in trk_specs:
+            idx01 = spec["index01_lba"] if spec["index01_lba"] is not None else (spec["first_index_lba"] or 0)
+            sec_size = _sector_size_from_cue_mode(spec["mode"]) if len(trk_specs) == 1 else file_sector_size
+            lba_delta = max(0, idx01 - base_lba)
+            cue_tracks.append(
+                CueTrack(
+                    path=resolved_path,
+                    track_num=spec["track_num"],
+                    mode=spec["mode"],
+                    index01_lba=idx01,
+                    byte_offset=lba_delta * sec_size,
+                )
+            )
+            fallback_track_num = max(fallback_track_num + 1, spec["track_num"] + 1)
+
+    return cue_tracks
+
+
+def parse_cue_tracks(cue_path: Path) -> list[Path]:
+    """
+    Parse `FILE "..."` directives from a `.cue` sheet and return existing track paths in order.
+
+    Includes automatic recovery for single-track and multi-track `.cue` files whose internal `FILE`
+    names were desynced from actual `.bin` filenames on disk by ROM-site watermark scripts.
+    """
+    tracks: list[Path] = []
+    seen: set[Path] = set()
+    for trk in parse_cue_sheet(cue_path):
+        if trk.path not in seen:
+            seen.add(trk.path)
+            tracks.append(trk.path)
     return tracks
 
 
-def parse_gdi_tracks(gdi_path: Path) -> list[Path]:
-    """Parse track filenames from a Sega Dreamcast `.gdi` descriptor."""
-    tracks: list[Path] = []
-    seen: set[Path] = set()
+def parse_gdi_sheet(gdi_path: Path) -> list[CueTrack]:
+    """
+    Parse a Sega Dreamcast `.gdi` descriptor into structured `CueTrack` entries.
+
+    `.gdi` format: `<track_num> <lba> <type> <sector_size> <filename> <offset>`
+    where `type == "4"` denotes a data track and `type == "0"` denotes an audio track.
+    """
+    tracks: list[CueTrack] = []
     try:
         lines = gdi_path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
@@ -405,13 +561,41 @@ def parse_gdi_tracks(gdi_path: Path) -> list[Path]:
             parts = shlex.split(line)
         except ValueError:
             parts = line.split()
-        # Format: <track_num> <lba> <type> <sector_size> <filename> <offset>
-        if len(parts) >= 5:
-            track_name = parts[4]
-            resolved = _find_case_insensitive_file(gdi_path.parent, track_name)
-            if resolved is not None and resolved not in seen:
-                seen.add(resolved)
-                tracks.append(resolved)
+        if len(parts) < 5:
+            continue
+        try:
+            track_num = int(parts[0])
+            lba = int(parts[1])
+            track_type = parts[2].strip()
+            sector_size = int(parts[3])
+            byte_offset = int(parts[5]) if len(parts) >= 6 else 0
+        except ValueError:
+            continue
+        track_name = parts[4]
+        resolved = _find_case_insensitive_file(gdi_path.parent, track_name)
+        if resolved is None:
+            continue
+        mode = f"MODE1/{sector_size}" if track_type == "4" else "AUDIO"
+        tracks.append(
+            CueTrack(
+                path=resolved,
+                track_num=track_num,
+                mode=mode,
+                index01_lba=lba,
+                byte_offset=max(0, byte_offset),
+            )
+        )
+    return tracks
+
+
+def parse_gdi_tracks(gdi_path: Path) -> list[Path]:
+    """Parse track filenames from a Sega Dreamcast `.gdi` descriptor."""
+    tracks: list[Path] = []
+    seen: set[Path] = set()
+    for trk in parse_gdi_sheet(gdi_path):
+        if trk.path not in seen:
+            seen.add(trk.path)
+            tracks.append(trk.path)
     return tracks
 
 
@@ -440,6 +624,64 @@ def _sniff_rvz_or_wia(fh: BinaryIO) -> tuple[str | None, str]:
     if dhead[0x1C:0x20] == GC_MAGIC or disc_type == 1:
         return "gc", f"{fmt} container header (`disc_type=GameCube`)"
     return None, ""
+
+
+def _sniff_gcz(fh: BinaryIO) -> tuple[str | None, str]:
+    """
+    Identify Dolphin `.gcz` compressed GameCube/Wii disc images.
+
+    Dolphin `GCZHeader` (`0x20` bytes, little-endian):
+      - `0x00`: u32 magic (`0xB10BC001`)
+      - `0x04`: u32 sub_type (`0=GC`, `1=Wii`)
+      - `0x08`: u64 compressed_data_size
+      - `0x10`: u64 data_size
+      - `0x18`: u32 block_size
+      - `0x1C`: u32 num_blocks
+      - `0x20`: u64 offsets[num_blocks] (bit 63 = uncompressed; lower 63 bits = offset from data_start)
+    """
+    fh.seek(0)
+    hdr = fh.read(0x20)
+    if len(hdr) < 0x20:
+        return None, ""
+    magic, sub_type, comp_data_size, data_size, block_size, num_blocks = struct.unpack(
+        "<IIQQII", hdr
+    )
+    if magic != 0xB10BC001 or block_size == 0 or num_blocks == 0 or num_blocks > 10_000_000:
+        return None, ""
+
+    dhead = b""
+    off_bytes = fh.read(16 if num_blocks >= 2 else 8)
+    if len(off_bytes) >= 8:
+        raw_off0 = int.from_bytes(off_bytes[0:8], "little")
+        is_uncompressed = bool(raw_off0 & (1 << 63))
+        off0 = raw_off0 & ((1 << 63) - 1)
+        data_start = 0x20 + num_blocks * 8 + num_blocks * 4
+        try:
+            fh.seek(data_start + off0)
+            if is_uncompressed:
+                dhead = fh.read(64)
+            else:
+                if num_blocks >= 2 and len(off_bytes) >= 16:
+                    raw_off1 = int.from_bytes(off_bytes[8:16], "little")
+                    off1 = raw_off1 & ((1 << 63) - 1)
+                    comp_len = off1 - off0 if off1 > off0 else min(block_size + 1024, 65536)
+                else:
+                    comp_len = comp_data_size - off0 if comp_data_size > off0 else min(block_size + 1024, 65536)
+                read_len = max(64, min(comp_len, 65536))
+                comp_chunk = fh.read(read_len)
+                if comp_chunk:
+                    dhead = zlib.decompressobj().decompress(comp_chunk, 64)
+        except (OSError, zlib.error):
+            dhead = b""
+
+    if len(dhead) >= 0x1C and dhead[0x18:0x1C] == WII_MAGIC:
+        return "wii", "Dolphin GCZ container (Wii magic `0x5D1C9EA3` in block 0)"
+    if len(dhead) >= 0x20 and dhead[0x1C:0x20] == GC_MAGIC:
+        return "gc", "Dolphin GCZ container (GameCube magic `0xC2339F3D` in block 0)"
+
+    if sub_type == 1 or data_size > 1_600_000_000:
+        return "wii", f"Dolphin GCZ container header (`sub_type={sub_type}`, {data_size / (1024**3):.2f} GiB -> wii)"
+    return "gc", f"Dolphin GCZ container header (`sub_type={sub_type}`, {data_size / (1024**3):.2f} GiB -> gc)"
 
 
 def _sniff_ciso(fh: BinaryIO) -> tuple[str | None, str]:
@@ -518,7 +760,7 @@ def _inspect_iso9660(
 
     Returns `(system_id, method, reason, disc_media_type)`.
     """
-    pvd = reader.read_sector(16)
+    pvd = reader.read_sector(reader.pvd_lba)
     if len(pvd) < 2048 or pvd[:6] != b"\x01CD001":
         return None, DetectionMethod.UNIDENTIFIED, "", None
 
@@ -548,9 +790,14 @@ def _inspect_iso9660(
         return (
             "psp",
             DetectionMethod.ISO9660_INSPECTION,
-            f"ISO9660 root directory contains PSP structure (`PSP_GAME` / `UMD_DATA.BIN`)",
+            "ISO9660 root directory contains PSP structure (`PSP_GAME` / `UMD_DATA.BIN`)",
             "dvd",
         )
+
+    avail_after_base = max(0, reader.actual_file_size - reader.base_byte_offset)
+    max_sec = min(64, avail_after_base // reader.sector_size)
+    initial_window = b"".join(reader.read_sector(s) for s in range(17, max(17, max_sec)))
+    has_udf = any(sig in initial_window for sig in (b"NSR02", b"NSR03", b"BEA01"))
 
     # 3. Inspect `SYSTEM.CNF` if present in root directory
     if "SYSTEM.CNF" in root_entries:
@@ -558,7 +805,9 @@ def _inspect_iso9660(
         if cnf_lba > 0 and cnf_len > 0:
             system_cnf_bytes = reader.read_logical_bytes(cnf_lba, min(cnf_len, 4096))
             if _BOOT2_RE.search(system_cnf_bytes):
-                is_cd = (via_cue or reader.sector_size == 2352) and effective_size < 750 * 1024 * 1024
+                is_cd = effective_size < 750 * 1024 * 1024 and (
+                    via_cue or reader.sector_size == 2352 or not has_udf
+                )
                 media = "cd" if is_cd else "dvd"
                 return (
                     "ps2",
@@ -575,8 +824,6 @@ def _inspect_iso9660(
                 )
 
     # Fallback scan of buffered initial sectors (17..64) if directory record was non-standard
-    max_sec = min(64, reader.actual_file_size // reader.sector_size)
-    initial_window = b"".join(reader.read_sector(s) for s in range(17, max(17, max_sec)))
     if b"PSP_GAME" in initial_window:
         return (
             "psp",
@@ -586,7 +833,9 @@ def _inspect_iso9660(
         )
 
     if _BOOT2_RE.search(initial_window):
-        is_cd = (via_cue or reader.sector_size == 2352) and effective_size < 750 * 1024 * 1024
+        is_cd = effective_size < 750 * 1024 * 1024 and (
+            via_cue or reader.sector_size == 2352 or not has_udf
+        )
         media = "cd" if is_cd else "dvd"
         return (
             "ps2",
@@ -607,7 +856,6 @@ def _inspect_iso9660(
     sec4 = reader.read_sector(4)
     has_sony_license = b"Sony Computer Entertainment" in sec4 or b"Licensed  by" in sec4
     if "PLAYSTATION" in sys_ident or has_sony_license:
-        has_udf = any(sig in initial_window for sig in (b"NSR02", b"NSR03", b"BEA01"))
         if (file_suffix == ".iso" and effective_size > 800 * 1024 * 1024) or has_udf:
             return (
                 "ps2",
@@ -626,27 +874,123 @@ def _inspect_iso9660(
     return None, DetectionMethod.UNIDENTIFIED, "", None
 
 
+def _read_chd_v5_metadata(fh: BinaryIO, meta_offset: int) -> list[tuple[bytes, bytes]]:
+    """Walk the uncompressed CHD v5 metadata linked list starting at `meta_offset`."""
+    entries: list[tuple[bytes, bytes]] = []
+    visited: set[int] = set()
+    offset = meta_offset
+    while offset > 0 and offset not in visited and len(entries) < 256:
+        visited.add(offset)
+        try:
+            fh.seek(offset)
+            mhdr = fh.read(16)
+        except OSError:
+            break
+        if len(mhdr) < 16:
+            break
+        tag = mhdr[0:4]
+        length = int.from_bytes(mhdr[5:8], "big")
+        next_offset = int.from_bytes(mhdr[8:16], "big")
+        if length > 65536:
+            break
+        payload = fh.read(length) if length > 0 else b""
+        entries.append((tag, payload))
+        offset = next_offset
+    return entries
+
+
+def _compute_chd_data_track_offsets(
+    meta_entries: list[tuple[bytes, bytes]],
+    unit_bytes: int,
+) -> list[int]:
+    """
+    Parse `CHT2`/`CHTR`/`CHCD` CHD metadata tracks and return candidate byte offsets
+    (`-isb`) for the first non-AUDIO data track (accounting for CHD 4-frame track alignment).
+    """
+    parsed_tracks: list[tuple[int, str, int, int, str]] = []
+    for tag, payload in meta_entries:
+        if tag not in (b"CHT2", b"CHTR", b"CHCD"):
+            continue
+        text = payload.decode("ascii", errors="ignore").strip("\x00 \r\n")
+        m_trk = _CHD_META_TRACK_RE.search(text)
+        m_type = _CHD_META_TYPE_RE.search(text)
+        m_frames = _CHD_META_FRAMES_RE.search(text)
+        if not (m_trk and m_type and m_frames):
+            continue
+        m_pregap = _CHD_META_PREGAP_RE.search(text)
+        m_pgtype = _CHD_META_PGTYPE_RE.search(text)
+        parsed_tracks.append(
+            (
+                int(m_trk.group(1)),
+                m_type.group(1).upper(),
+                int(m_frames.group(1)),
+                int(m_pregap.group(1)) if m_pregap else 0,
+                m_pgtype.group(1).upper() if m_pgtype else "",
+            )
+        )
+
+    if not parsed_tracks:
+        return [0]
+
+    parsed_tracks.sort(key=lambda t: t[0])
+    frame_size = unit_bytes or 2448
+    audio_frames_aligned = 0
+    offsets: list[int] = []
+
+    for _tnum, ttype, frames, pregap, pgtype in parsed_tracks:
+        if ttype == "AUDIO":
+            audio_frames_aligned += ((frames + 3) // 4) * 4
+            continue
+        base_off = audio_frames_aligned * frame_size
+        offsets.append(base_off)
+        if pregap > 0 and pgtype.startswith("V"):
+            pregap_off = (audio_frames_aligned + pregap) * frame_size
+            if pregap_off not in offsets:
+                offsets.append(pregap_off)
+        break
+
+    if not offsets:
+        return [0]
+    return offsets
+
+
 def _sniff_chd(
     chd_path: Path,
     chdman_bin: Path | None,
 ) -> tuple[str | None, DetectionMethod, str, str | None]:
     """
     Inspect a pre-compressed `.chd` container:
-      1. Read CHD v5 header (`MComprHD`) to obtain uncompressed `logicalbytes`.
-      2. If `chdman` is available, extract only the first 4 MiB of raw sectors via
-         `chdman extractraw -ib` into a temp buffer and pass to `sniff_disc_image()`.
+      1. Read CHD v5 header (`MComprHD`) and walk uncompressed metadata linked list in pure Python:
+         - `CHGD` immediately identifies Dreamcast GD-ROM (even without `chdman`!).
+         - `CHT2`/`CHTR`/`CHCD` computes exact `-isb` byte offset of the first non-AUDIO track.
+      2. If `chdman` is available, extract 4 MiB starting at `data_start_byte` via
+         `chdman extractraw -isb <offset> -ib 4194304` and pass to `sniff_disc_image()`.
     """
+    meta_entries: list[tuple[bytes, bytes]] = []
+    unit_bytes = 2448
     try:
         with chd_path.open("rb") as fh:
             hdr = fh.read(64)
+            if len(hdr) < 64 or hdr[:8] != b"MComprHD":
+                return None, DetectionMethod.UNIDENTIFIED, "Invalid CHD header signature", None
+            version = int.from_bytes(hdr[12:16], "big")
+            logical_bytes = int.from_bytes(hdr[32:40], "big") if version == 5 else chd_path.stat().st_size
+            if version == 5:
+                meta_offset = int.from_bytes(hdr[48:56], "big")
+                unit_bytes = int.from_bytes(hdr[60:64], "big") or 2448
+                if meta_offset > 0:
+                    meta_entries = _read_chd_v5_metadata(fh, meta_offset)
     except OSError:
         return None, DetectionMethod.UNIDENTIFIED, "", None
 
-    if len(hdr) < 64 or hdr[:8] != b"MComprHD":
-        return None, DetectionMethod.UNIDENTIFIED, "Invalid CHD header signature", None
-
-    version = int.from_bytes(hdr[12:16], "big")
-    logical_bytes = int.from_bytes(hdr[32:40], "big") if version == 5 else chd_path.stat().st_size
+    # Pure-Python GD-ROM detection (works even without `chdman` installed!)
+    if any(tag == b"CHGD" for tag, _ in meta_entries):
+        return (
+            "dreamcast",
+            DetectionMethod.BINARY_MAGIC,
+            "CHD v5 GD-ROM metadata tag (`CHGD`)",
+            "cd",
+        )
 
     if chdman_bin is None or not chdman_bin.is_file():
         return (
@@ -656,31 +1000,40 @@ def _sniff_chd(
             None,
         )
 
-    slice_bytes = min(logical_bytes, 4 * 1024 * 1024)
+    candidate_offsets = _compute_chd_data_track_offsets(meta_entries, unit_bytes)
+    if 0 not in candidate_offsets:
+        candidate_offsets.append(0)
+
     with tempfile.TemporaryDirectory() as tmp:
         raw_slice = Path(tmp) / "chd_header_slice.bin"
-        cmd = [
-            str(chdman_bin),
-            "extractraw",
-            "-i",
-            str(chd_path),
-            "-o",
-            str(raw_slice),
-            "-ib",
-            str(slice_bytes),
-            "-f",
-        ]
-        try:
-            proc = run_capture(cmd, timeout=30.0)
-        except (OSError, subprocess.TimeoutExpired):
-            return None, DetectionMethod.UNIDENTIFIED, "Timed out running `chdman extractraw`", None
+        for data_start_byte in candidate_offsets:
+            if data_start_byte >= logical_bytes:
+                continue
+            slice_bytes = min(logical_bytes - data_start_byte, 4 * 1024 * 1024)
+            if slice_bytes <= 0:
+                continue
+            cmd = [
+                str(chdman_bin),
+                "extractraw",
+                "-i",
+                str(chd_path),
+                "-o",
+                str(raw_slice),
+            ]
+            if data_start_byte > 0:
+                cmd.extend(["-isb", str(data_start_byte)])
+            cmd.extend(["-ib", str(slice_bytes), "-f"])
+            try:
+                proc = run_capture(cmd, timeout=30.0)
+            except (OSError, subprocess.TimeoutExpired):
+                return None, DetectionMethod.UNIDENTIFIED, "Timed out running `chdman extractraw`", None
 
-        if proc.returncode != 0 or not raw_slice.is_file():
-            return None, DetectionMethod.UNIDENTIFIED, "`chdman extractraw` could not read CHD header", None
+            if proc.returncode != 0 or not raw_slice.is_file():
+                continue
 
-        sys_id, method, reason, media = sniff_disc_image(raw_slice, logical_size=logical_bytes)
-        if sys_id:
-            return sys_id, method, f"Inside `.chd`: {reason}", media
+            sys_id, method, reason, media = sniff_disc_image(raw_slice, logical_size=logical_bytes)
+            if sys_id:
+                return sys_id, method, f"Inside `.chd`: {reason}", media
 
     return None, DetectionMethod.UNIDENTIFIED, f"Unrecognized disc payload inside `{chd_path.name}`", None
 
@@ -690,6 +1043,7 @@ def sniff_disc_image(
     logical_size: int | None = None,
     via_cue: bool = False,
     chdman_bin: Path | None = None,
+    base_byte_offset: int = 0,
 ) -> tuple[str | None, DetectionMethod, str, str | None]:
     """
     Binary magic-byte and ISO9660 volume sniffer for ambiguous disc images.
@@ -704,9 +1058,14 @@ def sniff_disc_image(
     effective_size = logical_size if logical_size is not None else actual_size
 
     with track_path.open("rb") as fh:
-        # Container-specific headers first (.rvz, .wia, .ciso, .pbp, .wbfs)
+        # Container-specific headers first (.rvz, .wia, .gcz, .ciso, .pbp, .wbfs)
         if ext in (".rvz", ".wia"):
             sys_id, reason = _sniff_rvz_or_wia(fh)
+            if sys_id:
+                return sys_id, DetectionMethod.BINARY_MAGIC, reason, "dvd"
+
+        if ext == ".gcz":
+            sys_id, reason = _sniff_gcz(fh)
             if sys_id:
                 return sys_id, DetectionMethod.BINARY_MAGIC, reason, "dvd"
 
@@ -720,7 +1079,7 @@ def sniff_disc_image(
             if sys_id:
                 return sys_id, DetectionMethod.BINARY_MAGIC, reason, "cd"
 
-        reader = SectorReader(fh, actual_size, effective_size)
+        reader = SectorReader(fh, actual_size, effective_size, base_byte_offset=base_byte_offset)
         raw0 = reader.read_raw(0, 64)
         sec0 = reader.read_sector(0)
 
@@ -750,11 +1109,16 @@ def sniff_disc_image(
                 "ASCII magic `'SEGA SEGAKATANA'` in sector 0",
                 "cd",
             )
-        if any(s.startswith((b"SEGADISCSYSTEM", b"SEGABOOTDISC")) for s in header_slices):
+        is_cd_context = via_cue or reader.sector_size != 2048 or reader.has_iso9660_pvd or ext == ".iso"
+        if any(s.startswith((b"SEGADISCSYSTEM", b"SEGABOOTDISC", b"SEGADATADISC")) for s in header_slices) or (
+            is_cd_context
+            and len(sec0) >= 0x110
+            and sec0[0x100:0x110] in (b"SEGA MEGA DRIVE ", b"SEGA GENESIS    ")
+        ):
             return (
                 "segacd",
                 DetectionMethod.BINARY_MAGIC,
-                "ASCII magic `'SEGADISCSYSTEM'` / `'SEGABOOTDISC'` in sector 0",
+                "ASCII magic `'SEGADISCSYSTEM'` / `'SEGABOOTDISC'` / `'SEGADATADISC'` in sector 0",
                 "cd",
             )
 
@@ -787,32 +1151,100 @@ def sniff_disc_image(
     )
 
 
+def _prioritize_data_tracks(tracks: list[CueTrack], *, is_gdi: bool = False) -> list[CueTrack]:
+    """Return non-audio data tracks ordered for fastest accurate optical header detection."""
+    data_tracks = [t for t in tracks if not t.is_audio]
+    if not data_tracks:
+        return list(tracks)
+    if is_gdi and len(tracks) >= 3:
+        # Dreamcast GD-ROM: prioritize High-Density Track 3 before low-density Track 1
+        return sorted(data_tracks, key=lambda t: (0 if t.track_num == 3 else 1, t.track_num))
+    return data_tracks
+
+
+def _sniff_descriptor_data_tracks(
+    tracks: list[CueTrack],
+    *,
+    is_gdi: bool,
+    logical_size: int | None,
+    logical_sizes: dict[Path, int] | None,
+) -> tuple[str | None, str, str | None, Path]:
+    """Iterate prioritized non-audio data tracks until `sniff_disc_image` matches."""
+    ordered = _prioritize_data_tracks(tracks, is_gdi=is_gdi)
+    last_reason = ""
+    last_path = ordered[0].path
+
+    for trk in ordered:
+        trk_size = (logical_sizes or {}).get(trk.path.resolve(), logical_size)
+        offsets_to_try = [trk.byte_offset]
+        if trk.byte_offset > 0:
+            offsets_to_try.append(0)
+        for off in offsets_to_try:
+            try:
+                sys_id, _, reason, media = sniff_disc_image(
+                    trk.path,
+                    logical_size=trk_size,
+                    via_cue=True,
+                    base_byte_offset=off,
+                )
+            except TruncatedPreviewError:
+                continue
+            last_reason = reason
+            last_path = trk.path
+            if sys_id is not None:
+                return sys_id, reason, media, trk.path
+
+    return None, last_reason, None, last_path
+
+
 def identify_single_file(
     file_path: Path,
     logical_size: int | None = None,
     chdman_bin: Path | None = None,
     project_root: Path | None = None,
+    logical_sizes: dict[Path, int] | None = None,
 ) -> IdentificationResult:
     """Identify a standalone file (unambiguous extension, `.cue`/`.gdi`, or binary disc image)."""
     ext = file_path.suffix.lower()
 
     # 1. `.gdi` Dreamcast descriptor
     if ext == ".gdi":
-        tracks = parse_gdi_tracks(file_path)
+        gdi_tracks = parse_gdi_sheet(file_path)
+        if not gdi_tracks:
+            return IdentificationResult(
+                system_id=None,
+                method=DetectionMethod.UNIDENTIFIED,
+                confidence="low",
+                reason=f"`.gdi` sheet `{file_path.name}` references no existing track files",
+                primary_file=file_path,
+            )
+        unique_paths = tuple(dict.fromkeys(t.path for t in gdi_tracks))
+        sys_id, reason, media, matched_path = _sniff_descriptor_data_tracks(
+            gdi_tracks,
+            is_gdi=True,
+            logical_size=logical_size,
+            logical_sizes=logical_sizes,
+        )
+        final_sys = sys_id or "dreamcast"
+        final_reason = (
+            f"Via `{file_path.name}` -> `{matched_path.name}`: {reason}"
+            if sys_id
+            else f"Sega Dreamcast `.gdi` descriptor ({len(unique_paths)} track files grouped)"
+        )
         return IdentificationResult(
-            system_id="dreamcast",
+            system_id=final_sys,
             method=DetectionMethod.DESCRIPTOR_TRACK_SNIFF,
             confidence="high",
-            reason=f"Sega Dreamcast `.gdi` descriptor ({len(tracks)} track files grouped)",
+            reason=final_reason,
             primary_file=file_path,
-            companion_files=tuple(tracks),
-            disc_media_type="cd",
+            companion_files=unique_paths,
+            disc_media_type=media or "cd",
         )
 
-    # 2. `.cue` CD descriptor -> parse Track 01 and sniff binary header!
+    # 2. `.cue` CD descriptor -> iterate non-audio data tracks and sniff binary headers!
     if ext == ".cue":
-        tracks = parse_cue_tracks(file_path)
-        if not tracks:
+        cue_tracks = parse_cue_sheet(file_path)
+        if not cue_tracks:
             return IdentificationResult(
                 system_id=None,
                 method=DetectionMethod.UNIDENTIFIED,
@@ -820,11 +1252,12 @@ def identify_single_file(
                 reason=f"`.cue` sheet `{file_path.name}` references no existing track files",
                 primary_file=file_path,
             )
-        track01 = tracks[0]
-        sys_id, _, reason, media = sniff_disc_image(
-            track01,
+        unique_paths = tuple(dict.fromkeys(t.path for t in cue_tracks))
+        sys_id, reason, media, matched_path = _sniff_descriptor_data_tracks(
+            cue_tracks,
+            is_gdi=False,
             logical_size=logical_size,
-            via_cue=True,
+            logical_sizes=logical_sizes,
         )
 
         # Also find and claim companion .sbi / .sub / .ccd subchannel files alongside .cue or in its directory
@@ -837,18 +1270,18 @@ def identify_single_file(
         sbi_candidates = [
             file_path.with_suffix(".sbi"),
             file_path.with_suffix(".lsd"),
-            *(t.with_suffix(".sbi") for t in tracks),
-            *(t.with_suffix(".lsd") for t in tracks),
+            *(t.with_suffix(".sbi") for t in unique_paths),
+            *(t.with_suffix(".lsd") for t in unique_paths),
             *sbi_in_dir,
         ]
         extra_companions = [s.resolve() for s in sbi_candidates if s.is_file()]
-        all_companions = tuple(dict.fromkeys((*tracks, *extra_companions)))
+        all_companions = tuple(dict.fromkeys((*unique_paths, *extra_companions)))
 
         return IdentificationResult(
             system_id=sys_id,
             method=DetectionMethod.DESCRIPTOR_TRACK_SNIFF if sys_id else DetectionMethod.UNIDENTIFIED,
             confidence="high" if sys_id else "low",
-            reason=f"Via `{file_path.name}` -> `{track01.name}`: {reason}",
+            reason=f"Via `{file_path.name}` -> `{matched_path.name}`: {reason}",
             primary_file=file_path,
             companion_files=all_companions,
             disc_media_type=media or "cd",
@@ -1666,7 +2099,7 @@ def _detect_disc_descriptors(
     for desc_path in descriptors:
         tracks = parse_gdi_tracks(desc_path) if desc_path.suffix.lower() == ".gdi" else parse_cue_tracks(desc_path)
         track01_size = sizes.get(tracks[0].resolve()) if tracks else None
-        res = identify_single_file(desc_path, logical_size=track01_size)
+        res = identify_single_file(desc_path, logical_size=track01_size, logical_sizes=sizes)
         claimed.add(desc_path)
         for trk in res.companion_files:
             claimed.add(trk.resolve())

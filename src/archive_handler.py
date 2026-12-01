@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,9 @@ from src.runner import run_capture, stream_stdout_slice
 
 _TRACK_NUM_RE = re.compile(r"\btrack\s*0*(\d+)\b", re.IGNORECASE)
 _SECONDARY_TRACK_EXTS: frozenset[str] = frozenset({".bin", ".raw", ".wav", ".ape", ".ogg"})
+_PREVIEW_DESCRIPTOR_MAX_BYTES = 256 * 1024
+_CUE_PREVIEW_FILE_RE = re.compile(r"""^\s*FILE\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s+(\S+)""", re.IGNORECASE)
+_CUE_PREVIEW_TRACK_RE = re.compile(r"^\s*TRACK\s+(\d+)\s+(\S+)", re.IGNORECASE)
 
 
 class ArchiveError(RuntimeError):
@@ -477,26 +481,136 @@ def extract_archive_to_staging(
     return job_dir
 
 
+def _parse_descriptor_track_roles(
+    descriptor_paths: list[Path],
+) -> tuple[set[str], set[str], set[int], set[int]]:
+    """
+    Inspect extracted `.cue`/`.gdi` descriptors to classify referenced track files into
+    `(data_names_lower, audio_names_lower, data_track_nums, audio_track_nums)`.
+
+    Any file containing at least one non-AUDIO track (`MODE1/*`, `MODE2/*`, or `.gdi` `type == 4`)
+    is guaranteed to be classified as data so multi-track PCE-CD Track 02 and Dreamcast Track 03
+    always receive a full header preview stream instead of a 0-byte placeholder.
+    """
+    data_names: set[str] = set()
+    audio_names: set[str] = set()
+    data_nums: set[int] = set()
+    audio_nums: set[int] = set()
+
+    for desc in descriptor_paths:
+        ext = desc.suffix.lower()
+        try:
+            lines = desc.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+
+        if ext == ".cue":
+            current_file: str | None = None
+            file_modes: dict[str, list[tuple[int, bool]]] = {}
+            for line in lines:
+                fm = _CUE_PREVIEW_FILE_RE.match(line)
+                if fm:
+                    raw = fm.group(1) or fm.group(2) or fm.group(3)
+                    if raw:
+                        current_file = raw.replace("\\", "/").rsplit("/", 1)[-1].lower()
+                        file_modes.setdefault(current_file, [])
+                    continue
+                if current_file is None:
+                    continue
+                tm = _CUE_PREVIEW_TRACK_RE.match(line)
+                if tm:
+                    tnum = int(tm.group(1))
+                    is_audio = tm.group(2).upper().startswith("AUDIO")
+                    file_modes[current_file].append((tnum, is_audio))
+            for fname_low, track_list in file_modes.items():
+                if not track_list:
+                    data_names.add(fname_low)
+                    continue
+                has_data = any(not is_aud for _, is_aud in track_list)
+                if has_data:
+                    data_names.add(fname_low)
+                else:
+                    audio_names.add(fname_low)
+                for tnum, is_aud in track_list:
+                    if is_aud:
+                        audio_nums.add(tnum)
+                    else:
+                        data_nums.add(tnum)
+        elif ext == ".gdi":
+            for idx, raw_line in enumerate(lines):
+                line = raw_line.strip()
+                if not line or (idx == 0 and line.isdigit()):
+                    continue
+                try:
+                    parts = shlex.split(line)
+                except ValueError:
+                    parts = line.split()
+                if len(parts) < 5:
+                    continue
+                try:
+                    tnum = int(parts[0])
+                except ValueError:
+                    continue
+                track_type = parts[2].strip()
+                fname_low = parts[4].replace("\\", "/").rsplit("/", 1)[-1].lower()
+                if track_type == "4":
+                    data_names.add(fname_low)
+                    data_nums.add(tnum)
+                elif track_type == "0":
+                    audio_names.add(fname_low)
+                    audio_nums.add(tnum)
+
+    # Data always wins if a filename or track number appears in both sets
+    audio_names -= data_names
+    audio_nums -= data_nums
+    return data_names, audio_names, data_nums, audio_nums
+
+
 def _should_touch_only_in_preview(
     entry: ArchiveEntry,
     is_wiiu_tree: bool,
     has_multitrack_cd_track01: bool,
     is_vita_tree: bool = False,
+    *,
+    confirmed_data_names: set[str] | None = None,
+    confirmed_audio_names: set[str] | None = None,
+    confirmed_data_nums: set[int] | None = None,
+    confirmed_audio_nums: set[int] | None = None,
 ) -> bool:
     """
     Return True if `entry` only needs a 0-byte placeholder in header-preview staging:
       - In Wii U Loadiine/NUS trees, only `meta.xml` and `title.tmd` are parsed.
       - In PS Vita NoNpDrm/MaiDump trees, only `sce_sys/param.sfo` is parsed.
-      - In multi-track CD sets that have a `.cue`/`.gdi` and a `Track 01` data file,
-        secondary `Track 02..99` audio tracks only need to exist on disk so `.cue`
-        resolution claims them without spawning `7z e -so` per audio track.
+      - In multi-track CD/GD-ROM sets, only tracks confirmed as `AUDIO` by the extracted
+        `.cue`/`.gdi` descriptor are touched as 0-byte placeholders; all data tracks
+        (including PCE-CD Track 02 and Dreamcast Track 03) receive a real preview stream.
     """
     entry_name_lower = PurePosixPath(entry.path).name.lower()
     if is_wiiu_tree and entry_name_lower not in ("meta.xml", "title.tmd"):
         return True
     if is_vita_tree and entry_name_lower != "param.sfo":
         return True
-    if has_multitrack_cd_track01 and entry.suffix in _SECONDARY_TRACK_EXTS:
+
+    has_descriptor_roles = bool(
+        confirmed_data_names or confirmed_audio_names or confirmed_data_nums or confirmed_audio_nums
+    )
+    if has_descriptor_roles and entry.suffix in _SECONDARY_TRACK_EXTS:
+        fname_low = entry.filename.lower()
+        if confirmed_data_names and fname_low in confirmed_data_names:
+            return False
+        if confirmed_audio_names and fname_low in confirmed_audio_names:
+            return True
+        # Fallback for desynced watermark track names using track number from descriptor
+        m = _TRACK_NUM_RE.search(entry.filename)
+        if m:
+            tnum = int(m.group(1))
+            if confirmed_data_nums and tnum in confirmed_data_nums:
+                return False
+            if confirmed_audio_nums and tnum in confirmed_audio_nums:
+                return True
+        return False
+
+    if not has_descriptor_roles and has_multitrack_cd_track01 and entry.suffix in _SECONDARY_TRACK_EXTS:
         m = _TRACK_NUM_RE.search(entry.filename)
         if m and int(m.group(1)) >= 2:
             return True
@@ -511,11 +625,12 @@ def extract_header_preview_to_staging(
 ) -> tuple[Path, dict[Path, int]]:
     """
     Create a fast, lightweight header preview in `.staging/_inspect_<uuid>/` (or `target_dir`):
-      - Small descriptor files (`<= preview_limit_bytes`, e.g. `.cue`, `.gdi`) are written in full.
-      - Multi-GB disc/ROM images stream ONLY the first `preview_limit_bytes` (default 16 MiB),
-        avoiding full extraction while preserving true uncompressed sizes in `logical_sizes`.
-      - Secondary CD audio tracks (`Track 02..99`) and non-metadata Wii U tree files are created
-        as 0-byte placeholders so `7z` is never spawned 50+ times on Redbook CD-DA archives.
+      - Small `.cue`/`.gdi` descriptor files (`<= 256 KiB`) are extracted first and inspected
+        to identify every data track (`MODE1`/`MODE2` or `.gdi` `type == 4`) vs `AUDIO` track.
+      - Multi-GB disc/ROM images and every CD/GD-ROM data track stream ONLY the first
+        `preview_limit_bytes` (default 16 MiB), preserving true uncompressed sizes in `logical_sizes`.
+      - Confirmed CD `AUDIO` tracks and non-metadata Wii U/Vita tree files are created as
+        0-byte placeholders so `7z` is never spawned 50+ times on Redbook CD-DA archives.
     """
     validate_safe_entries(inspection.entries, config.paths.staging_dir)
     preview_dir = (
@@ -550,17 +665,47 @@ def extract_header_preview_to_staging(
     )
     has_multitrack_cd_track01 = has_cd_descriptor and has_track01
 
+    descriptor_entries = [
+        e for e in file_entries
+        if e.suffix in (".cue", ".gdi") and e.size <= _PREVIEW_DESCRIPTOR_MAX_BYTES
+    ]
+    descriptor_entry_paths = {e.path for e in descriptor_entries}
+    remaining_entries = [e for e in file_entries if e.path not in descriptor_entry_paths]
+
+    def _dest_for(entry: ArchiveEntry) -> Path:
+        out_path = preview_dir / Path(
+            *_safe_host_rel_parts(PurePosixPath(entry.path).parts, config.platform_key)
+        )
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        return out_path
+
     try:
         if ext == ".zip":
             try:
                 with zipfile.ZipFile(inspection.archive_path, "r") as zf:
-                    for entry in file_entries:
-                        out_path = preview_dir / Path(
-                            *_safe_host_rel_parts(PurePosixPath(entry.path).parts, config.platform_key)
-                        )
-                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                    extracted_descs: list[Path] = []
+                    for entry in descriptor_entries:
+                        out_path = _dest_for(entry)
+                        with zf.open(entry.path, "r") as src, out_path.open("wb") as dst:
+                            dst.write(src.read(_PREVIEW_DESCRIPTOR_MAX_BYTES))
+                        logical_sizes[out_path.resolve()] = entry.size
+                        extracted_descs.append(out_path)
+
+                    data_names, audio_names, data_nums, audio_nums = _parse_descriptor_track_roles(
+                        extracted_descs
+                    )
+
+                    for entry in remaining_entries:
+                        out_path = _dest_for(entry)
                         if _should_touch_only_in_preview(
-                            entry, is_wiiu_tree, has_multitrack_cd_track01, is_vita_tree
+                            entry,
+                            is_wiiu_tree,
+                            has_multitrack_cd_track01,
+                            is_vita_tree,
+                            confirmed_data_names=data_names,
+                            confirmed_audio_names=audio_names,
+                            confirmed_data_nums=data_nums,
+                            confirmed_audio_nums=audio_nums,
                         ):
                             out_path.touch()
                             logical_sizes[out_path.resolve()] = entry.size
@@ -583,18 +728,7 @@ def extract_header_preview_to_staging(
                 f"`7z` is required to stream headers from `{inspection.archive_path.name}`."
             )
 
-        for entry in file_entries:
-            out_path = preview_dir / Path(
-                *_safe_host_rel_parts(PurePosixPath(entry.path).parts, config.platform_key)
-            )
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            if _should_touch_only_in_preview(
-                entry, is_wiiu_tree, has_multitrack_cd_track01, is_vita_tree
-            ):
-                out_path.touch()
-                logical_sizes[out_path.resolve()] = entry.size
-                continue
-            # Normalize path separator for 7z filter matching on Windows
+        def _stream_7z_entry(entry: ArchiveEntry, out_path: Path, limit_bytes: int) -> None:
             internal_arg = entry.path.replace("/", "\\") if config.platform_key == "windows" else entry.path
             cmd = [
                 str(seven_zip),
@@ -606,7 +740,33 @@ def extract_header_preview_to_staging(
                 str(inspection.archive_path),
                 internal_arg,
             ]
-            stream_stdout_slice(cmd, out_path, preview_limit_bytes)
+            stream_stdout_slice(cmd, out_path, limit_bytes)
+
+        extracted_descs = []
+        for entry in descriptor_entries:
+            out_path = _dest_for(entry)
+            _stream_7z_entry(entry, out_path, _PREVIEW_DESCRIPTOR_MAX_BYTES)
+            logical_sizes[out_path.resolve()] = entry.size
+            extracted_descs.append(out_path)
+
+        data_names, audio_names, data_nums, audio_nums = _parse_descriptor_track_roles(extracted_descs)
+
+        for entry in remaining_entries:
+            out_path = _dest_for(entry)
+            if _should_touch_only_in_preview(
+                entry,
+                is_wiiu_tree,
+                has_multitrack_cd_track01,
+                is_vita_tree,
+                confirmed_data_names=data_names,
+                confirmed_audio_names=audio_names,
+                confirmed_data_nums=data_nums,
+                confirmed_audio_nums=audio_nums,
+            ):
+                out_path.touch()
+                logical_sizes[out_path.resolve()] = entry.size
+                continue
+            _stream_7z_entry(entry, out_path, preview_limit_bytes)
             logical_sizes[out_path.resolve()] = entry.size
 
         return preview_dir, logical_sizes

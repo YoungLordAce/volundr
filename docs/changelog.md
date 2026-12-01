@@ -3,6 +3,19 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [Unreleased]
+
+### Added
+- **Dolphin `.gcz` Binary Sniffer (`src/identifier.py`):** Added `_sniff_gcz()` to parse Dolphin's `0xB10BC001` `GCZHeader`, decompress block 0 (handling both zlib-compressed and bit-63 uncompressed blocks) to verify Wii (`0x5D1C9EA3`) vs GameCube (`0xC2339F3D`) magic, and fall back to `sub_type`/`data_size` on truncated previews.
+- **CHD v5 Pure-Python Metadata Walker & Data-Track `-isb` Seeking (`src/identifier.py`):** `_sniff_chd()` now walks CHD v5's uncompressed metadata linked list in pure Python — immediately identifying Dreamcast GD-ROMs via `CHGD` even without `chdman` installed, and computing exact 4-frame-aligned byte offsets from `CHT2`/`CHTR`/`CHCD` tags so `chdman extractraw -isb` jumps straight past leading CD-DA audio tracks on PC Engine CD and mixed-mode discs.
+- **Automatic 512-Byte SNES Copier Header Normalization (`src/patcher.py`):** Applying `BPS` or `UPS` patches now automatically strips an extra 512-byte copier header (or prepends 512 zero bytes) in memory with a log notice whenever doing so matches the patch's expected source CRC32.
+
+### Fixed
+- **Switch Cross-Game NAS Donor Deletion & Add-On Keyword Overrides (`src/switch_bundler.py`, `src/watcher.py`):** Removed the `" - "` title-key truncation (so No-Intro subtitles like *Breath of the Wild* vs *Tears of the Kingdom* never collide), tightened trailing scene-tag stripping, added hard TitleID conflict vetoes before any title fallback, tracked binary vs filename TitleID provenance so filename tags can never mutate authoritative `PFS0` roles, and tightened `_ADDON_KEYWORD_RE`/`_UPDATE_KEYWORD_RE` to avoid matching bare title words like *Patch Quest* or *DLC Quest*.
+- **Multi-Track Optical `.cue`/`.gdi` Identification & Header Previews (`src/identifier.py`, `src/archive_handler.py`):** Added `CueTrack`/`parse_cue_sheet()`/`parse_gdi_sheet()` with `SectorReader(base_byte_offset=...)` to sniff non-audio data tracks (including single-`.bin` multi-track images, Audio-Track-1 PC Engine CDs, and Dreamcast GD-ROM Track 3), fixed `extract_header_preview_to_staging()` to extract `.cue`/`.gdi` descriptors first and stream previews for all data tracks while zero-touching only confirmed `AUDIO` tracks, returned `UNIDENTIFIED` for broken `.gdi` sheets with zero tracks, resolved sole `.bin` siblings unconditionally for desynced single-FILE `.cue`s, and hardened ISO9660 Sector 16–31 PVD scanning, Sega CD (`SEGADATADISC` / `SEGA MEGA DRIVE`), and PS2 `< 750 MiB` non-UDF CD detection.
+- **Multi-Bin CD Patching (`src/patcher.py`):** `_pick_rom_file_from_dir()` now parses `.cue`/`.gdi` descriptors to pick the first data track instead of the largest file (preventing audio tracks from being patched), copies/hardlinks companion audio tracks into `patched/`, and rewrites only the patched track's `FILE` directive across double-quoted, single-quoted, and unquoted `.cue` syntax.
+- **Offline `mod_sync` Mocking & Cross-Platform GUI Test (`src/mod_sync.py`, `tests/test_gui.py`):** Deferred `_http_get` binding to call time (`http_get: Callable | None = None`) in `fetch_repo_tree()` and `sync_selected_mods()`, and updated `test_gui.py` to use `resolve_local_path()` for Linux/Windows parity.
+
 ## [0.4.3] - 2026-12-01
 
 ### Changed

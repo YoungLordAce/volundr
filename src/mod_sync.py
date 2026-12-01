@@ -457,13 +457,14 @@ def fetch_repo_tree(
     preset: ModRepoPreset,
     cache_dir: Path,
     *,
-    http_get: Callable[..., tuple[int, bytes, str | None]] = _http_get,
+    http_get: Callable[..., tuple[int, bytes, str | None]] | None = None,
 ) -> tuple[str, list[RepoModBlob], bool]:
     """
     Fetch all file blobs from `preset` using GitHub's recursive Tree API with `ETag` caching.
 
     Returns `(resolved_branch, blobs, used_cache)`.
     """
+    getter = http_get or _http_get
     cache_dir.mkdir(parents=True, exist_ok=True)
     safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{preset.owner}__{preset.repo}")
     cache_file = cache_dir / f"{safe_key}.json"
@@ -478,7 +479,7 @@ def fetch_repo_tree(
     branch = preset.branch or (cached.get("branch") if isinstance(cached, dict) else None)
     if not branch:
         meta_url = f"https://api.github.com/repos/{preset.owner}/{preset.repo}"
-        _st, meta_raw, _et = http_get(meta_url)
+        _st, meta_raw, _et = getter(meta_url)
         try:
             meta_json = json.loads(meta_raw.decode("utf-8"))
             branch = str(meta_json.get("default_branch") or "main")
@@ -493,7 +494,7 @@ def fetch_repo_tree(
 
     tree_url = f"https://api.github.com/repos/{preset.owner}/{preset.repo}/git/trees/{quote(branch, safe='')}?recursive=1"
     try:
-        status, body, new_etag = http_get(tree_url, etag=cached_etag)
+        status, body, new_etag = getter(tree_url, etag=cached_etag)
     except ModSyncError:
         # Graceful offline/rate-limit fallback if we already have a cached index
         if isinstance(cached, dict) and cached.get("branch") == branch and isinstance(cached.get("blobs"), list):
@@ -951,7 +952,7 @@ def sync_selected_mods(
     *,
     layout: str = "readable",
     skip_ultrawide: bool = False,
-    http_get: Callable[..., tuple[int, bytes, str | None]] = _http_get,
+    http_get: Callable[..., tuple[int, bytes, str | None]] | None = None,
     on_log: Callable[[str], None] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> ModSyncResult:
@@ -959,6 +960,7 @@ def sync_selected_mods(
     Download, extract, normalize, and atomically commit each `MatchedModPack` into `dest_dir`,
     updating `volundr-mod-manifest.json` after each successful game.
     """
+    getter = http_get or _http_get
     log = on_log or (lambda _m: None)
     dest_root = dest_dir.expanduser().resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
@@ -988,7 +990,7 @@ def sync_selected_mods(
                     config,
                     layout=layout,
                     skip_ultrawide=skip_ultrawide,
-                    http_get=http_get,
+                    http_get=getter,
                     log=log,
                 )
                 if staged is None:

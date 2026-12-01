@@ -694,6 +694,10 @@ class PipelineWatcher:
         # inside `.7z`) with any TitleID-bearing sibling bucket sharing the same clean game title.
         remaining_untagged_switch: list[tuple[Path, SwitchSourceInfo]] = []
         for u_path, u_info in untagged_switch_items:
+            # Hard veto: NEVER title-match a Switch source that already carries known family_ids!
+            if u_info.family_ids:
+                remaining_untagged_switch.append((u_path, u_info))
+                continue
             raw_u_name = u_path.name if u_path.is_dir() else u_path.stem
             u_stem = sanitize_rom_stem(raw_u_name).lower()
             u_key = _normalize_switch_title_key(raw_u_name)

@@ -15,6 +15,7 @@ import main as cli_main
 from src.config_loader import (
     ConfigError,
     load_config,
+    resolve_local_path,
     save_advanced_settings,
     save_basic_settings,
 )
@@ -57,7 +58,7 @@ class GuiAndSettingsTests(unittest.TestCase):
 
             reloaded = load_config(cfg_file, platform_override="windows")
             self.assertEqual(reloaded.general.post_process_action, PostProcessAction.DELETE)
-            self.assertEqual(reloaded.paths.watch_dir, Path(r"D:\Incoming\ROMs").resolve())
+            self.assertEqual(reloaded.paths.watch_dir, resolve_local_path(r"D:\Incoming\ROMs", root))
             self.assertEqual(reloaded.paths.raw_library_root, r"E:\Emulation\Library")
 
             with self.assertRaises(ConfigError):

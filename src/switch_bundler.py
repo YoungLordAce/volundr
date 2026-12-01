@@ -35,12 +35,24 @@ _NSCB_CONTENT_TAG_RE = re.compile(
     r"\(\s*(?:(\d+)G)?(?:\s*\+?\s*(\d+)U)?(?:\s*\+?\s*(\d+)D)?\s*\)",
     re.IGNORECASE,
 )
+# Match ONLY bracketed/parenthesized add-on tags (`[Update v1.2]`, `(DLC)`, `[3 DLCs]`,
+# `[Patch]`, `[UPD]`) or explicit delimiter-prefixed suffixes (`- Update v1.2`, `_Update_v2.0`,
+# `- DLC`), never bare English title words in games like *Patch Quest* or *DLC Quest*.
 _ADDON_KEYWORD_RE = re.compile(
-    r"(?:\[|\(|(?<![A-Za-z0-9]))(?:\d*\s*DLCs?|UPD(?:ATE)?|PATCH)(?:\s*[-–—_]|\s*\]|\s*\)|(?![A-Za-z0-9]))",
+    r"(?:"
+    r"[\[\(]\s*(?:\d+\s*)?(?:DLCs?|UPD(?:ATE)?|PATCH)(?:(?:\s*[-–—_:]|\s+)[^\]\)]*)?\s*[\]\)]"
+    r"|(?:\s+[-–—]\s+|_)(?:"
+    r"(?:\d+\s*)?DLCs?(?:\s*[-–—_]?\s*(?:Pack\b|Unlocker\b|v?\d[\d.]*)|\s*(?:$|(?=\.[A-Za-z0-9]{2,5}$)|[\[\(_-]))"
+    r"|(?:UPD(?:ATE)?|PATCH)(?:\s*[-–—_]?\s*v?\d[\d.]*|\s*(?:$|(?=\.[A-Za-z0-9]{2,5}$)|[\[\(_-]))"
+    r")"
+    r")",
     re.IGNORECASE,
 )
 _UPDATE_KEYWORD_RE = re.compile(
-    r"(?:\[|\(|(?<![A-Za-z0-9]))(?:UPD(?:ATE)?|PATCH)(?:\s*[-–—_]|\s*\]|\s*\)|(?![A-Za-z0-9]))",
+    r"(?:"
+    r"[\[\(]\s*(?:UPD(?:ATE)?|PATCH)(?:(?:\s*[-–—_:]|\s+)[^\]\)]*)?\s*[\]\)]"
+    r"|(?:\s+[-–—]\s+|_)(?:UPD(?:ATE)?|PATCH)(?:\s*[-–—_]?\s*v?\d[\d.]*|\s*(?:$|(?=\.[A-Za-z0-9]{2,5}$)|[\[\(_-]))"
+    r")",
     re.IGNORECASE,
 )
 _BASE_KEYWORD_RE = re.compile(
@@ -53,22 +65,26 @@ def _normalize_switch_title_key(raw_text: str) -> str:
     """
     Extract a normalized base-game title key for cross-matching untagged Switch archives
     (e.g. `'Sea of Stars (USA, Europe) (Rev 1)'` and `'Sea_of_Stars_Update_v2.0.59001'` -> `'sea of stars'`).
+
+    Preserves No-Intro subtitles after `" - "` so franchise entries like
+    *The Legend of Zelda - Breath of the Wild* and *Tears of the Kingdom* never collide.
     """
     text = raw_text.replace("_", " ")
     # Strip bracketed/parenthesized metadata tags (`(USA, Europe)`, `[0100...]`, `[Merged]`, etc.)
     text = re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", text)
-    # Strip trailing update/DLC/version/scene-group tokens
+    # Strip only explicit trailing scene/version/add-on suffixes (never bare 2-letter words like `hr`)
     text = re.sub(
-        r"\b(?:update|upd|patch|dlc|dlcs|v\d+(?:\.\d+)*|nsw|venom|hr|duplex|bigbluebox|suplex|merged)\b.*$",
+        r"(?:"
+        r"\b(?:update|upd|patch|dlcs?)\s+v?\d+(?:\.\d+)*\b"
+        r"|\bnsw[\s\-]+(?:venom|hr|duplex|bigbluebox|suplex|abstrakt|suxxors|lightforce|[a-z0-9]{2,16})\b"
+        r"|\b(?:venom|duplex|bigbluebox|suplex)\b"
+        r"|\bv\d+(?:\.\d+)+\b"
+        r"|\b(?:update|upd|dlcs?|merged)\s*$"
+        r").*$",
         " ",
         text,
         flags=re.IGNORECASE,
     )
-    # If title has a `- DLC Subtitle` suffix, keep the main title prefix before ` - `
-    if " - " in text:
-        prefix = text.split(" - ", 1)[0].strip()
-        if len(prefix) >= 3:
-            text = prefix
     text = re.sub(r"[^a-z0-9]+", " ", text.lower())
     return re.sub(r"\s{2,}", " ", text).strip()
 
@@ -214,43 +230,64 @@ def extract_title_ids_from_pfs0_bytes(header: bytes) -> tuple[str, ...]:
 
 
 @functools.lru_cache(maxsize=4096)
-def _extract_switch_tids_cached(
+def _extract_switch_tids_with_source_cached(
     resolved_path: Path,
     mtime_ns: int,
     size: int,
-) -> tuple[str, ...]:
-    """Bounded cache (`maxsize=4096`) for Switch TitleID extraction keyed on `(path, mtime_ns, size)`."""
+) -> tuple[tuple[str, ...], bool]:
+    """
+    Bounded cache (`maxsize=4096`) returning `(title_ids, from_binary)` keyed on
+    `(path, mtime_ns, size)`. `from_binary=True` when extracted from binary `PFS0`/`HFS0`/`NCA`
+    headers, and `False` when scraped from the filename.
+    """
     if resolved_path.suffix.lower() in (".nsp", ".nsz") and size > 0:
         try:
             with resolved_path.open("rb") as fh:
                 head = fh.read(131072)
             pfs0_tids = extract_title_ids_from_pfs0_bytes(head)
             if pfs0_tids:
-                return pfs0_tids
+                return pfs0_tids, True
         except OSError:
             pass
 
     by_name = extract_title_ids_from_name(resolved_path.name)
     if by_name:
-        return by_name
+        return by_name, False
 
-    return ()
+    return (), False
 
 
-def extract_switch_title_ids_from_file(file_path: Path) -> tuple[str, ...]:
-    """Extract Switch TitleIDs from `file_path`'s `PFS0` `.tik`/`cnmt.xml` header or filename."""
+@functools.lru_cache(maxsize=4096)
+def _extract_switch_tids_cached(
+    resolved_path: Path,
+    mtime_ns: int,
+    size: int,
+) -> tuple[str, ...]:
+    """Bounded cache (`maxsize=4096`) for Switch TitleID extraction keyed on `(path, mtime_ns, size)`."""
+    tids, _ = _extract_switch_tids_with_source_cached(resolved_path, mtime_ns, size)
+    return tids
+
+
+def _extract_switch_tids_with_source(file_path: Path) -> tuple[tuple[str, ...], bool]:
+    """Return `(title_ids, from_binary)` for `file_path`."""
     try:
         st = file_path.stat()
         if file_path.is_file():
-            return _extract_switch_tids_cached(file_path.resolve(), st.st_mtime_ns, st.st_size)
+            return _extract_switch_tids_with_source_cached(file_path.resolve(), st.st_mtime_ns, st.st_size)
     except OSError:
         pass
 
     by_name = extract_title_ids_from_name(file_path.name)
     if by_name:
-        return by_name
+        return by_name, False
 
-    return ()
+    return (), False
+
+
+def extract_switch_title_ids_from_file(file_path: Path) -> tuple[str, ...]:
+    """Extract Switch TitleIDs from `file_path`'s `PFS0` `.tik`/`cnmt.xml` header or filename."""
+    tids, _ = _extract_switch_tids_with_source(file_path)
+    return tids
 
 
 def parse_switch_version(name: str) -> int:
@@ -322,7 +359,7 @@ def switch_package_sort_key(file_path: Path) -> tuple[int, int, int, str]:
     """
     Deterministic sort key for `mlist.txt` so `BASE` always precedes `UPDATE`, which precedes `DLC`.
     """
-    tids = extract_switch_title_ids_from_file(file_path)
+    tids, from_binary = _extract_switch_tids_with_source(file_path)
     role_priority = {
         SwitchContentRole.BASE: 0,
         SwitchContentRole.UPDATE: 1,
@@ -332,14 +369,16 @@ def switch_package_sort_key(file_path: Path) -> tuple[int, int, int, str]:
     is_base_tagged = has_explicit_base_tag(file_path.name)
     if tids:
         _, role = classify_switch_title_id(tids[0])
-        if is_base_tagged:
-            role = SwitchContentRole.BASE
-        elif role == SwitchContentRole.BASE and is_addon_tagged:
-            role = (
-                SwitchContentRole.UPDATE
-                if _UPDATE_KEYWORD_RE.search(file_path.name)
-                else SwitchContentRole.DLC
-            )
+        # Authoritative binary TitleIDs NEVER allow filename tags to mutate their role
+        if not from_binary:
+            if is_base_tagged:
+                role = SwitchContentRole.BASE
+            elif role == SwitchContentRole.BASE and is_addon_tagged:
+                role = (
+                    SwitchContentRole.UPDATE
+                    if _UPDATE_KEYWORD_RE.search(file_path.name)
+                    else SwitchContentRole.DLC
+                )
         rank = role_priority[role]
         tid_int = int(tids[0], 16)
     else:
@@ -362,6 +401,8 @@ def _summarize_tids(
     names_for_tag_check: list[str],
     path: Path,
     pkg_count: int,
+    *,
+    from_binary: bool = False,
 ) -> SwitchSourceInfo:
     families: list[str] = []
     roles: set[SwitchContentRole] = set()
@@ -382,14 +423,16 @@ def _summarize_tids(
         if tid not in unique_tids:
             unique_tids.append(tid)
         fam, role = classify_switch_title_id(tid)
-        if explicit_base_override and role != SwitchContentRole.BASE:
-            role = SwitchContentRole.BASE
-        elif role == SwitchContentRole.BASE and addon_only_override:
-            role = (
-                SwitchContentRole.UPDATE
-                if _UPDATE_KEYWORD_RE.search(" ".join([path.name, *names_for_tag_check]))
-                else SwitchContentRole.DLC
-            )
+        # Authoritative binary TitleIDs NEVER allow filename tags to mutate their role
+        if not from_binary:
+            if explicit_base_override and role != SwitchContentRole.BASE:
+                role = SwitchContentRole.BASE
+            elif role == SwitchContentRole.BASE and addon_only_override:
+                role = (
+                    SwitchContentRole.UPDATE
+                    if _UPDATE_KEYWORD_RE.search(" ".join([path.name, *names_for_tag_check]))
+                    else SwitchContentRole.DLC
+                )
         if fam not in families:
             families.append(fam)
         roles.add(role)
@@ -430,8 +473,14 @@ def _probe_switch_file_cached(
 
     # 1. Loose Switch package (`.nsp`, `.xci`, `.nsz`, `.xcz`)
     if ext in SWITCH_PACKAGE_EXTENSIONS:
-        tids = list(_extract_switch_tids_cached(resolved_path, mtime_ns, size))
-        return _summarize_tids(tids, [resolved_path.name], resolved_path, pkg_count=1)
+        tids_tuple, from_binary = _extract_switch_tids_with_source_cached(resolved_path, mtime_ns, size)
+        return _summarize_tids(
+            list(tids_tuple),
+            [resolved_path.name],
+            resolved_path,
+            pkg_count=1,
+            from_binary=from_binary,
+        )
 
     # 2. Archive (`.zip`, `.7z`, `.rar`)
     if is_archive(resolved_path):
@@ -451,7 +500,8 @@ def _probe_switch_file_cached(
         if not all(e.suffix in SWITCH_PACKAGE_EXTENSIONS for e in actionable):
             return None
 
-        tids = []
+        tids: list[str] = []
+        from_binary = False
         entry_names = [e.filename for e in actionable]
         for e in actionable:
             for tid in extract_title_ids_from_name(e.filename):
@@ -471,10 +521,17 @@ def _probe_switch_file_cached(
                                 pfs0_tids.extend(extract_title_ids_from_pfs0_bytes(zef.read(131072)))
                     if pfs0_tids:
                         tids = pfs0_tids
+                        from_binary = True
             except (zipfile.BadZipFile, KeyError, OSError, NotImplementedError):
                 pass
 
-        return _summarize_tids(tids, entry_names, resolved_path, pkg_count=len(actionable))
+        return _summarize_tids(
+            tids,
+            entry_names,
+            resolved_path,
+            pkg_count=len(actionable),
+            from_binary=from_binary,
+        )
 
     return None
 
@@ -594,7 +651,8 @@ def group_candidates_with_switch_families(
     # Secondary title-stem association: if a candidate is a valid Switch archive/file that lacked TitleIDs,
     # match it with an existing family bucket whose members share the same clean game stem!
     for cand, info in list(probed.items()):
-        if info is None or info.primary_family_id is not None:
+        # Hard veto: NEVER title-match a candidate that already has known family_ids!
+        if info is None or info.primary_family_id is not None or info.family_ids:
             continue
         raw_cand_name = cand.name if cand.is_dir() else cand.stem
         cand_stem = sanitize_rom_stem(raw_cand_name).lower()
@@ -662,6 +720,9 @@ def _find_nas_switch_family_files_cached(
     for fname, mtime_ns, size in dir_signature:
         entry = switch_dir / fname
         info = _probe_switch_file_cached(entry.resolve(), mtime_ns, size, seven_zip_bin)
+        # Hard veto: NEVER title-match a NAS file that has a known, different family_id!
+        if info is not None and info.family_ids and family_id not in info.family_ids:
+            continue
         is_fam_match = info is not None and family_id in info.family_ids
         entry_clean = sanitize_rom_stem(entry.stem).lower()
         is_title_match = clean_hint is not None and (

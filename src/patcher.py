@@ -28,6 +28,7 @@ from src.archive_handler import (
 )
 from src.constants import IGNORED_FILENAMES, IGNORED_SIDECAR_EXTENSIONS, PATCH_EXTENSIONS
 from src.converter import sanitize_rom_stem
+from src.identifier import parse_cue_sheet, parse_cue_tracks, parse_gdi_sheet
 from src.models import PipelineConfig, RoutingOutcome
 from src.router import StagingJobDir, ingest_target
 from src.runner import SubprocessExecutionError, run_capture, run_streaming
@@ -263,7 +264,7 @@ def verify_rom_against_patch(
     if actual_crc == expected:
         return True, f"CRC32 Match ✓ ({actual_crc:08X})"
 
-    # Check classic 512-byte SNES SMC copier header mismatch
+    # Check classic 512-byte SNES SMC copier header mismatch (both directions)
     rom_size = rom_path.stat().st_size
     if rom_size > 512 and (rom_size % 1024 == 512):
         unheadered_crc = compute_file_crc32(rom_path, skip_bytes=512)
@@ -271,7 +272,20 @@ def verify_rom_against_patch(
             return (
                 False,
                 f"CRC32 Mismatch ({actual_crc:08X} != {expected:08X}) — "
-                "ROM has a 512-byte copier header, while this patch expects an unheadered ROM!",
+                "ROM has a 512-byte copier header, while this patch expects an unheadered ROM "
+                "(will auto-strip during BPS/UPS patching).",
+            )
+    elif rom_size > 0 and (rom_size % 1024 == 0):
+        crc_padded = zlib.crc32(b"\x00" * 512)
+        with rom_path.open("rb") as fh:
+            while chunk := fh.read(_CHUNK_SIZE):
+                crc_padded = zlib.crc32(chunk, crc_padded)
+        if (crc_padded & 0xFFFFFFFF) == expected:
+            return (
+                False,
+                f"CRC32 Mismatch ({actual_crc:08X} != {expected:08X}) — "
+                "ROM is unheadered, while this patch expects a 512-byte copier header "
+                "(will auto-prepend during BPS/UPS patching).",
             )
 
     return (
@@ -577,7 +591,13 @@ def apply_xdelta(
 # Unpacking Helpers (Archives, .chd, .rvz)
 # ------------------------------------------------------------------------------
 def _pick_rom_file_from_dir(extract_dir: Path) -> Path:
-    """Select the primary ROM/disc file extracted from a user-selected base ROM archive."""
+    """
+    Select the primary ROM/disc file extracted from a user-selected base ROM archive.
+
+    If a `.cue` or `.gdi` descriptor is present, parses track modes and selects the first
+    non-AUDIO data track (preventing multi-bin CD-DA audio tracks from being selected over
+    the data track).
+    """
     files = [
         p
         for p in sorted(extract_dir.rglob("*"))
@@ -589,7 +609,28 @@ def _pick_rom_file_from_dir(extract_dir: Path) -> Path:
     if not files:
         raise PatchError("No ROM file found inside the selected base ROM archive.")
 
-    # Prefer `.bin` over `.cue` when patching a disc image, otherwise pick largest non-descriptor file
+    # Prefer descriptor-identified first data track over blind largest-file heuristic
+    cues = [p for p in files if p.suffix.lower() == ".cue"]
+    for cue in cues:
+        cue_tracks = parse_cue_sheet(cue)
+        if cue_tracks:
+            data_tracks = [t for t in cue_tracks if not t.is_audio]
+            return (data_tracks[0] if data_tracks else cue_tracks[0]).path
+
+    gdis = [p for p in files if p.suffix.lower() == ".gdi"]
+    for gdi in gdis:
+        gdi_tracks = parse_gdi_sheet(gdi)
+        if gdi_tracks:
+            data_tracks = [t for t in gdi_tracks if not t.is_audio]
+            if data_tracks:
+                if len(gdi_tracks) >= 3:
+                    hd = [t for t in data_tracks if t.track_num == 3]
+                    if hd:
+                        return hd[0].path
+                return data_tracks[0].path
+            return gdi_tracks[0].path
+
+    # Otherwise prefer `.bin`/`.iso`/`.img` over `.cue`, picking largest non-descriptor file
     bins = [p for p in files if p.suffix.lower() in (".bin", ".iso", ".img")]
     if bins:
         return max(bins, key=lambda p: p.stat().st_size)
@@ -669,16 +710,105 @@ def _unpack_rvz_for_patching(
     return out_iso
 
 
-def _rewrite_cue_for_patched_bin(orig_cue: Path, dest_cue: Path, new_bin_filename: str) -> None:
-    """Copy a `.cue` descriptor pointing its `FILE "..."` directive at `new_bin_filename`."""
-    text = orig_cue.read_text(encoding="utf-8", errors="replace")
-    updated = re.sub(
-        r'(?im)^(\s*FILE\s+)"[^"]+"',
-        rf'\1"{new_bin_filename}"',
-        text,
-        count=1,
-    )
-    dest_cue.write_text(updated, encoding="utf-8")
+_CUE_FILE_LINE_RE = re.compile(
+    r"""^(\s*FILE\s+)(?:"([^"]+)"|'([^']+)'|(\S+))(\s+\S+.*)$""",
+    re.IGNORECASE,
+)
+
+
+def _rewrite_cue_for_patched_bin(
+    orig_cue: Path,
+    dest_cue: Path,
+    new_bin_filename: str,
+    orig_bin_filename: str | None = None,
+) -> None:
+    """
+    Copy a `.cue` descriptor rewriting ONLY the patched track's `FILE` directive to
+    `new_bin_filename`, preserving all unpatched companion tracks and supporting
+    double-quoted, single-quoted, and unquoted `FILE` syntax.
+    """
+    lines = orig_cue.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+    target_low = orig_bin_filename.lower() if orig_bin_filename else None
+    target_clean = sanitize_rom_stem(Path(orig_bin_filename).stem).lower() if orig_bin_filename else None
+
+    file_line_indices: list[tuple[int, str]] = []
+    for idx, line in enumerate(lines):
+        m = _CUE_FILE_LINE_RE.match(line.rstrip("\r\n"))
+        if m:
+            raw_ref = m.group(2) or m.group(3) or m.group(4) or ""
+            ref_name = raw_ref.replace("\\", "/").rsplit("/", 1)[-1]
+            file_line_indices.append((idx, ref_name))
+
+    chosen_idx: int | None = None
+    if target_low is not None:
+        # 1. Exact case-insensitive filename match
+        for idx, ref_name in file_line_indices:
+            if ref_name.lower() == target_low:
+                chosen_idx = idx
+                break
+        # 2. Sanitized stem match (for watermarked/desynced CUEs)
+        if chosen_idx is None and target_clean:
+            for idx, ref_name in file_line_indices:
+                if sanitize_rom_stem(Path(ref_name).stem).lower() == target_clean:
+                    chosen_idx = idx
+                    break
+    if chosen_idx is None and file_line_indices:
+        chosen_idx = file_line_indices[0][0]
+
+    if chosen_idx is not None:
+        raw_line = lines[chosen_idx]
+        line_ending = raw_line[len(raw_line.rstrip("\r\n")) :]
+        m = _CUE_FILE_LINE_RE.match(raw_line.rstrip("\r\n"))
+        if m:
+            lines[chosen_idx] = f'{m.group(1)}"{new_bin_filename}"{m.group(5)}{line_ending}'
+
+    dest_cue.write_text("".join(lines), encoding="utf-8")
+
+
+def _link_or_copy_track(src: Path, dst: Path) -> None:
+    """Hardlink (or copy across devices) an unpatched companion track into `patched/`."""
+    if dst.exists():
+        return
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _normalize_snes_copier_header(
+    rom_bytes: bytes,
+    expected_src_crc: int | None,
+    log: Callable[[str], None],
+) -> bytes:
+    """
+    When applying a BPS/UPS patch with CRC32 verification enabled, automatically strip a
+    512-byte SNES copier header (`len % 1024 == 512`) or prepend 512 zero bytes
+    (`len % 1024 == 0`) in memory if doing so produces an exact match for `expected_src_crc`.
+    """
+    if expected_src_crc is None:
+        return rom_bytes
+    actual_crc = zlib.crc32(rom_bytes) & 0xFFFFFFFF
+    if actual_crc == expected_src_crc:
+        return rom_bytes
+
+    if len(rom_bytes) > 512 and (len(rom_bytes) % 1024 == 512):
+        stripped = rom_bytes[512:]
+        if (zlib.crc32(stripped) & 0xFFFFFFFF) == expected_src_crc:
+            log(
+                f"Detected 512-byte SNES copier header (CRC {actual_crc:08X} -> {expected_src_crc:08X}); "
+                "auto-stripping header in memory before patching."
+            )
+            return stripped
+    elif len(rom_bytes) > 0 and (len(rom_bytes) % 1024 == 0):
+        padded = (b"\x00" * 512) + rom_bytes
+        if (zlib.crc32(padded) & 0xFFFFFFFF) == expected_src_crc:
+            log(
+                f"Patch expects a 512-byte SNES copier header (CRC {actual_crc:08X} -> {expected_src_crc:08X}); "
+                "auto-prepending 512 zero bytes in memory before patching."
+            )
+            return padded
+
+    return rom_bytes
 
 
 # ------------------------------------------------------------------------------
@@ -763,7 +893,7 @@ def patch_and_route(
                 "Install it via Settings -> Run Setup Wizard... (or place `xdelta3.exe` in `tools/xdelta3/`)."
             )
 
-        # 2. Resolve base ROM (extract archive or unpack .chd / .rvz if needed)
+        # 2. Resolve base ROM (extract archive, resolve `.cue` data track, or unpack .chd / .rvz)
         active_rom = src_rom
         companion_cue: Path | None = None
         if is_archive(src_rom):
@@ -771,11 +901,19 @@ def patch_and_route(
             r_insp = inspect_archive(src_rom, config)
             r_stage = extract_archive_to_staging(r_insp, config, target_dir=job_dir / "_rom_arc")
             active_rom = _pick_rom_file_from_dir(r_stage)
-            if active_rom.suffix.lower() == ".bin":
-                cues = list(active_rom.parent.glob("*.cue"))
+            if active_rom.suffix.lower() in (".bin", ".img", ".raw"):
+                cues = sorted(active_rom.parent.glob("*.cue"))
                 if cues:
                     companion_cue = cues[0]
             log(f"Extracted base ROM: {active_rom.name}")
+        elif src_rom.suffix.lower() == ".cue":
+            cue_tracks = parse_cue_sheet(src_rom)
+            if not cue_tracks:
+                raise PatchError(f"`.cue` descriptor `{src_rom.name}` references no existing track files.")
+            data_tracks = [t for t in cue_tracks if not t.is_audio]
+            active_rom = (data_tracks[0] if data_tracks else cue_tracks[0]).path
+            companion_cue = src_rom
+            log(f"Selected data track from `{src_rom.name}`: {active_rom.name}")
 
         rom_ext_lower = active_rom.suffix.lower()
         if rom_ext_lower == ".chd":
@@ -794,15 +932,21 @@ def patch_and_route(
             out_bytes = apply_ips(active_rom.read_bytes(), active_patch.read_bytes())
             patched_rom.write_bytes(out_bytes)
         elif patch_info.format == PatchFormat.BPS:
+            rom_bytes = active_rom.read_bytes()
+            if not ignore_checksum:
+                rom_bytes = _normalize_snes_copier_header(rom_bytes, patch_info.source_crc32, log)
             out_bytes = apply_bps(
-                active_rom.read_bytes(),
+                rom_bytes,
                 active_patch.read_bytes(),
                 ignore_checksum=ignore_checksum,
             )
             patched_rom.write_bytes(out_bytes)
         elif patch_info.format == PatchFormat.UPS:
+            rom_bytes = active_rom.read_bytes()
+            if not ignore_checksum:
+                rom_bytes = _normalize_snes_copier_header(rom_bytes, patch_info.source_crc32, log)
             out_bytes = apply_ups(
-                active_rom.read_bytes(),
+                rom_bytes,
                 active_patch.read_bytes(),
                 ignore_checksum=ignore_checksum,
             )
@@ -827,12 +971,25 @@ def patch_and_route(
         target_crc = compute_file_crc32(patched_rom)
         log(f"Patch applied ✓ (`{patched_rom.name}`, {patched_rom.stat().st_size / 1048576:.2f} MiB, CRC32 {target_crc:08X})")
 
-        # If base was a CD `.cue`+`.bin` set, generate a matching `.cue` for the patched `.bin`
+        # If base was a CD `.cue`+`.bin` set, generate a matching `.cue` for the patched track
+        # and copy/hardlink any unpatched companion audio/data tracks into `patched/`!
         ingest_entry = patched_rom
         extra_outputs: list[Path] = []
-        if companion_cue is not None and patched_rom.suffix.lower() == ".bin":
+        if companion_cue is not None and patched_rom.suffix.lower() in (".bin", ".img", ".raw"):
             patched_cue = patched_dir / f"{clean_name}.cue"
-            _rewrite_cue_for_patched_bin(companion_cue, patched_cue, patched_rom.name)
+            _rewrite_cue_for_patched_bin(
+                companion_cue,
+                patched_cue,
+                patched_rom.name,
+                orig_bin_filename=active_rom.name,
+            )
+            active_resolved = active_rom.resolve()
+            for trk_path in parse_cue_tracks(companion_cue):
+                if trk_path.resolve() == active_resolved:
+                    continue
+                dest_trk = patched_dir / trk_path.name
+                _link_or_copy_track(trk_path, dest_trk)
+                extra_outputs.append(dest_trk)
             ingest_entry = patched_cue
             extra_outputs.append(patched_cue)
 
