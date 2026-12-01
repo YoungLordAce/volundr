@@ -549,8 +549,8 @@ def route_converted_artifact(
             clean_stem = artifact.canonical_stem
             out_suffix = out_file.suffix.lower() if out_file.suffix.isupper() else out_file.suffix
         elif sys_cfg.archive_policy == ArchivePolicy.PASSTHROUGH:
-            clean_stem = out_file.stem
-            out_suffix = out_file.suffix
+            clean_stem = artifact.canonical_stem or sanitize_rom_stem(out_file.stem)
+            out_suffix = out_file.suffix.lower() if out_file.suffix.isupper() else out_file.suffix
         else:
             clean_stem = sanitize_rom_stem(out_file.stem)
             out_suffix = out_file.suffix
@@ -1362,6 +1362,7 @@ def _unpack_nested_archives_in_staging(
                         confidence="high",
                         reason=inner_info.reason,
                         primary_file=inner_arc,
+                        canonical_stem=inner_info.canonical_arcade_name,
                     )
                 )
                 continue
@@ -2092,13 +2093,9 @@ def ingest_multidisc_bundle(
             if idx in arc_map:
                 arc_info = arc_map[idx]
                 if arc_info.is_arcade and arc_info.arcade_system_id in config.systems:
-                    art = ConversionArtifact(
-                        system_id=arc_info.arcade_system_id,
-                        output_files=(s,),
-                        converted=False,
-                        summary=arc_info.reason,
+                    r_f, m_f = _convert_and_route_arcade_archive(
+                        arc_info, s, job_dir, library_root, config, dry_run=dry_run
                     )
-                    r_f, m_f = route_converted_artifact(art, library_root, config, dry_run=dry_run)
                     routed_files.extend(r_f)
                     m3u_files.extend(m_f)
                 else:
@@ -2157,6 +2154,31 @@ def ingest_multidisc_bundle(
     )
 
 
+def _convert_and_route_arcade_archive(
+    arc_info: ArchiveInspection,
+    src: Path,
+    job_dir: Path,
+    library_root: Path,
+    config: PipelineConfig,
+    *,
+    dry_run: bool,
+) -> tuple[list[Path], list[Path]]:
+    """Run `ArcadePassthroughStrategy` (canonical rename + `.rar` -> `.zip` repack) and route to NAS."""
+    arcade_item = IdentificationResult(
+        system_id=arc_info.arcade_system_id,
+        method=arc_info.detection_method or DetectionMethod.ARCADE_CHIP_HEURISTIC,
+        confidence="high",
+        reason=arc_info.reason,
+        primary_file=src,
+        canonical_stem=arc_info.canonical_arcade_name,
+    )
+    if dry_run:
+        artifact = build_dry_run_artifact(arcade_item, job_dir, config)
+    else:
+        artifact = convert_identified_item(arcade_item, job_dir, config)
+    return route_converted_artifact(artifact, library_root, config, dry_run=dry_run)
+
+
 def _ingest_archive_source(
     src: Path,
     job_dir: Path,
@@ -2168,15 +2190,11 @@ def _ingest_archive_source(
     """Inspect, extract (if non-arcade/non-keep_zip), convert, and route a single archive source."""
     arc_info = inspect_archive(src, config)
 
-    # 1a. Arcade Trap Prevention: DO NOT EXTRACT! Route raw archive directly.
+    # 1a. Arcade Trap Prevention: canonical rename + `.rar` -> `.zip` repack via ArcadePassthroughStrategy.
     if arc_info.is_arcade and arc_info.arcade_system_id in config.systems:
-        art = ConversionArtifact(
-            system_id=arc_info.arcade_system_id,
-            output_files=(src,),
-            converted=False,
-            summary=arc_info.reason,
+        r_f, m_f = _convert_and_route_arcade_archive(
+            arc_info, src, job_dir, library_root, config, dry_run=dry_run
         )
-        r_f, m_f = route_converted_artifact(art, library_root, config, dry_run=dry_run)
         return r_f, m_f, [], []
 
     # 1b. Optional `keep_zip` cartridge policy

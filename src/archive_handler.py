@@ -641,6 +641,7 @@ def _list_zip_stdlib(archive_path: Path) -> tuple[ArchiveEntry, ...]:
                     path=norm,
                     size=int(info.file_size),
                     is_dir=info.is_dir(),
+                    crc32=None if info.is_dir() else (int(info.CRC) & 0xFFFFFFFF),
                 )
             )
     return tuple(entries)
@@ -667,7 +668,14 @@ def _parse_7z_slt_output(stdout: str) -> tuple[ArchiveEntry, ...]:
             size = int(size_str) if size_str else 0
         except ValueError:
             size = 0
-        entries.append(ArchiveEntry(path=norm, size=size, is_dir=is_dir))
+        crc_str = block.get("CRC", "").strip()
+        crc32: int | None = None
+        if crc_str and not is_dir:
+            try:
+                crc32 = int(crc_str, 16) & 0xFFFFFFFF
+            except ValueError:
+                crc32 = None
+        entries.append(ArchiveEntry(path=norm, size=size, is_dir=is_dir, crc32=crc32))
 
     for raw_line in stdout.splitlines():
         line = raw_line.strip()
@@ -809,15 +817,21 @@ def inspect_archive(archive_path: Path, config: PipelineConfig) -> ArchiveInspec
     """
     Step 1 & 2 of `archive_handler`:
       1. Peek at internal file list in memory without extracting to disk.
-      2. Run the Arcade heuristic & 5-way FBNeo classifier (`cps1/2/3`, `neogeo`, `fbneo`).
+      2. Run the Arcade CRC32 DB & 5-way FBNeo classifier (`cps1/2/3`, `neogeo`, `fbneo`).
     """
     entries = list_archive_entries(archive_path, config.binaries.seven_zip)
     total_bytes = sum(e.size for e in entries if not e.is_dir)
 
     if archive_path.suffix.lower() in SINGLE_STREAM_ARCHIVE_EXTENSIONS:
-        is_arcade, arcade_sys, method, reason = False, None, None, "Single-stream compressed image"
+        is_arcade, arcade_sys, canonical_name, method, reason = (
+            False,
+            None,
+            None,
+            None,
+            "Single-stream compressed image",
+        )
     else:
-        is_arcade, arcade_sys, method, reason = classify_arcade_archive(
+        is_arcade, arcade_sys, canonical_name, method, reason = classify_arcade_archive(
             strip_archive_suffixes(archive_path.name),
             entries,
         )
@@ -830,6 +844,7 @@ def inspect_archive(archive_path: Path, config: PipelineConfig) -> ArchiveInspec
         arcade_system_id=arcade_sys,
         detection_method=method,
         reason=reason,
+        canonical_arcade_name=canonical_name,
     )
 
 
@@ -955,6 +970,77 @@ def extract_archive_to_staging(
         raise
 
     return job_dir
+
+
+def repack_arcade_rar_to_zip(
+    rar_path: Path,
+    output_zip: Path,
+    config: PipelineConfig,
+    work_dir: Path,
+) -> Path:
+    """
+    Extract an Arcade `.rar` romset safely into an isolated subfolder under `work_dir`
+    and repackage its untouched ROM chip files into a bootable `.zip` at `output_zip`.
+
+    FBNeo and MAME cannot load `.rar` archives natively, so repacking `.rar` -> `.zip`
+    preserves every chip byte-for-byte while making the archive directly playable.
+    """
+    seven_zip = config.binaries.seven_zip
+    if seven_zip is None:
+        raise ArchiveError(
+            f"`7z` binary is required to repack Arcade `.rar` archive `{rar_path.name}` into `.zip`."
+        )
+
+    entries = list_archive_entries(rar_path, seven_zip)
+    total_bytes = sum(e.size for e in entries if not e.is_dir)
+    extract_dir = work_dir / f"_arcade_repack_{uuid.uuid4().hex[:8]}"
+
+    validate_safe_entries(entries, extract_dir)
+    check_staging_space(total_bytes, config)
+
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        cmd = [
+            str(seven_zip),
+            "x",
+            "-y",
+            "-sccUTF-8",
+            f"-o{extract_dir}",
+            str(rar_path),
+        ]
+        proc = run_capture(cmd, timeout=None)
+        stdout = proc.stdout if isinstance(proc.stdout, str) else ""
+        stderr = proc.stderr if isinstance(proc.stderr, str) else ""
+        if proc.returncode != 0:
+            detail = (stderr or stdout).strip()
+            _raise_7z_error("x", rar_path, seven_zip, proc.returncode, detail)
+
+        extracted_files = sorted(
+            (p for p in extract_dir.rglob("*") if p.is_file()),
+            key=lambda p: p.relative_to(extract_dir).as_posix().lower(),
+        )
+        if not extracted_files:
+            raise ArchiveError(f"Arcade `.rar` archive `{rar_path.name}` extracted zero files.")
+
+        # If all files sit inside a single top-level wrapper folder (e.g. `Metal Slug/201-p1.p1`),
+        # flatten that wrapper so FBNeo/MAME sees chip files at the root of `<shortname>.zip`.
+        rel_paths = [p.relative_to(extract_dir) for p in extracted_files]
+        top_dirs = {rp.parts[0] for rp in rel_paths if len(rp.parts) > 1}
+        has_root_files = any(len(rp.parts) == 1 for rp in rel_paths)
+        strip_wrapper = (not has_root_files) and len(top_dirs) == 1
+
+        output_zip.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for src_file, rp in zip(extracted_files, rel_paths):
+                arc_rel = Path(*rp.parts[1:]) if strip_wrapper else rp
+                zf.write(src_file, arcname=arc_rel.as_posix())
+    except Exception:
+        output_zip.unlink(missing_ok=True)
+        raise
+    finally:
+        shutil.rmtree(extract_dir, ignore_errors=True)
+
+    return output_zip
 
 
 def _parse_descriptor_track_roles(

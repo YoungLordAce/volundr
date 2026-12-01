@@ -25,6 +25,7 @@ class ArchivePolicy(StrEnum):
 class DetectionMethod(StrEnum):
     """How a ROM, disc image, or archive was matched to a `system_id`."""
 
+    ARCADE_CRC_DB = "arcade_crc_db"
     ARCADE_CHIP_HEURISTIC = "arcade_chip_heuristic"
     ARCADE_SHORTNAME = "arcade_shortname"
     UNAMBIGUOUS_EXTENSION = "unambiguous_extension"
@@ -42,6 +43,7 @@ class ArchiveEntry:
     path: str  # Normalized forward-slash internal path
     size: int  # Uncompressed size in bytes
     is_dir: bool = False
+    crc32: int | None = None
 
     @property
     def filename(self) -> str:
@@ -65,6 +67,7 @@ class ArchiveInspection:
     arcade_system_id: str | None = None
     detection_method: DetectionMethod | None = None
     reason: str = ""
+    canonical_arcade_name: str | None = None
 
     @property
     def file_entries(self) -> tuple[ArchiveEntry, ...]:

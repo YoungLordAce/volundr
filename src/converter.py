@@ -12,6 +12,11 @@ import sys
 import uuid
 import zipfile
 
+from src.archive_handler import (
+    ArchiveError,
+    repack_arcade_rar_to_zip,
+    strip_archive_suffixes,
+)
 from src.binary_headers import CisoSectorReader
 from src.constants import CD_SUBCHANNEL_EXTENSIONS
 from src.ctr_decrypt import (
@@ -1507,6 +1512,13 @@ class ArcadePassthroughStrategy(ConversionStrategy):
             and config.systems[item.system_id].archive_policy == ArchivePolicy.PASSTHROUGH
         )
 
+    @staticmethod
+    def _resolve_target_stem(item: IdentificationResult) -> str:
+        if item.canonical_stem:
+            return item.canonical_stem
+        raw_stem = strip_archive_suffixes(item.primary_file.name)
+        return sanitize_rom_stem(raw_stem) or raw_stem
+
     def plan(
         self,
         item: IdentificationResult,
@@ -1518,16 +1530,45 @@ class ArcadePassthroughStrategy(ConversionStrategy):
     ) -> ConversionPlan:
         assert item.system_id is not None
         dest_dir = config.system_dest_dir(item.system_id)
+        target_stem = self._resolve_target_stem(item)
+        src_ext = item.primary_file.suffix.lower()
+
+        if src_ext == ".rar":
+            out_zip = job_dir / f"{target_stem}.zip"
+            art = ConversionArtifact(
+                system_id=item.system_id,
+                output_files=(out_zip,),
+                converted=True,
+                tool_used="7z+zipfile",
+                canonical_stem=target_stem,
+                summary=f"Arcade .rar -> .zip repack ({out_zip.name})",
+            )
+            if config.binaries.seven_zip is None:
+                desc = f"[7z MISSING] Cannot repack Arcade .rar -> {out_zip.name}"
+            else:
+                desc = f"Repack Arcade .rar -> {out_zip.name} -> Route to {dest_dir}"
+            return ConversionPlan(artifact=art, action_description=desc)
+
+        out_suffix = src_ext if item.primary_file.suffix.isupper() else item.primary_file.suffix
+        target_name = f"{target_stem}{out_suffix}"
+        renamed = target_name != item.primary_file.name
         art = ConversionArtifact(
             system_id=item.system_id,
             output_files=(item.primary_file,),
             converted=False,
-            summary=f"Arcade passthrough ({item.primary_file.name})",
+            canonical_stem=target_stem,
+            summary=(
+                f"Arcade passthrough ({item.primary_file.name} -> {target_name})"
+                if renamed
+                else f"Arcade passthrough ({item.primary_file.name})"
+            ),
         )
-        return ConversionPlan(
-            artifact=art,
-            action_description=f"DO NOT EXTRACT -> Route archive as-is to {dest_dir}",
+        action = (
+            f"DO NOT EXTRACT -> Rename to {target_name} -> Route to {dest_dir}"
+            if renamed
+            else f"DO NOT EXTRACT -> Route archive as-is to {dest_dir}"
         )
+        return ConversionPlan(artifact=art, action_description=action)
 
     def execute(
         self,
@@ -1535,7 +1576,26 @@ class ArcadePassthroughStrategy(ConversionStrategy):
         job_dir: Path,
         config: PipelineConfig,
     ) -> ConversionArtifact:
-        return self.plan(item, job_dir, config).artifact
+        plan = self.plan(item, job_dir, config)
+        if item.primary_file.suffix.lower() != ".rar":
+            return plan.artifact
+
+        assert item.system_id is not None
+        target_stem = self._resolve_target_stem(item)
+        out_zip = job_dir / f"{target_stem}.zip"
+        try:
+            repack_arcade_rar_to_zip(item.primary_file, out_zip, config, work_dir=job_dir)
+        except ArchiveError as exc:
+            raise ConversionError(str(exc)) from exc
+
+        return ConversionArtifact(
+            system_id=item.system_id,
+            output_files=(out_zip,),
+            converted=True,
+            tool_used="7z+zipfile",
+            canonical_stem=target_stem,
+            summary=f"Repacked Arcade .rar -> {out_zip.name}",
+        )
 
 
 class CdChdStrategy(ConversionStrategy):

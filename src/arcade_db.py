@@ -1,4 +1,4 @@
-"""Arcade detection heuristics and 5-way FBNeo sub-platform classification.
+"""Arcade detection (FBNeo CRC32 DB + hardened heuristics) and 5-way sub-platform classification.
 
 Routes MAME / FinalBurn Neo ROM archives into Cocoon FE's five arcade folders:
   - `cps1`   (Capcom Play System I & CPS-1.5 QSound)
@@ -6,13 +6,28 @@ Routes MAME / FinalBurn Neo ROM archives into Cocoon FE's five arcade folders:
   - `cps3`   (Capcom Play System III)
   - `neogeo` (SNK Neo Geo MVS / AES)
   - `fbneo`  (All other arcade hardware supported by FinalBurn Neo)
+
+Primary identification tier uses zero-extraction chip CRC32 hashes from `.zip` central
+directories and `7z l -slt` listings against the bundled `src/data/fbneo_crc.json.gz`
+index (~8,800+ official FBNeo romsets), enabling canonical emulator shortname renaming
+(e.g. `Street Fighter II (romsite.co).zip` -> `sf2.zip`). Unlisted romhacks/homebrew
+fall back to hardened chip-layout and exact shortname heuristics.
 """
 
 from __future__ import annotations
 
+import collections
+import functools
+import gzip
+import json
 import re
+from dataclasses import dataclass
+from pathlib import Path
+
 from src.constants import ARCADE_IGNORABLE_SIDECAR_EXTENSIONS as IGNORABLE_SIDECAR_EXTENSIONS
 from src.models import ArchiveEntry, DetectionMethod
+
+DEFAULT_FBNEO_CRC_DB_PATH = Path(__file__).resolve().parent / "data" / "fbneo_crc.json.gz"
 
 # Any archive containing even ONE of these console/disc/document extensions is NOT an arcade set.
 NON_ARCADE_EXTENSIONS: frozenset[str] = frozenset({
@@ -21,14 +36,14 @@ NON_ARCADE_EXTENSIONS: frozenset[str] = frozenset({
     ".wbfs", ".gcm", ".gcz", ".ciso", ".m3u", ".nrg", ".ecm", ".cdi",
     # Nintendo handhelds & consoles
     ".nes", ".fds", ".unf", ".unif", ".sfc", ".smc", ".fig", ".swc",
-    ".gb", ".gbc", ".gba", ".agb", ".nds", ".dsi", ".ids",
-    ".3ds", ".cci", ".zcci", ".cia", ".3dsx",
+    ".gb", ".gbc", ".gba", ".agb", ".nds", ".dsi", ".ids", ".srl",
+    ".3ds", ".cci", ".cxi", ".cfa", ".zcci", ".cia", ".3dsx",
     ".n64", ".z64", ".v64", ".ndd",
     ".wad", ".wux", ".wua", ".wud", ".wuhb", ".rpx",
     ".app", ".h3", ".tmd", ".tik", ".cert",
     ".nsp", ".xci", ".nsz", ".xcz",
     # Sony handhelds & consoles
-    ".cso", ".pbp", ".pkg", ".vpk", ".dpt", ".sfo", ".suprx", ".skprx", ".self", ".psarc",
+    ".cso", ".zso", ".pbp", ".pkg", ".vpk", ".dpt", ".sfo", ".suprx", ".skprx", ".self", ".psarc",
     # Sega / NEC / Other consoles
     ".md", ".smd", ".gen", ".32x", ".sms", ".gg",
     ".pce", ".sgx", ".ws", ".wsc", ".ngp", ".ngc",
@@ -38,6 +53,10 @@ NON_ARCADE_EXTENSIONS: frozenset[str] = frozenset({
     ".pdf", ".epub", ".mp3", ".flac", ".ogg", ".wav", ".mp4", ".mkv", ".avi",
     ".zip", ".7z", ".rar",
 })
+
+# Cue-less multi-track CD-ROM patterns (e.g. `Track 01.bin`, `Game (Track 2).bin`) must NEVER match Arcade.
+_CD_TRACK_FILENAME_RE = re.compile(r"(?:\btrack[\s._-]*\d+\b|\(track\s*\d+\))", re.IGNORECASE)
+_CD_TRACK_EXTS: frozenset[str] = frozenset({".bin", ".img", ".raw", ".iso", ".wav"})
 
 # Explicit arcade chip extensions & board-socket suffixes (e.g. .rom, .ic12, .7f, .p1, .q01)
 ARCADE_CHIP_EXPLICIT_EXTS: frozenset[str] = frozenset({
@@ -78,79 +97,305 @@ _CPS2_PROG_RE = re.compile(r"\.(?:0[3-9][a-z]?|10[a-z]?)$", re.IGNORECASE)
 _CPS2_QSOUND_RE = re.compile(r"\.(?:q0[1-9][a-z]?|m0[1-9][a-z]?)$", re.IGNORECASE)
 
 # ------------------------------------------------------------------------------
-# Curated FBNeo / MAME Shortname Prefix Families for CPS3, CPS2, CPS1, Neo Geo
+# Exact Fallback Shortname Sets (used only when CRC DB does not match AND DB
+# shortname lookup does not contain the stem — replaces unsafe `startswith`
+# prefixes like `"dino"` -> `dinorex` and `"sf2"` -> `sf2049`).
 # ------------------------------------------------------------------------------
-CPS3_PREFIXES: tuple[str, ...] = (
-    "cps3boot", "sfiii", "jojo", "redearth", "warzard",
-)
+CPS3_EXACT_SHORTNAMES: frozenset[str] = frozenset({
+    "cps3boot", "sfiii", "sfiiin", "sfiii2", "sfiii2n", "sfiii3", "sfiii3n", "sfiii3nr1", "sfiii3u",
+    "jojo", "jojon", "jojoba", "jojoban", "jojobanr1", "redearth", "redearthn", "warzard", "warzardr1",
+})
 
-CPS2_EXACT_OR_PREFIXES: tuple[str, ...] = (
-    "qsound", "ssf2", "xmcota", "msh", "nwarr", "vhunt", "vsav", "cybots",
-    "sfa", "sfz", "xmvsf", "mshvsf", "mvsc", "dstlk", "ringdest", "armwar",
-    "avsp", "ddtod", "ddsom", "ecofghtr", "gigawing", "mmatrix", "mpang",
-    "progear", "pzloop2", "spf2", "sgemf", "pfghtj", "csclub", "dimahoo",
-    "gmahou", "19xx", "1944", "batcir", "choko", "jyangoku", "hsf2",
-    "megaman2", "megamn2", "rockman2", "rmancp2", "puzzloop2",
-)
+CPS2_EXACT_SHORTNAMES: frozenset[str] = frozenset({
+    "qsound", "qsound_hle", "ssf2", "ssf2t", "ssf2tu", "ssf2xj", "hsf2", "hsf2a", "hsf2j",
+    "xmcota", "xmcotau", "msh", "mshu", "nwarr", "vhunt2", "vsav", "vsavu", "vsav2",
+    "cybots", "cybotsu", "sfa", "sfau", "sfa2", "sfa2u", "sfa3", "sfa3u", "sfz", "sfz2", "sfz3",
+    "xmvsf", "xmvsfu", "mshvsf", "mshvsfu", "mvsc", "mvscu", "dstlk", "ringdest", "armwar",
+    "avsp", "avspu", "ddtod", "ddtodu", "ddsom", "ddsomu", "ecofghtr", "gigawing", "mmatrix",
+    "mpang", "progear", "progearu", "pzloop2", "puzzloop2", "spf2t", "sgemf", "pfghtj",
+    "csclub", "dimahoo", "gmahou", "19xx", "1944", "batcir", "choko", "jyangoku",
+    "megaman2", "megamn2", "rockman2", "rmancp2",
+})
 
-CPS1_EXACT_OR_PREFIXES: tuple[str, ...] = (
-    "forgottn", "lostwrld", "ghouls", "daimakai", "strider", "dynwar",
-    "tenchi", "willow", "unsquad", "area88", "ffight", "1941", "mercs",
-    "senjo", "mtwins", "chikij", "msword", "cawing", "usnavy", "nemo",
-    "sf2", "3wonders", "wonder3", "kod", "captcomm", "knights", "varth",
-    "cworld2j", "qad", "qtono2", "wof", "dino", "cadillac", "punisher",
-    "slammast", "mbomber", "mbombrd", "pnickj", "pang3", "megaman",
-    "rockmanj", "ganbare", "pokonyan", "sfzch", "fcrash", "kodb",
-)
-# Prevent CPS2 `sfz`, `sfz2`, `sfz3` or `megaman2` from colliding with CPS1 `sfzch` / `megaman`:
-# Checked in strict order: CPS3 -> CPS2 -> CPS1 -> NeoGeo!
+CPS1_EXACT_SHORTNAMES: frozenset[str] = frozenset({
+    "forgottn", "lostwrld", "ghouls", "ghoulsu", "daimakai", "strider", "strideru", "dynwar",
+    "tenchi", "willow", "unsquad", "area88", "ffight", "ffightu", "1941", "mercs",
+    "senjo", "mtwins", "chikij", "msword", "mswordu", "cawing", "usnavy", "nemo",
+    "sf2", "sf2ce", "sf2ceua", "sf2ceub", "sf2ceuc", "sf2hf", "sf2hfu", "sf2t", "sf2ue", "sf2ua", "sf2ub",
+    "sf2j", "sf2rb", "sf2red", "sf2koryu", "sf2m1", "sf2m2", "sf2m3", "sf2m4", "sf2m5", "sf2m6", "sf2m7",
+    "3wonders", "wonder3", "kod", "kodu", "kodj", "kodb", "captcomm", "captcommu",
+    "knights", "knightsu", "varth", "varthu", "cworld2j", "qad", "qtono2",
+    "wof", "wofu", "wofj", "dino", "dinou", "dinoj", "cadillac", "punisher", "punisheru",
+    "slammast", "mbomber", "mbombrd", "pnickj", "pang3", "megaman", "rockmanj",
+    "ganbare", "pokonyan", "sfzch", "fcrash",
+})
 
-NEOGEO_PREFIXES: tuple[str, ...] = (
-    "neogeo", "mslug", "kof9", "kof2", "kf2k", "samsho", "samurai", "fatfur",
-    "rbff", "garou", "aof", "artoff", "lastblad", "lastbld", "shocktr",
-    "blazstar", "pulstar", "viewpoin", "windjamm", "turfmast", "twinspri",
-    "spinmast", "nam1975", "maglord", "cyberlip", "sengoku", "wh1", "wh2",
-    "whp", "svc", "matrim", "rotd", "nitd", "sonicwi2", "sonicwi3", "aerofig2",
-    "zedblade", "wakuwak7", "kabukikl", "Karnovr", "karnovr", "breakers",
-    "breakrev", "ninjamas", "ragnagrd", "overtop", "neodrift", "neobombe",
-    "neomrdo", "panicbom", "pbobblen", "pbobbl2n", "magicaldrop", "magdrop2",
-    "magdrop3", "moneyidp", "ghostlop", "tophuntr", "mutnat", "roboarmy",
-    "eightman", "burningf", "crsword", "thrashr", "alpham2", "aso2",
-    "androdun", "lresort", "preisle2", "s1945p", "zupapa", "bangbead",
-    "flipshot", "ganryu", "goalx3", "gowcaizr", "gururin", "janshin",
-    "joyjoy", "kotm", "leaguebo", "legendos", "puzzledp", "puzzldpr",
-    "savagere", "kizuna", "sdodgeb", "socbrawl", "ssideki", "stakes",
-    "strhoop", "superspy", "3countb", "2020bb", "fbfrenzy", "ridhero",
-)
+NEOGEO_EXACT_SHORTNAMES: frozenset[str] = frozenset({
+    "neogeo", "neocdz", "mslug", "mslug2", "mslug2t", "mslugx", "mslug3", "mslug3h", "mslug4", "mslug5",
+    "kof94", "kof95", "kof96", "kof97", "kof98", "kof99", "kof2000", "kof2001", "kof2002", "kof2003",
+    "samsho", "samsho2", "samsho3", "samsho4", "samsho5", "samsh5sp",
+    "fatfury1", "fatfury2", "fatfury3", "fatfursp", "rbff1", "rbff2", "rbffspec", "garou",
+    "aof", "aof2", "aof3", "lastblad", "lastbld2", "shocktro", "shocktr2",
+    "blazstar", "pulstar", "viewpoin", "wjammers", "windjamm", "turfmast", "twinspri",
+    "spinmast", "nam1975", "maglord", "cyberlip", "sengoku", "sengoku2", "sengoku3",
+    "wh1", "wh2", "wh2j", "whp", "svc", "matrim", "rotd", "nitd", "sonicwi2", "sonicwi3",
+    "zedblade", "wakuwak7", "kabukikl", "karnovr", "breakers", "breakrev", "ninjamas",
+    "ragnagrd", "overtop", "neodrift", "neobombe", "neomrdo", "panicbom", "pbobblen", "pbobbl2n",
+    "magdrop2", "magdrop3", "miexchng", "moneyidp", "ghostlop", "tophuntr", "mutnat", "roboarmy",
+    "eightman", "burningf", "crsword", "thrashr", "alpham2", "androdun", "lresort", "preisle2",
+    "s1945p", "zupapa", "bangbead", "flipshot", "ganryu", "goalx3", "gowcaizr", "gururin",
+    "janshin", "joyjoy", "kotm", "kotm2", "lbowling", "legendos", "puzzledp", "puzzldpr",
+    "savagere", "kizuna", "sdodgeb", "socbrawl", "ssideki", "ssideki2", "ssideki3", "ssideki4",
+    "stakwin", "stakwin2", "strhoop", "superspy", "3countb", "2020bb", "fbfrenzy", "ridhero",
+})
 
 MAX_SINGLE_ARCADE_CHIP_BYTES = 128 * 1024 * 1024  # 128 MiB ceiling per ROM chip
 
 
-def _matches_prefix_table(stem: str, prefixes: tuple[str, ...]) -> bool:
-    for prefix in prefixes:
-        if stem == prefix or stem.startswith(prefix):
-            return True
-    return False
+# ------------------------------------------------------------------------------
+# Bundled FBNeo CRC32 Index Loader & Matcher
+# ------------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class FbneoCrcIndex:
+    """In-memory index materialized from `src/data/fbneo_crc.json.gz`."""
+
+    subsystems: tuple[str, ...]
+    bios_crcs: frozenset[str]
+    sets: dict[str, tuple[int, frozenset[str], bool, str | None]]
+    crc_to_sets: dict[str, tuple[str, ...]]
+
+
+def _build_index_from_dict(raw: dict) -> FbneoCrcIndex:
+    subsystems = tuple(raw["subsystems"])
+    bios_crcs = frozenset(c.lower() for c in raw.get("bios_crcs", ()))
+    sets_parsed: dict[str, tuple[int, frozenset[str], bool, str | None]] = {}
+    rev_lists: dict[str, list[str]] = collections.defaultdict(list)
+
+    for shortname, entry in raw.get("sets", {}).items():
+        sub_code = int(entry[0])
+        crcs = frozenset(c.lower() for c in entry[1])
+        is_bios = bool(entry[2])
+        parent = str(entry[3]) if len(entry) >= 4 and entry[3] else None
+        sets_parsed[shortname] = (sub_code, crcs, is_bios, parent)
+        for c in crcs:
+            rev_lists[c].append(shortname)
+
+    crc_to_sets = {c: tuple(names) for c, names in rev_lists.items()}
+    return FbneoCrcIndex(
+        subsystems=subsystems,
+        bios_crcs=bios_crcs,
+        sets=sets_parsed,
+        crc_to_sets=crc_to_sets,
+    )
+
+
+@functools.lru_cache(maxsize=4)
+def load_fbneo_crc_db(db_path: Path | None = None) -> FbneoCrcIndex | None:
+    """Lazily load and cache the bundled FBNeo CRC32 index (returns `None` if unavailable)."""
+    target = db_path or DEFAULT_FBNEO_CRC_DB_PATH
+    if not target.is_file():
+        return None
+    try:
+        with gzip.open(target, "rb") as gz:
+            raw = json.loads(gz.read().decode("utf-8"))
+        return _build_index_from_dict(raw)
+    except Exception:
+        return None
+
+
+def match_fbneo_crc_db(
+    entries: tuple[ArchiveEntry, ...] | list[ArchiveEntry],
+    archive_stem: str = "",
+    *,
+    db: FbneoCrcIndex | None = None,
+) -> tuple[str, str, str] | None:
+    """
+    Match archive entries' CRC32 hashes against the bundled FBNeo romset database.
+
+    Requires `>= 1` non-BIOS game-chip CRC match for game romsets, or `>= 1` BIOS-chip
+    match when the archive contains exclusively shared BIOS chips (e.g. `neogeo.zip`).
+
+    Returns `(subsystem_id, canonical_shortname, reason)` or `None` if no match.
+    """
+    index = db if db is not None else load_fbneo_crc_db()
+    if index is None:
+        return None
+
+    candidate_files = [
+        e for e in entries
+        if not e.is_dir and e.suffix not in IGNORABLE_SIDECAR_EXTENSIONS
+    ]
+    if not candidate_files:
+        return None
+
+    archive_crcs: set[str] = set()
+    for e in candidate_files:
+        if e.crc32 is not None and e.crc32 != 0:
+            archive_crcs.add(f"{e.crc32 & 0xFFFFFFFF:08x}")
+
+    if not archive_crcs:
+        return None
+
+    stem_low = archive_stem.strip().lower()
+    game_crcs = archive_crcs - index.bios_crcs
+    bios_hit_crcs = archive_crcs & index.bios_crcs
+
+    # 1. Primary path: archive has >= 1 non-BIOS game-identifying chip CRC
+    if game_crcs:
+        candidate_names: set[str] = set()
+        for c in game_crcs:
+            for name in index.crc_to_sets.get(c, ()):
+                if not index.sets[name][2]:  # Exclude BIOS sets when game chips are present
+                    candidate_names.add(name)
+
+        if candidate_names:
+            # First pass: determine which candidate parent sets achieved 100% own-CRC coverage
+            # (used so merged archives containing parent + clones pick the parent rather than a clone).
+            full_own_parents: set[str] = set()
+            stats: dict[str, tuple[int, int, int, int, str | None]] = {}
+            for name in candidate_names:
+                sub_code, own_crcs, _is_bios, parent = index.sets[name]
+                own_hits = len(game_crcs & own_crcs)
+                if own_hits <= 0:
+                    continue
+                own_total = len(own_crcs)
+                full_own = 1 if own_hits == own_total else 0
+                if parent is None and full_own:
+                    full_own_parents.add(name)
+                if parent is not None and parent in index.sets:
+                    parent_crcs = index.sets[parent][1]
+                    combined_hits = len(game_crcs & (own_crcs | parent_crcs))
+                else:
+                    combined_hits = own_hits
+                stats[name] = (sub_code, own_hits, own_total, combined_hits, parent)
+
+            if stats:
+                best_name: str | None = None
+                best_key: tuple | None = None
+                total_archive_game_crcs = len(game_crcs)
+
+                for name, (_sub_code, own_hits, own_total, combined_hits, parent) in stats.items():
+                    full_own = 1 if own_hits == own_total else 0
+                    stem_exact = 1 if (stem_low == name) else 0
+                    is_parent = 1 if parent is None else 0
+                    subsumed_by_parent = (
+                        1 if (parent is not None and parent in full_own_parents and not stem_exact) else 0
+                    )
+                    archive_cov = round(combined_hits / total_archive_game_crcs, 6)
+                    own_recall = round(own_hits / own_total, 6)
+
+                    rank_key = (
+                        1 - subsumed_by_parent,
+                        full_own,
+                        archive_cov,
+                        combined_hits,
+                        own_recall,
+                        stem_exact,
+                        is_parent,
+                        own_hits,
+                        -len(name),
+                    )
+                    if best_key is None or rank_key > best_key:
+                        best_key = rank_key
+                        best_name = name
+
+                if best_name is not None:
+                    sub_code, own_hits, own_total, combined_hits, _parent = stats[best_name]
+                    # Guard single-file archives (e.g. a single raw console `.bin`) against accidental
+                    # 1-chip CRC32 collisions with large multi-chip arcade boards unless the romset
+                    # itself expects <= 2 signature chips (e.g. split 1-chip clone) or stem matches.
+                    if (
+                        len(candidate_files) == 1
+                        and (own_hits / own_total) < 0.5
+                        and stem_low != best_name
+                    ):
+                        best_name = None
+
+                if best_name is not None:
+                    sub_code, own_hits, own_total, combined_hits, _parent = stats[best_name]
+                    subsystem = index.subsystems[sub_code]
+                    reason = (
+                        f"Matched FBNeo CRC32 DB romset `{best_name}` -> {subsystem} "
+                        f"({combined_hits}/{total_archive_game_crcs} game chips matched, "
+                        f"{own_hits}/{own_total} signature CRCs)"
+                    )
+                    return subsystem, best_name, reason
+
+    # 2. BIOS archive path: archive contains BIOS chips and zero game-identifying DB matches
+    if bios_hit_crcs:
+        bios_candidates: set[str] = set()
+        for c in bios_hit_crcs:
+            for name in index.crc_to_sets.get(c, ()):
+                if index.sets[name][2]:
+                    bios_candidates.add(name)
+
+        # Only treat as a BIOS archive when the archive is predominantly BIOS chips
+        # (not an unlisted homebrew game that merely bundles 1 shared PAL/BIOS chip).
+        if bios_candidates and (len(bios_hit_crcs) / len(archive_crcs) >= 0.5):
+            best_bios: str | None = None
+            best_bios_key: tuple | None = None
+            best_hits = 0
+            best_total = 0
+
+            for name in bios_candidates:
+                _sub_code, own_crcs, _is_bios, _parent = index.sets[name]
+                hits = len(bios_hit_crcs & own_crcs)
+                if hits <= 0:
+                    continue
+                stem_exact = 1 if (stem_low == name) else 0
+                rank_key = (
+                    round(hits / len(bios_hit_crcs), 6),
+                    hits,
+                    round(hits / len(own_crcs), 6),
+                    stem_exact,
+                    -len(name),
+                )
+                if best_bios_key is None or rank_key > best_bios_key:
+                    best_bios_key = rank_key
+                    best_bios = name
+                    best_hits = hits
+                    best_total = len(own_crcs)
+
+            if best_bios is not None:
+                sub_code = index.sets[best_bios][0]
+                subsystem = index.subsystems[sub_code]
+                reason = (
+                    f"Matched FBNeo CRC32 DB BIOS set `{best_bios}` -> {subsystem} "
+                    f"({best_hits}/{best_total} BIOS chips matched)"
+                )
+                return subsystem, best_bios, reason
+
+    return None
+
+
+def _has_multitrack_cd_pattern(candidate_chips: list[ArchiveEntry]) -> str | None:
+    """Return offending filename if entries resemble a cue-less multi-track CD dump (`Track 01.bin`)."""
+    for entry in candidate_chips:
+        if entry.suffix in _CD_TRACK_EXTS and _CD_TRACK_FILENAME_RE.search(entry.filename):
+            return entry.filename
+    return None
 
 
 def _match_shortname(archive_stem: str) -> str | None:
-    """Match normalized archive stem against known CPS3 / CPS2 / CPS1 / NeoGeo shortnames."""
+    """Match normalized archive stem against exact FBNeo DB / fallback shortname sets (no unsafe prefixes)."""
     stem = archive_stem.strip().lower()
     if not stem or " " in stem:
-        # Full human-readable titles ("Street Fighter II (USA)") rely on chip heuristics
+        # Full human-readable titles ("Street Fighter II (USA)") rely on CRC DB / chip heuristics
         return None
 
-    # Special CPS1 exception before CPS2 `sfz*` check: `sfzch` is CPS1 Street Fighter Zero CPS Changer
-    if stem.startswith("sfzch"):
-        return "cps1"
+    # 1. Exact lookup in the bundled 8,800+ FBNeo DB (eliminates prefix collisions like `dinorex` -> `fbneo`)
+    db = load_fbneo_crc_db()
+    if db is not None and stem in db.sets:
+        return db.subsystems[db.sets[stem][0]]
 
-    if _matches_prefix_table(stem, CPS3_PREFIXES):
+    # 2. Exact curated fallback sets (when DB is absent or for unlisted clone stems)
+    if stem in CPS3_EXACT_SHORTNAMES:
         return "cps3"
-    if _matches_prefix_table(stem, CPS2_EXACT_OR_PREFIXES):
+    if stem in CPS2_EXACT_SHORTNAMES:
         return "cps2"
-    if _matches_prefix_table(stem, CPS1_EXACT_OR_PREFIXES):
+    if stem in CPS1_EXACT_SHORTNAMES:
         return "cps1"
-    if _matches_prefix_table(stem, NEOGEO_PREFIXES):
+    if stem in NEOGEO_EXACT_SHORTNAMES:
         return "neogeo"
     return None
 
@@ -205,16 +450,16 @@ def _detect_subplatform_by_chips(chip_entries: list[ArchiveEntry]) -> tuple[str 
 def classify_arcade_archive(
     archive_stem: str,
     entries: tuple[ArchiveEntry, ...] | list[ArchiveEntry],
-) -> tuple[bool, str | None, DetectionMethod | None, str]:
+) -> tuple[bool, str | None, str | None, DetectionMethod | None, str]:
     """
     Determine whether an archive is an Arcade ROM set and classify its sub-platform.
 
-    Returns `(is_arcade, system_id, detection_method, reason)`.
-    If `is_arcade` is False, returns `(False, None, None, reason)`.
+    Returns `(is_arcade, system_id, canonical_arcade_name, detection_method, reason)`.
+    If `is_arcade` is False, returns `(False, None, None, None, reason)`.
     """
     files = [e for e in entries if not e.is_dir]
     if not files:
-        return False, None, None, "Archive contains no files"
+        return False, None, None, None, "Archive contains no files"
 
     # Gate 1: Any unambiguous console/disc/non-ROM extension immediately disqualifies Arcade
     for entry in files:
@@ -223,19 +468,45 @@ def classify_arcade_archive(
                 False,
                 None,
                 None,
+                None,
                 f"Contains console/non-arcade file '{entry.filename}' ({entry.suffix})",
             )
 
     # Filter out harmless sidecar text/readme files
     candidate_chips = [e for e in files if e.suffix not in IGNORABLE_SIDECAR_EXTENSIONS]
     if not candidate_chips:
-        return False, None, None, "Archive contains only sidecar text/image files"
+        return False, None, None, None, "Archive contains only sidecar text/image files"
 
-    # Gate 2: Directory depth check (MAME/FBNeo sets are flat or max 1 clone subfolder deep)
+    # Gate 1b: Disqualify cue-less multi-track CD dumps (`Track 01.bin`, `Track 02.bin`, ...)
+    cd_track_hit = _has_multitrack_cd_pattern(candidate_chips)
+    if cd_track_hit is not None:
+        return (
+            False,
+            None,
+            None,
+            None,
+            f"Contains multi-track CD-ROM pattern ('{cd_track_hit}'), not an arcade chip set",
+        )
+
+    # Gate 2: Directory depth check (MAME/FBNeo sets are flat or max 1 clone/wrapper subfolder deep)
     max_depth = max(e.path.count("/") for e in candidate_chips)
     if max_depth > 1:
-        return False, None, None, f"Internal directory depth ({max_depth}) exceeds arcade set layout"
+        return False, None, None, None, f"Internal directory depth ({max_depth}) exceeds arcade set layout"
 
+    # Primary Tier (Tier 2): Zero-extraction FBNeo chip CRC32 DB lookup
+    if not any(e.size > MAX_SINGLE_ARCADE_CHIP_BYTES for e in candidate_chips):
+        crc_hit = match_fbneo_crc_db(candidate_chips, archive_stem=archive_stem)
+        if crc_hit is not None:
+            crc_sys, canon_name, crc_reason = crc_hit
+            return (
+                True,
+                crc_sys,
+                canon_name,
+                DetectionMethod.ARCADE_CRC_DB,
+                crc_reason,
+            )
+
+    # Fallback Heuristic Tier (unlisted romhacks / homebrew):
     # Gate 3: Protect single-file `.bin` console ROMs (e.g. Sega Genesis or raw single-track CD)
     shortname_hit = _match_shortname(archive_stem)
     if len(candidate_chips) == 1:
@@ -243,6 +514,7 @@ def classify_arcade_archive(
         if shortname_hit is None or only.size > 16 * 1024 * 1024:
             return (
                 False,
+                None,
                 None,
                 None,
                 f"Single-file archive ('{only.filename}') treated as console/raw image, not multi-chip arcade",
@@ -256,15 +528,17 @@ def classify_arcade_archive(
             False,
             None,
             None,
+            None,
             f"Chip heuristic ratio too low ({chip_matches}/{len(candidate_chips)} matched)",
         )
 
-    # Confirmed Arcade Set! Determine exact Cocoon FE target (`cps1`, `cps2`, `cps3`, `neogeo`, `fbneo`)
+    # Confirmed Arcade Set via heuristic! Determine Cocoon FE target (`cps1`, `cps2`, `cps3`, `neogeo`, `fbneo`)
     chip_sys, chip_reason = _detect_subplatform_by_chips(candidate_chips)
     if chip_sys is not None:
         return (
             True,
             chip_sys,
+            None,
             DetectionMethod.ARCADE_CHIP_HEURISTIC,
             f"{chip_reason} ({len(candidate_chips)} ROM chips)",
         )
@@ -273,6 +547,7 @@ def classify_arcade_archive(
         return (
             True,
             shortname_hit,
+            None,
             DetectionMethod.ARCADE_SHORTNAME,
             f"Matched FBNeo/MAME shortname '{archive_stem.lower()}' -> {shortname_hit} ({len(candidate_chips)} ROM chips)",
         )
@@ -280,6 +555,7 @@ def classify_arcade_archive(
     return (
         True,
         "fbneo",
+        None,
         DetectionMethod.ARCADE_CHIP_HEURISTIC,
         f"Matched multi-chip Arcade ROM pattern ({chip_matches}/{len(candidate_chips)} chips) -> fbneo",
     )

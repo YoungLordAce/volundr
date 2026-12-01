@@ -324,6 +324,7 @@ def _inspect_single_target(
                 confidence="high",
                 reason=arc_info.reason,
                 primary_file=target,
+                canonical_stem=arc_info.canonical_arcade_name,
             )
             return arc_info, [(arcade_res, True, target.suffix.lower())]
 
