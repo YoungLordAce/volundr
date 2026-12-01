@@ -19,12 +19,15 @@ from src.config_loader import (
     save_basic_settings,
 )
 from src.gui.updater import (
+    UpdateApplyResult,
+    apply_release_zip_to_directory,
     check_for_updates,
     clear_update_cache,
     is_newer_version,
     parse_releases_atom_xml,
     parse_semver,
     perform_git_update,
+    perform_update,
 )
 from src.models import PostProcessAction, RoutingOutcome
 from src.runner import _stdout_is_tty, has_module, run_streaming
@@ -103,6 +106,52 @@ class GuiAndSettingsTests(unittest.TestCase):
             res = perform_git_update(root)
             self.assertFalse(res.success)
             self.assertIn(".git", res.message)
+
+            # Verify no-Git ZIP release overlay updates code while protecting user data & rejecting Zip-Slip
+            import zipfile
+
+            install_dir = root / "zip_install"
+            (install_dir / "src").mkdir(parents=True)
+            (install_dir / "tools" / "3ds").mkdir(parents=True)
+            (install_dir / "drop").mkdir(parents=True)
+            (install_dir / "src" / "__init__.py").write_text('__version__ = "0.4.1"\n', encoding="utf-8")
+            (install_dir / "config.toml").write_text("my_personal_config = true\n", encoding="utf-8")
+            (install_dir / "tools" / "3ds" / "aes_keys.txt").write_text("KEEP_KEYS\n", encoding="utf-8")
+            (install_dir / "drop" / "my_rom.zip").write_bytes(b"KEEP_ROM")
+            (install_dir / "Volundr.lnk").write_bytes(b"KEEP_LNK")
+
+            rel_zip = root / "volundr-v0.4.2.zip"
+            with zipfile.ZipFile(rel_zip, "w") as zf:
+                zf.writestr("volundr-0.4.2/src/__init__.py", '__version__ = "0.4.2"\n')
+                zf.writestr("volundr-0.4.2/src/new_helper.py", "OK = True\n")
+                # Even if a ZIP contained protected paths, updater must NEVER overwrite them
+                zf.writestr("volundr-0.4.2/config.toml", "OVERWRITTEN")
+                zf.writestr("volundr-0.4.2/tools/3ds/aes_keys.txt", "OVERWRITTEN")
+                zf.writestr("volundr-0.4.2/drop/my_rom.zip", "OVERWRITTEN")
+                zf.writestr("volundr-0.4.2/Volundr.lnk", "OVERWRITTEN")
+
+            updated_n = apply_release_zip_to_directory(rel_zip, install_dir)
+            self.assertEqual(updated_n, 2)
+            self.assertIn("0.4.2", (install_dir / "src" / "__init__.py").read_text(encoding="utf-8"))
+            self.assertTrue((install_dir / "src" / "new_helper.py").is_file())
+            self.assertEqual((install_dir / "config.toml").read_text(encoding="utf-8"), "my_personal_config = true\n")
+            self.assertEqual((install_dir / "tools" / "3ds" / "aes_keys.txt").read_text(encoding="utf-8"), "KEEP_KEYS\n")
+            self.assertEqual((install_dir / "drop" / "my_rom.zip").read_bytes(), b"KEEP_ROM")
+            self.assertEqual((install_dir / "Volundr.lnk").read_bytes(), b"KEEP_LNK")
+
+            # Zip-Slip archive must be rejected cleanly
+            bad_zip = root / "evil.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("volundr-0.4.2/../../escape.txt", "nope")
+            with self.assertRaises(RuntimeError):
+                apply_release_zip_to_directory(bad_zip, install_dir)
+
+            # perform_update() without `.git` dispatches to perform_zip_update()
+            fake_ok = UpdateApplyResult(success=True, message="zip ok", needs_restart=True)
+            with patch("src.gui.updater.perform_zip_update", return_value=fake_ok) as mock_zip_upd:
+                disp = perform_update(install_dir, target_version="0.4.2")
+            self.assertTrue(disp.success)
+            mock_zip_upd.assert_called_once_with(install_dir, target_version="0.4.2")
 
             # Verify GitHub Atom feed parsing & automatic HTTP 403 rate-limit fallback
             sample_atom = """<?xml version="1.0" encoding="UTF-8"?>

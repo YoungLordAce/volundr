@@ -1,27 +1,49 @@
-"""GitHub release update checker and safe one-click `git pull` updater for Völundr."""
+"""GitHub release update checker and safe one-click updater (`git pull` or Release ZIP) for Völundr."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
-import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 
 from src import __version__
+from src.runner import run_capture
 
 GITHUB_REPO = "YoungLordAce/volundr"
 RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_ATOM_URL = f"https://github.com/{GITHUB_REPO}/releases.atom"
 RELEASES_WEB_URL = f"https://github.com/{GITHUB_REPO}/releases"
+RELEASE_ZIP_URL_TEMPLATE = f"https://github.com/{GITHUB_REPO}/archive/refs/tags/v{{version}}.zip"
 USER_AGENT = f"Volundr/{__version__} (+https://github.com/{GITHUB_REPO})"
+
+# Top-level user directories & files that ZIP-based in-place updates must NEVER overwrite or delete
+_ZIP_PROTECTED_TOP_DIRS: frozenset[str] = frozenset({
+    ".git",
+    ".venv",
+    ".staging",
+    ".agents",
+    "__pycache__",
+    "drop",
+    "processed",
+    "quarantine",
+    "tools",
+})
+_ZIP_PROTECTED_TOP_FILES: frozenset[str] = frozenset({
+    "config.toml",
+    "config.docker.toml",
+    "agents.md",
+    "volundr_startup_error.log",
+})
 
 _CACHE_TTL_SECONDS = 300.0
 _cached_etag: str | None = None
@@ -256,6 +278,23 @@ def check_for_updates(
     return result
 
 
+def _refresh_python_dependencies(project_root: Path) -> str | None:
+    """Refresh core & GUI Python dependencies into the active interpreter; returns error string or None."""
+    for req_name in ("requirements.txt", "requirements-gui.txt"):
+        req_path = project_root / req_name
+        if not req_path.is_file():
+            continue
+        pip_proc = run_capture(
+            [sys.executable, "-m", "pip", "install", "-q", "-r", str(req_path)],
+            cwd=project_root,
+            timeout=180.0,
+        )
+        if pip_proc.returncode != 0:
+            err = ((pip_proc.stderr or pip_proc.stdout or "") if isinstance(pip_proc.stderr, str) else "").strip()
+            return f"Code updated, but `pip install -r {req_name}` failed:\n{err}"
+    return None
+
+
 def perform_git_update(project_root: Path) -> UpdateApplyResult:
     """
     Safely fast-forward a Git clone (`git pull --ff-only`) and refresh Python dependencies.
@@ -279,19 +318,18 @@ def perform_git_update(project_root: Path) -> UpdateApplyResult:
             ),
         )
 
-    status_proc = subprocess.run(
+    status_proc = run_capture(
         [git_bin, "status", "--porcelain", "--untracked-files=no"],
-        cwd=str(project_root),
-        capture_output=True,
-        text=True,
-        check=False,
+        cwd=project_root,
+        timeout=30.0,
     )
     if status_proc.returncode != 0:
+        err = (status_proc.stderr or status_proc.stdout or "").strip()
         return UpdateApplyResult(
             success=False,
-            message=f"`git status` failed: {(status_proc.stderr or status_proc.stdout).strip()}",
+            message=f"`git status` failed: {err}",
         )
-    if status_proc.stdout.strip():
+    if (status_proc.stdout or "").strip():
         return UpdateApplyResult(
             success=False,
             message=(
@@ -300,15 +338,13 @@ def perform_git_update(project_root: Path) -> UpdateApplyResult:
             ),
         )
 
-    pull_proc = subprocess.run(
+    pull_proc = run_capture(
         [git_bin, "pull", "--ff-only"],
-        cwd=str(project_root),
-        capture_output=True,
-        text=True,
-        check=False,
+        cwd=project_root,
+        timeout=120.0,
     )
     if pull_proc.returncode != 0:
-        err = (pull_proc.stderr or pull_proc.stdout).strip()
+        err = (pull_proc.stderr or pull_proc.stdout or "").strip()
         return UpdateApplyResult(
             success=False,
             message=f"`git pull --ff-only` failed:\n{err}",
@@ -322,28 +358,145 @@ def perform_git_update(project_root: Path) -> UpdateApplyResult:
             needs_restart=False,
         )
 
-    # Refresh Python dependencies silently into the active interpreter
-    for req_name in ("requirements.txt", "requirements-gui.txt"):
-        req_path = project_root / req_name
-        if not req_path.is_file():
-            continue
-        pip_proc = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "-q", "-r", str(req_path)],
-            cwd=str(project_root),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if pip_proc.returncode != 0:
-            err = (pip_proc.stderr or pip_proc.stdout).strip()
-            return UpdateApplyResult(
-                success=False,
-                message=f"Code updated, but `pip install -r {req_name}` failed:\n{err}",
-                needs_restart=True,
-            )
+    pip_err = _refresh_python_dependencies(project_root)
+    if pip_err is not None:
+        return UpdateApplyResult(success=False, message=pip_err, needs_restart=True)
 
     return UpdateApplyResult(
         success=True,
         message=f"Update applied cleanly!\n\n{pull_out}\n\nRestart Völundr to load the new version.",
         needs_restart=True,
     )
+
+
+def apply_release_zip_to_directory(zip_path: Path, project_root: Path) -> int:
+    """
+    Safely overlay a GitHub release source `.zip` onto `project_root` while strictly
+    preserving user config, `.venv/`, `tools/`, console keys, ROM folders, and `.lnk` shortcuts.
+
+    Returns the number of files written.
+    """
+    root_resolved = project_root.resolve()
+    updated_files = 0
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = [info for info in zf.infolist() if not info.is_dir()]
+        if not infos:
+            raise RuntimeError("Downloaded release archive is empty.")
+
+        # Detect single common GitHub top-level wrapper folder (e.g. `volundr-0.4.2/`)
+        first_parts: set[str] = set()
+        for info in infos:
+            norm = info.filename.replace("\\", "/").lstrip("/")
+            parts = [p for p in PurePosixPath(norm).parts if p not in ("", ".")]
+            if not parts or ".." in parts or ":" in parts[0]:
+                raise RuntimeError(f"Unsafe path detected inside release archive: {info.filename}")
+            first_parts.add(parts[0])
+
+        strip_prefix = len(first_parts) == 1
+
+        for info in infos:
+            norm = info.filename.replace("\\", "/").lstrip("/")
+            parts = [p for p in PurePosixPath(norm).parts if p not in ("", ".")]
+            rel_parts = parts[1:] if strip_prefix else parts
+            if not rel_parts:
+                continue
+
+            top_low = rel_parts[0].lower()
+            if top_low in _ZIP_PROTECTED_TOP_DIRS:
+                continue
+            if len(rel_parts) == 1 and (
+                top_low in _ZIP_PROTECTED_TOP_FILES or top_low.endswith(".lnk")
+            ):
+                continue
+
+            dest = (root_resolved / Path(*rel_parts)).resolve()
+            if not dest.is_relative_to(root_resolved):
+                raise RuntimeError(f"Unsafe target path outside install folder: {info.filename}")
+
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp_dest = dest.with_name(f".{dest.name}.volundr_upd.tmp")
+            try:
+                with zf.open(info, "r") as src_fh, tmp_dest.open("wb") as out_fh:
+                    shutil.copyfileobj(src_fh, out_fh, length=1024 * 1024)
+                os.replace(tmp_dest, dest)
+            finally:
+                if tmp_dest.exists():
+                    tmp_dest.unlink(missing_ok=True)
+            updated_files += 1
+
+    return updated_files
+
+
+def perform_zip_update(
+    project_root: Path,
+    target_version: str | None = None,
+    *,
+    timeout: float = 60.0,
+) -> UpdateApplyResult:
+    """
+    Download the latest official GitHub release source `.zip` and update `project_root`
+    in place without requiring Git (preserving `config.toml`, `.venv/`, `tools/`, and ROM folders).
+    """
+    ver = (target_version or "").strip().lstrip("vV")
+    if not ver:
+        chk = check_for_updates(bypass_cache=True)
+        if chk.error:
+            return UpdateApplyResult(
+                success=False,
+                message=f"Could not determine latest release version: {chk.error}",
+            )
+        ver = chk.latest_version.strip().lstrip("vV")
+
+    if not ver or not re.match(r"^\d+\.\d+(?:\.\d+)?(?:[-+.\w]+)?$", ver):
+        return UpdateApplyResult(
+            success=False,
+            message=f"Invalid release version tag `{ver}`.",
+        )
+
+    zip_url = RELEASE_ZIP_URL_TEMPLATE.format(version=ver)
+    req = urllib.request.Request(zip_url, headers={"User-Agent": USER_AGENT})
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="volundr_upd_") as tmp:
+            zip_path = Path(tmp) / f"volundr-v{ver}.zip"
+            with urllib.request.urlopen(req, timeout=timeout) as resp, zip_path.open("wb") as out_fh:
+                shutil.copyfileobj(resp, out_fh, length=1024 * 1024)
+            updated_count = apply_release_zip_to_directory(zip_path, project_root)
+    except urllib.error.HTTPError as exc:
+        return UpdateApplyResult(
+            success=False,
+            message=(
+                f"Failed downloading v{ver} release archive from GitHub (HTTP {exc.code}).\n"
+                f"You can download it manually from {RELEASES_WEB_URL}."
+            ),
+        )
+    except Exception as exc:
+        return UpdateApplyResult(
+            success=False,
+            message=f"ZIP update to v{ver} failed:\n{exc}",
+        )
+
+    pip_err = _refresh_python_dependencies(project_root)
+    if pip_err is not None:
+        return UpdateApplyResult(success=False, message=pip_err, needs_restart=True)
+
+    return UpdateApplyResult(
+        success=True,
+        message=(
+            f"Updated to v{ver} via GitHub Release ZIP ({updated_count} files updated)!\n\n"
+            "Your config.toml, .venv, tools/, console keys, and drop/processed folders were preserved.\n\n"
+            "Restart Völundr to load the new version."
+        ),
+        needs_restart=True,
+    )
+
+
+def perform_update(project_root: Path, target_version: str | None = None) -> UpdateApplyResult:
+    """
+    Update Völundr in one click: uses `git pull --ff-only` when installed via Git with `git`
+    on PATH, otherwise downloads and safely overlays the official GitHub Release `.zip`.
+    """
+    if shutil.which("git") and (project_root / ".git").exists():
+        return perform_git_update(project_root)
+    return perform_zip_update(project_root, target_version=target_version)

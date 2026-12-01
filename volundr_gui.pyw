@@ -10,11 +10,35 @@ a local `.venv` exists, automatically delegates to `.venv`'s `pythonw.exe`.
 from __future__ import annotations
 
 from pathlib import Path
+import ctypes
 import os
 import subprocess
 import sys
+import traceback
 
 ROOT = Path(__file__).resolve().parent
+
+
+def _show_startup_error_popup(exc: BaseException, log_path: Path) -> None:
+    """Display a native Windows error dialog so windowless `pythonw.exe` never fails silently."""
+    if sys.platform != "win32":
+        return
+    detail = f"{type(exc).__name__}: {exc}"
+    extra = ""
+    low = detail.lower()
+    if "dll load failed" in low or "pyside6" in low or "shiboken" in low:
+        extra = (
+            "\n\nTip: On a fresh Windows PC, PySide6 requires the Microsoft Visual C++ "
+            "Redistributable (x64): https://aka.ms/vs/17/release/vc_redist.x64.exe"
+        )
+    msg = (
+        f"Völundr failed to start:\n\n{detail}{extra}\n\n"
+        f"Full details were saved to:\n{log_path}"
+    )
+    try:
+        ctypes.windll.user32.MessageBoxW(None, msg, "Völundr — Startup Error", 0x10)
+    except Exception:
+        pass
 
 
 def _reexec_in_venv_if_needed() -> bool:
@@ -48,9 +72,18 @@ def main() -> int:
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
 
-    import main as cli_main
+    try:
+        import main as cli_main
 
-    return cli_main.main(["gui", *sys.argv[1:]])
+        return cli_main.main(["gui", *sys.argv[1:]])
+    except Exception as exc:
+        log_path = ROOT / "volundr_startup_error.log"
+        try:
+            log_path.write_text(traceback.format_exc(), encoding="utf-8")
+        except OSError:
+            pass
+        _show_startup_error_popup(exc, log_path)
+        return 1
 
 
 if __name__ == "__main__":

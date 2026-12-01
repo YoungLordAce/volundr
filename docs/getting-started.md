@@ -4,12 +4,11 @@
 
 Requires **Python 3.11+**.
 
-### Windows
-1. **Clone the repository:**
-   ```powershell
-   git clone https://github.com/YoungLordAce/volundr.git
-   ```
-2. **Double-click `Start Volundr.bat`** inside the `volundr` folder.
+### Windows (No Git Required)
+1. **Download Völundr:**
+   - **No Git:** Download **Source code (zip)** from the [latest GitHub Release](https://github.com/YoungLordAce/volundr/releases/latest) and extract the folder *(Right-click `.zip` → Extract All...)*.
+   - **With Git:** `git clone https://github.com/YoungLordAce/volundr.git`
+2. **Double-click `Start Volundr.bat`** inside the extracted folder.
    - Automatically creates `.venv`, installs all Python & GUI dependencies on first run, and creates a branded **`Volundr.lnk`** shortcut (with Völundr's shield icon and zero CMD flash).
    - Launches Völundr's built-in **Setup Wizard** to choose your ROM library folder, install external CLI tools, import optional console keys, and optionally create **Desktop & Start Menu** shortcuts.
 3. Click **Auto Forge** (or **Forge Now**) and drop ROMs into `./drop`!

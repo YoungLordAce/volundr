@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 import threading
 
 from PySide6.QtCore import QObject, QUrl, Signal
@@ -31,7 +32,7 @@ from src.gui.updater import (
     UpdateApplyResult,
     UpdateCheckResult,
     check_for_updates,
-    perform_git_update,
+    perform_update,
 )
 from src.models import PipelineConfig
 
@@ -247,6 +248,7 @@ class UpdateDialog(QDialog):
         super().__init__(parent)
         self.project_root = project_root
         self._release_url = "https://github.com/YoungLordAce/volundr/releases"
+        self._latest_version: str | None = None
         self._signals = _UpdateSignals(self)
         self._signals.check_done.connect(self._on_check_done)
         self._signals.apply_done.connect(self._on_apply_done)
@@ -317,6 +319,7 @@ class UpdateDialog(QDialog):
 
     def _on_check_done(self, res: UpdateCheckResult) -> None:
         self._release_url = res.release_url
+        self._latest_version = res.latest_version or None
         if res.error:
             self._lbl_status.setText(f"Update check failed: {res.error}")
             self._notes_view.setPlainText(
@@ -386,10 +389,17 @@ class UpdateDialog(QDialog):
 
     def _start_apply_update(self) -> None:
         self._btn_update.setEnabled(False)
-        self._lbl_status.setText("Updating via `git pull --ff-only` and refreshing dependencies...")
+        use_git = bool(shutil.which("git") and (self.project_root / ".git").exists())
+        if use_git:
+            self._lbl_status.setText("Updating via `git pull --ff-only` and refreshing dependencies...")
+        else:
+            ver_txt = f"v{self._latest_version}" if self._latest_version else "the latest release"
+            self._lbl_status.setText(f"Downloading {ver_txt} from GitHub and refreshing dependencies...")
+
+        target_ver = self._latest_version
 
         def _worker() -> None:
-            res = perform_git_update(self.project_root)
+            res = perform_update(self.project_root, target_version=target_ver)
             self._signals.apply_done.emit(res)
 
         threading.Thread(target=_worker, name="volundr-update-apply", daemon=True).start()

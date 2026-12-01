@@ -43,13 +43,11 @@ Völundr identifies consoles via binary headers, converts games to their optimal
 
 Requires **Python 3.11+** ([python.org](https://www.python.org/downloads/) — on Windows you can also run `winget install -e --id Python.Python.3.13`).
 
-### Windows (Easiest — Double-Click Launcher)
-1. **Download or clone Völundr:**
-   ```powershell
-   git clone https://github.com/YoungLordAce/volundr.git
-   ```
-   *(Cloning with Git lets you use the built-in one-click **Check for Updates** button later.)*
-2. **Double-click `Start Volundr.bat`** inside the `volundr` folder.
+### Windows (Easiest — No Git Required)
+1. **Download Völundr:**
+   - **No Git:** Download **Source code (zip)** from the [latest GitHub Release](https://github.com/YoungLordAce/volundr/releases/latest) and extract the folder *(Right-click `.zip` → Extract All...)*.
+   - **With Git:** `git clone https://github.com/YoungLordAce/volundr.git`
+2. **Double-click `Start Volundr.bat`** inside the extracted folder.
    - On first launch, it automatically sets up `.venv`, installs all Python + GUI dependencies, and creates a branded **`Volundr.lnk`** shortcut (with Völundr's shield icon and zero CMD flash).
    - The **Setup Wizard** opens automatically to pick your ROM library folder, download the official external CLI tools for the consoles you want, import optional console keys, and optionally add **Desktop & Start Menu** shortcuts *(also available anytime via **Settings → Create Desktop Shortcut**)*.
 3. Click **Auto Forge** (or **Forge Now**) and drop ROMs into `./drop`!
@@ -81,7 +79,7 @@ The Setup Wizard downloads free upstream CLI tools (`7z`, `chdman`, `PSXPackager
 
 ## Updating
 
-- **In the Desktop App:** Go to **Settings → Check for Updates** (or click the **Update Available** banner) and hit **Update** — Völundr safely pulls the latest release, refreshes dependencies, and restarts while leaving your `config.toml`, `tools/`, and keys untouched.
+- **In the Desktop App (Git or ZIP installs):** Go to **Settings → Check for Updates** (or click the **Update Available** banner) and hit **Update** — Völundr updates via `git pull --ff-only` if cloned with Git, or automatically downloads and overlays the official GitHub Release `.zip` if installed without Git, refreshes dependencies, and restarts while leaving your `config.toml`, `.venv/`, `tools/`, keys, and ROM folders completely untouched.
 - **From the CLI:** Run `git pull` inside your `volundr` folder.
 
 ---

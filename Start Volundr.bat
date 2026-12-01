@@ -3,6 +3,16 @@ setlocal EnableExtensions
 title Volundr - Launcher
 cd /d "%~dp0"
 
+if not exist "%~dp0requirements.txt" (
+    echo [ERROR] Missing Volundr project files ^(requirements.txt not found^).
+    echo.
+    echo If you opened this from inside a .zip file, please extract the entire
+    echo folder first ^(Right-click .zip -^> Extract All...^) and then run Start Volundr.bat.
+    echo.
+    pause
+    exit /b 1
+)
+
 set "VENV_DIR=%~dp0.venv"
 set "VENV_PY=%VENV_DIR%\Scripts\python.exe"
 set "VENV_PYW=%VENV_DIR%\Scripts\pythonw.exe"
@@ -91,6 +101,16 @@ if errorlevel 1 (
     "%VENV_PY%" -m pip install -r "%~dp0requirements-gui.txt"
     if errorlevel 1 (
         echo [ERROR] Failed to install requirements-gui.txt.
+        pause
+        exit /b 1
+    )
+    "%VENV_PY%" -c "import PySide6"
+    if errorlevel 1 (
+        echo.
+        echo [ERROR] PySide6 is installed but could not load.
+        echo On a fresh Windows PC, install the Microsoft Visual C++ Redistributable ^(x64^):
+        echo   https://aka.ms/vs/17/release/vc_redist.x64.exe
+        echo.
         pause
         exit /b 1
     )

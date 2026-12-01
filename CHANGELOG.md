@@ -3,16 +3,18 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
-## [Unreleased]
+## [0.4.2] - 2026-12-01
 
 ### Added
+- **No-Git One-Click In-App Updates (`src/gui/updater.py`):** **Settings → Check for Updates → Update** now works for **both** Git clones (`git pull --ff-only`) and GitHub Release `.zip` installs (no Git required), safely downloading and overlaying the official release archive while strictly protecting `config.toml`, `.venv/`, `tools/`, console keys, ROM folders, and `.lnk` shortcuts.
 - **Branded Windows Shortcuts (`docs/assets/volundr.ico` & `src/shortcuts.py`):** Added a multi-resolution Windows icon (`16`–`256` px) and automatic branded `Volundr.lnk` shortcut creation (on first run of `Start Volundr.bat`, via a Desktop & Start Menu checkbox in Setup Wizard Step 4, and via **Settings → Create Desktop Shortcut**) for zero-CMD-flash launching with Völundr's shield icon.
+- **Windows Launcher Crash & Guardrail Reporting (`volundr_gui.pyw` & `Start Volundr.bat`):** Added a native Windows error popup + `volundr_startup_error.log` so windowless `pythonw.exe` launches never fail silently, plus an un-extracted `.zip` guard and post-install `PySide6` load verification (with Visual C++ Redistributable hint) in `Start Volundr.bat`.
 
 ### Changed
 - **Forged Status & Color-Coded Event Log:** Updated GUI status badges, desktop notifications, CLI output, and Live Event Log messages from `ROUTED` / `Routed` to **`FORGED`** / **`Forged`**, color-coded Live Event Log lines (**blue** for `ℹ Tip:`, **amber** for `⚠ Action Needed` / `Quarantined`, **green** for `✔ Forged` / `🔑 Installed`, **red** for `✖ ERROR`), and added a helpful Vita3K install tip for updates/DLC routed to `psvita/_updates_dlc/`.
 
 ### Fixed
-- **Encrypted 3DS Base Game `.cia` Conversion with `aes_keys.txt` & Accurate Fallback Notices:** `convert_cia_to_cci()` and `can_convert_cia_game_to_cci()` now support CIA-encrypted eShop `.cia` games using **`aes_keys.txt`** (`slot0x3DKeyX` or `common0`–`common5`) in addition to `boot9.bin`—fixing users who had `aes_keys.txt` + `seeddb.bin` without `boot9.bin`. Also fixed `src/router.py`'s `Action Needed` notice so it reports the true fallback cause (missing `slot0x3DKeyX`/`boot9.bin`, missing `pyctr`, missing `seeddb.bin`, or missing Title ID seed inside an existing `seeddb.bin`) instead of blaming `seeddb.bin` unconditionally.
+- **Encrypted 3DS Base Game `.cia` Conversion with `aes_keys.txt` & Accurate Fallback Notices:** `convert_cia_to_cci()` and `can_convert_cia_game_to_cci()` now support CIA-encrypted eShop `.cia` games using **`aes_keys.txt`** (`slot0x3DKeyX` or `common0`–`common5`) in addition to `boot9.bin`—fixing users who had `aes_keys.txt` + `seeddb.bin` without `boot9.bin`—and fixed post-conversion `CCIReader` verification (`load_contents=False`) so it never crashes looking for `boot9.bin`. Also fixed `src/router.py`'s `Action Needed` notice so it reports the true fallback cause (missing `slot0x3DKeyX`/`boot9.bin`, missing `pyctr`, missing `seeddb.bin`, or missing Title ID seed inside an existing `seeddb.bin`) instead of blaming `seeddb.bin` unconditionally.
 
 ## [0.4.1] - 2026-11-30
 
