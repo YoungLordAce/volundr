@@ -355,6 +355,45 @@ class GuiAndSettingsTests(unittest.TestCase):
                     self.assertIn("#4ade80", log_html)
                     self.assertIn("&lt;test&gt;", log_html)
 
+                    # Verify Copy Log button copies plain log text & handles empty state cleanly
+                    self.assertEqual(win._btn_copy_log.text(), "Copy Log")
+                    win._copy_log()
+                    self.assertEqual(win._btn_copy_log.text(), "Copied ✓")
+                    self.assertIn("Vita3K reminder", QApplication.clipboard().text())
+                    win._reset_copy_log_button()
+                    self.assertEqual(win._btn_copy_log.text(), "Copy Log")
+                    win._clear_log()
+                    win._copy_log()
+                    self.assertEqual(win._btn_copy_log.text(), "Log Empty")
+                    win._reset_copy_log_button()
+
+                    # Verify Forge & Activity tab accepts drag-and-drop & forges external ROMs without deleting originals
+                    from src.gui.app import _normalize_dropped_paths
+
+                    self.assertTrue(win._watch_tab.acceptDrops())
+                    self.assertFalse(win._results_table.acceptDrops())
+                    self.assertFalse(win._log_view.acceptDrops())
+
+                    ext_dir = root / "downloads"
+                    ext_dir.mkdir()
+                    ext_nes = ext_dir / "Super Mario Bros.nes"
+                    ext_nes.write_bytes(b"NES\x1a\x02\x01\x01\x00" + b"\x00" * 32)
+                    # Companion track dragged alongside its `.cue` collapses to the `.cue`
+                    cue_p = ext_dir / "Game.cue"
+                    bin_p = ext_dir / "Game.bin"
+                    bin_p.write_bytes(b"\x00" * 64)
+                    cue_p.write_text('FILE "Game.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n', encoding="utf-8")
+                    self.assertEqual(_normalize_dropped_paths([cue_p, bin_p]), [cue_p.resolve()])
+
+                    win.handle_dropped_paths([ext_nes])
+                    if win._drop_worker_thread is not None:
+                        win._drop_worker_thread.join(timeout=10.0)
+                    app.processEvents()
+                    self.assertTrue((lib_dir / "nes" / "Super Mario Bros.nes").is_file())
+                    # Original outside drop/ must remain untouched!
+                    self.assertTrue(ext_nes.is_file())
+                    self.assertEqual(win._results_table.item(0, 2).text(), "FORGED")
+
                     # Verify KeysManagerDialog constructs with all 4 key/license slots
                     kdlg = KeysManagerDialog(cfg_file, platform_key=cfg.platform_key, parent=win)
                     self.assertEqual(len(kdlg.panel._slot_widgets), 4)

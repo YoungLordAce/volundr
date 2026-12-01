@@ -18,9 +18,10 @@ tools/*
 **/title.keys
 **/PSV_*.tsv
 
-# Local-only AI agent rules & skills
+# Local-only AI agent rules, skills, & implementation plans
 AGENTS.md
 .agents/
+* Implementation/
 
 # Pipeline runtime directories (auto-created by Völundr on startup)
 drop/

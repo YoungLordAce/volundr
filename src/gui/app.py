@@ -6,13 +6,24 @@ from datetime import datetime
 import html
 import os
 from pathlib import Path
+import queue
 import signal
 import subprocess
 import sys
 import threading
 
 from PySide6.QtCore import QObject, QSettings, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QCloseEvent, QColor, QDesktopServices
+from PySide6.QtGui import (
+    QAction,
+    QCloseEvent,
+    QColor,
+    QDesktopServices,
+    QDragEnterEvent,
+    QDragLeaveEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QResizeEvent,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -55,10 +66,12 @@ from src.gui.patcher_tab import PatcherTab
 from src.gui.setup_wizard import SetupWizardDialog
 from src.gui.theme import DARK_STYLESHEET, StatusIndicator, build_app_icon
 from src.gui.updater import UpdateCheckResult, check_for_updates
+from src.keys_manager import is_recognized_key_or_tsv_drop
 from src.models import PipelineConfig, PostProcessAction, RoutingOutcome
+from src.router import execute_ingestion_batch, group_ingestion_batches
 from src.runner import terminate_active_subprocesses
 from src.shortcuts import create_volundr_shortcuts
-from src.watcher import PipelineWatcher, scan_watch_dir_once
+from src.watcher import PipelineWatcher, find_claiming_descriptor_in_dir, scan_watch_dir_once
 
 MAX_LOG_BLOCKS = 2000
 MAX_RESULT_ROWS = 200
@@ -76,8 +89,122 @@ class _GuiSignals(QObject):
     error_received = Signal(str, str)     # (item_name, error_text)
     doctor_finished = Signal(list)        # list[(category, check, status, detail)]
     scan_finished = Signal(int, int)      # (outcomes_count, error_count)
+    drop_batch_finished = Signal()
     watcher_stopped = Signal()
     update_checked = Signal(object)       # UpdateCheckResult
+
+
+class _ForgeDropTab(QWidget):
+    """Forge & Activity tab container that accepts dragged ROMs, archives, and folders."""
+
+    files_dropped = Signal(list)  # list[Path]
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+
+        self._drop_overlay = QFrame(self)
+        self._drop_overlay.setObjectName("ForgeDropOverlay")
+        self._drop_overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._drop_overlay.setStyleSheet(
+            "QFrame#ForgeDropOverlay {"
+            "  background-color: rgba(20, 30, 48, 220);"
+            "  border: 2px dashed #3b82f6;"
+            "  border-radius: 8px;"
+            "}"
+        )
+        overlay_layout = QVBoxLayout(self._drop_overlay)
+        overlay_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        overlay_title = QLabel("Drop ROMs, Archives, or Folders to Forge")
+        overlay_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        overlay_title.setStyleSheet(
+            "color: #f4f7ff; font-size: 18px; font-weight: 700; background: transparent; border: none;"
+        )
+        overlay_sub = QLabel(
+            "Files dropped from outside your drop/ folder will be forged directly into your library "
+            "while keeping the originals untouched."
+        )
+        overlay_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        overlay_sub.setWordWrap(True)
+        overlay_sub.setStyleSheet(
+            "color: #93c5fd; font-size: 13px; background: transparent; border: none;"
+        )
+        overlay_layout.addWidget(overlay_title)
+        overlay_layout.addWidget(overlay_sub)
+        self._drop_overlay.hide()
+
+    def _set_overlay_visible(self, visible: bool) -> None:
+        if visible:
+            self._drop_overlay.setGeometry(self.rect().adjusted(6, 6, -6, -6))
+            self._drop_overlay.raise_()
+            self._drop_overlay.show()
+        else:
+            self._drop_overlay.hide()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if self._drop_overlay.isVisible():
+            self._drop_overlay.setGeometry(self.rect().adjusted(6, 6, -6, -6))
+
+    @staticmethod
+    def _extract_local_paths(event: QDragEnterEvent | QDragMoveEvent | QDropEvent) -> list[Path]:
+        mime = event.mimeData()
+        if mime is None or not mime.hasUrls():
+            return []
+        return [Path(u.toLocalFile()) for u in mime.urls() if u.isLocalFile() and u.toLocalFile()]
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        if self._extract_local_paths(event):
+            event.acceptProposedAction()
+            self._set_overlay_visible(True)
+            return
+        event.ignore()
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
+        if self._extract_local_paths(event):
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:  # noqa: N802
+        self._set_overlay_visible(False)
+        event.accept()
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        self._set_overlay_visible(False)
+        paths = self._extract_local_paths(event)
+        if paths:
+            self.files_dropped.emit(paths)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+
+def _normalize_dropped_paths(raw_paths: list[Path]) -> list[Path]:
+    """Deduplicate dropped paths and collapse companion tracks/parts onto their primary descriptor."""
+    resolved_existing: list[Path] = []
+    seen_raw: set[Path] = set()
+    for p in raw_paths:
+        try:
+            rp = p.expanduser().resolve()
+        except OSError:
+            continue
+        if rp.exists() and rp not in seen_raw:
+            seen_raw.add(rp)
+            resolved_existing.append(rp)
+
+    normalized: list[Path] = []
+    seen_final: set[Path] = set()
+    for rp in resolved_existing:
+        target = rp
+        if rp.is_file():
+            claimer = find_claiming_descriptor_in_dir(rp, rp.parent)
+            if claimer is not None and claimer.exists():
+                target = claimer.resolve()
+        if target not in seen_final:
+            seen_final.add(target)
+            normalized.append(target)
+    return normalized
 
 
 class VolundrMainWindow(QMainWindow):
@@ -95,6 +222,10 @@ class VolundrMainWindow(QMainWindow):
         self._watcher: PipelineWatcher | None = None
         self._watching = False
         self._scanning = False
+        self._drop_forging = False
+        self._drop_queue: queue.Queue[list[Path]] = queue.Queue()
+        self._drop_worker_thread: threading.Thread | None = None
+        self._drop_worker_lock = threading.Lock()
         self._quitting = False
         self._tray_hint_shown = False
 
@@ -104,8 +235,13 @@ class VolundrMainWindow(QMainWindow):
         self._signals.error_received.connect(self._on_error_received)
         self._signals.doctor_finished.connect(self._on_doctor_finished)
         self._signals.scan_finished.connect(self._on_scan_finished)
+        self._signals.drop_batch_finished.connect(self._on_drop_batch_finished)
         self._signals.watcher_stopped.connect(self._on_watcher_stopped)
         self._signals.update_checked.connect(self._on_background_update_checked)
+
+        self._copy_log_reset_timer = QTimer(self)
+        self._copy_log_reset_timer.setSingleShot(True)
+        self._copy_log_reset_timer.timeout.connect(self._reset_copy_log_button)
 
         self._ui_settings = QSettings("Volundr", "VolundrGUI")
 
@@ -226,7 +362,9 @@ class VolundrMainWindow(QMainWindow):
         self.setCentralWidget(central)
 
     def _build_watch_tab(self) -> QWidget:
-        tab = QWidget()
+        tab = _ForgeDropTab(self)
+        tab.files_dropped.connect(self.handle_dropped_paths)
+        self._watch_tab = tab
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
@@ -243,11 +381,19 @@ class VolundrMainWindow(QMainWindow):
         res_layout = QVBoxLayout(results_box)
         res_layout.setContentsMargins(0, 0, 0, 0)
         res_layout.setSpacing(4)
+        res_top = QHBoxLayout()
         res_hdr = QLabel("Recent Activity")
         res_hdr.setStyleSheet("font-weight: 600; color: #cbd5eb;")
-        res_layout.addWidget(res_hdr)
+        res_top.addWidget(res_hdr)
+        res_top.addStretch(1)
+        drop_hint = QLabel("Tip: Drag & drop ROMs, archives, or folders anywhere here to forge")
+        drop_hint.setStyleSheet("color: #7c879f; font-size: 12px;")
+        res_top.addWidget(drop_hint)
+        res_layout.addLayout(res_top)
 
         self._results_table = QTableWidget(0, 4)
+        self._results_table.setAcceptDrops(False)
+        self._results_table.viewport().setAcceptDrops(False)
         self._results_table.setHorizontalHeaderLabels(["Time", "Source", "Status", "Destination / Details"])
         self._results_table.setAlternatingRowColors(True)
         self._results_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -269,10 +415,16 @@ class VolundrMainWindow(QMainWindow):
         log_layout.setSpacing(4)
 
         log_top = QHBoxLayout()
+        log_top.setSpacing(6)
         log_hdr = QLabel("Live Event Log")
         log_hdr.setStyleSheet("font-weight: 600; color: #cbd5eb;")
         log_top.addWidget(log_hdr)
         log_top.addStretch(1)
+        self._btn_copy_log = QPushButton("Copy Log")
+        self._btn_copy_log.setObjectName("CompactBtn")
+        self._btn_copy_log.setToolTip("Copy the live event log to your clipboard for issue reports")
+        self._btn_copy_log.clicked.connect(self._copy_log)
+        log_top.addWidget(self._btn_copy_log)
         btn_clear_log = QPushButton("Clear Log")
         btn_clear_log.setObjectName("CompactBtn")
         btn_clear_log.clicked.connect(self._clear_log)
@@ -280,10 +432,12 @@ class VolundrMainWindow(QMainWindow):
         log_layout.addLayout(log_top)
 
         self._log_view = QPlainTextEdit()
+        self._log_view.setAcceptDrops(False)
+        self._log_view.viewport().setAcceptDrops(False)
         self._log_view.setReadOnly(True)
         self._log_view.setMaximumBlockCount(MAX_LOG_BLOCKS)
         self._log_view.setPlaceholderText(
-            "The anvil is quiet — drop ROMs into ./drop and click Auto Forge or Forge Now to begin."
+            "The anvil is quiet — drag & drop ROMs or folders here, or place them in ./drop and click Auto Forge / Forge Now."
         )
         log_layout.addWidget(self._log_view)
         splitter.addWidget(log_box)
@@ -596,6 +750,144 @@ class VolundrMainWindow(QMainWindow):
             self._append_log(f"One-shot scan complete: {count} item(s) processed, {errors} error(s).")
         self._refresh_state_ui()
 
+    def handle_dropped_paths(self, raw_paths: list[Path]) -> None:
+        """Accept ROM files, archives, or folders dragged onto Forge & Activity and forge them."""
+        normalized = _normalize_dropped_paths(raw_paths)
+        if not normalized:
+            return
+
+        watch_root = self.config.paths.watch_dir.resolve()
+        direct_items: list[Path] = []
+        watcher_items: list[Path] = []
+        for p in normalized:
+            in_watch = False
+            try:
+                in_watch = p.is_relative_to(watch_root)
+            except OSError:
+                in_watch = False
+            if in_watch and self._watching and self._watcher is not None:
+                watcher_items.append(p)
+            else:
+                direct_items.append(p)
+
+        for wp in watcher_items:
+            if self._watcher is not None:
+                self._watcher.register_candidate(wp)
+        if watcher_items and not direct_items:
+            self._append_log(
+                f"Queued {len(watcher_items)} item(s) already in drop/ via active Auto Forge watcher."
+            )
+            return
+
+        if not direct_items:
+            return
+
+        names_preview = ", ".join(p.name for p in direct_items[:3])
+        if len(direct_items) > 3:
+            names_preview += f" (+{len(direct_items) - 3} more)"
+        outside_count = 0
+        for p in direct_items:
+            try:
+                if not p.is_relative_to(watch_root):
+                    outside_count += 1
+            except OSError:
+                outside_count += 1
+        keep_note = " (originals outside drop/ kept intact)" if outside_count > 0 else ""
+        self._append_log(f"Dropped {len(direct_items)} item(s) to forge: {names_preview}{keep_note}")
+
+        self._drop_queue.put(direct_items)
+        self._drop_forging = True
+        self._refresh_state_ui()
+        self._ensure_drop_worker_running()
+
+    def _ensure_drop_worker_running(self) -> None:
+        with self._drop_worker_lock:
+            if self._drop_worker_thread is not None and self._drop_worker_thread.is_alive():
+                return
+            t = threading.Thread(
+                target=self._drop_forge_worker_loop,
+                name="volundr-gui-drop-forge",
+                daemon=True,
+            )
+            self._drop_worker_thread = t
+            t.start()
+
+    def _drop_forge_worker_loop(self) -> None:
+        while not self._quitting:
+            try:
+                dropped_paths = self._drop_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            try:
+                active_cfg = self.config
+                ensure_local_directories(active_cfg)
+                watch_root = active_cfg.paths.watch_dir.resolve()
+
+                key_items = [p for p in dropped_paths if p.is_file() and is_recognized_key_or_tsv_drop(p)]
+                rom_items = [p for p in dropped_paths if p not in key_items]
+
+                batches: list[tuple[str, list[Path]]] = [("single", [kp]) for kp in key_items]
+                if rom_items:
+                    batches.extend(group_ingestion_batches(rom_items, active_cfg))
+
+                for batch_kind, batch in batches:
+                    if self._quitting:
+                        break
+                    existing = [p for p in batch if p.exists()]
+                    if not existing:
+                        continue
+
+                    all_inside_watch = True
+                    for p in existing:
+                        try:
+                            if not p.resolve().is_relative_to(watch_root):
+                                all_inside_watch = False
+                                break
+                        except OSError:
+                            all_inside_watch = False
+                            break
+                    keep_source = not all_inside_watch
+
+                    if batch_kind == "switch" and len(existing) > 1:
+                        label = f"Switch bundle ({len(existing)} items): " + " + ".join(p.name for p in existing)
+                    elif batch_kind == "multidisc" and len(existing) > 1:
+                        label = f"multi-disc bundle ({len(existing)} items): " + " + ".join(p.name for p in existing)
+                    else:
+                        label = existing[0].name
+                    self._signals.event_logged.emit(_now_hms(), f"Forging dropped job: {label}")
+
+                    try:
+                        outcome = execute_ingestion_batch(
+                            batch_kind,
+                            existing,
+                            active_cfg,
+                            dry_run=False,
+                            keep_source=keep_source,
+                        )
+                        if outcome.keys_installed:
+                            try:
+                                active_cfg = load_config(
+                                    active_cfg.config_path,
+                                    platform_override=active_cfg.platform_key,
+                                )
+                            except ConfigError:
+                                pass
+                        self._signals.outcome_received.emit(outcome)
+                    except Exception as exc:
+                        self._signals.error_received.emit(existing[0].name, str(exc))
+            finally:
+                self._drop_queue.task_done()
+
+        self._signals.drop_batch_finished.emit()
+
+    def _on_drop_batch_finished(self) -> None:
+        if self._drop_queue.empty():
+            self._drop_forging = False
+            self._refresh_state_ui()
+        else:
+            self._ensure_drop_worker_running()
+
     # --------------------------------------------------------------------------
     # Signal Slots & Live Feed Rendering
     # --------------------------------------------------------------------------
@@ -617,6 +909,21 @@ class VolundrMainWindow(QMainWindow):
             f"<span style='color:#7c879f;'>[{stamp}]</span> "
             f"<span style='color:{color};'>{safe_msg}</span>"
         )
+
+    def _copy_log(self) -> None:
+        text = self._log_view.toPlainText().strip()
+        if not text:
+            self._btn_copy_log.setText("Log Empty")
+            self._copy_log_reset_timer.start(1500)
+            return
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(text)
+        self._btn_copy_log.setText("Copied ✓")
+        self._copy_log_reset_timer.start(1800)
+
+    def _reset_copy_log_button(self) -> None:
+        self._btn_copy_log.setText("Copy Log")
 
     def _clear_log(self) -> None:
         self._log_view.clear()
@@ -957,12 +1264,16 @@ class VolundrMainWindow(QMainWindow):
         )
 
     def _refresh_state_ui(self) -> None:
-        if self._scanning:
+        if self._scanning or (self._drop_forging and not self._watching):
             self._status_indicator.set_state("scanning")
             self._btn_toggle_watch.setEnabled(False)
             self._btn_scan.setEnabled(False)
             icon = self._icon_watching
-            tooltip = f"Völundr v{__version__} — Forging drop folder..."
+            tooltip = (
+                f"Völundr v{__version__} — Forging dropped ROMs..."
+                if self._drop_forging and not self._scanning
+                else f"Völundr v{__version__} — Forging drop folder..."
+            )
         elif self._watching:
             self._status_indicator.set_state("watching")
             self._btn_toggle_watch.setEnabled(True)

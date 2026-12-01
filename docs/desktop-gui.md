@@ -33,8 +33,8 @@ Double-click **`Start Volundr.bat`** in your `volundr` folder. On first run it a
 
 ### Forge & Activity
 - **Live Glowing Status Indicator:** Shows **Auto-Forging** (green), **Forging...** (blue), **Paused** (amber), or **Error** (red).
-- **Quick Controls:** Toggle **Auto Forge / Pause Forge**, trigger a one-shot **Forge Now**, or open your **Drop** and **Library** folders directly in Explorer/Files.
-- **Recent Activity & Color-Coded Live Event Log:** Track every **FORGED**, **ACTION NEEDED**, **SKIPPED**, **DEFERRED**, or **QUARANTINED** item alongside a real-time dark console log with color-coded lines (**green** for `✔ Forged` / `🔑 Installed`, **blue** for `ℹ Tip:`, **amber** for `⚠ Action Needed` / `Quarantined`, **red** for `✖ ERROR`).
+- **Quick Controls & Drag-and-Drop Forging:** Toggle **Auto Forge / Pause Forge**, trigger a one-shot **Forge Now**, open your **Drop** and **Library** folders directly in Explorer/Files, or drag and drop ROM files, archives, multi-disc sets, or folders anywhere onto **Forge & Activity** to forge them immediately (originals outside `drop/` are kept untouched).
+- **Recent Activity & Color-Coded Live Event Log:** Track every **FORGED**, **ACTION NEEDED**, **SKIPPED**, **DEFERRED**, or **QUARANTINED** item alongside a real-time dark console log with color-coded lines (**green** for `✔ Forged` / `🔑 Installed`, **blue** for `ℹ Tip:`, **amber** for `⚠ Action Needed` / `Quarantined`, **red** for `✖ ERROR`), plus one-click **Copy Log** and **Clear Log** buttons for easy issue reporting.
 - **System Tray:** Closing the window optionally minimizes Völundr to the system tray (with a live green/amber status dot on the tray icon, desktop notifications, and a right-click quick menu).
 
 ### ROM Patcher

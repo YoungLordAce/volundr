@@ -5,7 +5,7 @@
 
 **Automatic ROM Forge — drop raw ROM archives in → forge clean, compressed, emulator-ready games sorted into your library automatically.**
 
-Völundr identifies consoles via binary headers, converts games to their optimal emulator format (`.chd`, `.pbp`, `.rvz`, `.xci`, `.cci`, `.wua`, Vita3K `.zip`), and moves everything safely into your local drive or NAS. Available as a **native Desktop App + System Tray (Windows & Linux)** or a lightweight **headless CLI / Docker container**.
+Völundr uses a **binary-first 4-tier identification engine** (magic bytes, cartridge checksums, optical track/ISO9660/XDVDFS headers, and an offline 8,800+ romset FBNeo CRC32 index) across **49 built-in consoles**, converts games to their optimal emulator format (`.chd`, `.pbp`, `.rvz`, `.xci`, `.cci`, `.wua`, Vita3K `.zip`, linear `.md`), and moves everything safely into your local drive or NAS. Available as a **native Desktop App + System Tray (Windows & Linux)** or a lightweight **headless CLI / Docker container**.
 
 **Full Documentation:** [younglordace.github.io/volundr](https://younglordace.github.io/volundr/)
 
@@ -50,7 +50,7 @@ Requires **Python 3.11+** ([python.org](https://www.python.org/downloads/) — o
 2. **Double-click `Start Volundr.bat`** inside the extracted folder.
    - On first launch, it automatically sets up `.venv`, installs all Python + GUI dependencies, and creates a branded **`Volundr.lnk`** shortcut (with Völundr's shield icon and zero CMD flash).
    - The **Setup Wizard** opens automatically to pick your ROM library folder, download the official external CLI tools for the consoles you want, import optional console keys, and optionally add **Desktop & Start Menu** shortcuts *(also available anytime via **Settings → Create Desktop Shortcut**)*.
-3. Click **Auto Forge** (or **Forge Now**) and drop ROMs into `./drop`!
+3. Drag & drop ROMs, archives, or folders straight onto the **Forge & Activity** window — or click **Auto Forge** (or **Forge Now**) and drop them into `./drop`!
 
 ### Linux / macOS
 ```bash
@@ -109,12 +109,12 @@ python setup_volundr.py          # Interactive setup (add --dry-run to preview)
 <details>
 <summary><strong>External CLI Tools Reference (Auto-Installed by the Setup Wizard)</strong></summary>
 
-Völundr checks both your system `PATH` and `./tools/` automatically. Cartridge systems (**NES, SNES, N64, GBA, NDS**) and **Arcade** sets (**CPS1/2/3, Neo Geo, FBNeo**) need no conversion tools beyond 7-Zip for `.7z`/`.rar` archives.
+Völundr checks both your system `PATH` and `./tools/` automatically. Cartridge/handheld systems (**NES, SNES, N64, GB/GBC/GBA, Virtual Boy, NDS, Genesis/32X/SMS/GG/SG-1000, PC Engine, NGP/NGPC, WonderSwan, Atari/Lynx/Jaguar, ColecoVision, MSX, Vectrex**) and **Arcade** sets (**CPS1/2/3, Neo Geo, FBNeo**) need no conversion tools beyond 7-Zip for `.7z`/`.rar` archives.
 
 | Tool | Needed For | Official Download | Where to Place It |
 | :--- | :--- | :--- | :--- |
 | **7-Zip** (`7z` / `7zz`) | `.7z`, `.rar`, `.zip` archives | [7-zip.org](https://www.7-zip.org/download.html) / [ip7z/7zip](https://github.com/ip7z/7zip/releases) | **Win:** `tools/7z/7z.exe` *(or Program Files)*<br>**Linux:** `tools/7z/7zz` or `PATH` |
-| **chdman** | PS1, PS2, PSP, Saturn, Dreamcast, Sega CD, PCE CD → `.chd` | [MAME Releases](https://github.com/mamedev/mame/releases) | **Win:** `tools/chdman/chdman.exe`<br>**Linux:** `mame-tools` on `PATH` |
+| **chdman** | PS1, PS2, PSP, Saturn, Dreamcast, Sega CD, PCE CD, Neo Geo CD, 3DO, CD-i → `.chd` | [MAME Releases](https://github.com/mamedev/mame/releases) | **Win:** `tools/chdman/chdman.exe`<br>**Linux:** `mame-tools` on `PATH` |
 | **PSXPackager** | PS1 multi-disc → single `.pbp` | [PSXPackager Releases](https://github.com/RupertAvery/PSXPackager/releases) | **Win:** `tools/psxpackager/psxpackager.exe`<br>**Linux:** `tools/psxpackager/psxpackager` |
 | **DolphinTool** | GameCube & Wii → `.rvz` | [Dolphin Downloads](https://dolphin-emu.org/download/) | **Win:** `tools/dolphin/DolphinTool.exe`<br>**Linux:** `dolphin-emu-tool` on `PATH` |
 | **NSC_Builder** / **nsz** | Nintendo Switch → merged `.xci` & `.nsz` | [NSC_BUILDER](https://github.com/julesontheroad/NSC_BUILDER) / [nsz](https://github.com/nicoboss/nsz) | **Win:** `tools/nscb/ztools/squirrel.exe`<br>**Linux:** `tools/nscb/ztools/squirrel.py` or `nsz` |
