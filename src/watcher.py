@@ -35,6 +35,7 @@ from src.constants import (
     SUPPORTED_ARCHIVE_EXTENSIONS,
     TEMP_DOWNLOAD_SUFFIXES,
     WATCH_PLATFORM_BUCKETS,
+    is_ignored_sidecar_file,
     is_syncthing_temp,
     resolve_platform_hint_for_path,
 )
@@ -427,7 +428,7 @@ def probe_target_snapshot(target: Path) -> tuple[bool, tuple[int, int]]:
                 or is_archive(child)
                 or cext == ".rpx"
                 or cname in ("param.sfo", "title.tmd")
-            ) and cext not in IGNORED_SIDECAR_EXTENSIONS:
+            ) and not is_ignored_sidecar_file(child):
                 actionable_count += 1
 
         if actionable_count == 0 or total_bytes <= 0:

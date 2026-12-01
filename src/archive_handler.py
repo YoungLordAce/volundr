@@ -182,9 +182,13 @@ _PART_RAR_RE = re.compile(r"^(?P<base>.+)\.part(?P<digits>\d+)\.rar$", re.IGNORE
 _SPLIT_NUM_ARCHIVE_RE = re.compile(r"^(?P<base>.+\.(?:7z|zip|rar))\.(?P<digits>\d{3})$", re.IGNORECASE)
 _LEGACY_RAR_VOL_RE = re.compile(r"^(?P<base>.+)\.r(?P<digits>\d{2})$", re.IGNORECASE)
 _STRIP_INNER_ROM_EXTS: frozenset[str] = frozenset({
-    ".bin", ".img", ".iso", ".raw", ".mdf", ".cue", ".gdi", ".chd", ".rvz", ".gcz", ".ciso", ".cso", ".zso",
+    ".bin", ".img", ".iso", ".raw", ".mdf", ".cue", ".gdi", ".chd", ".rvz", ".gcz", ".ciso", ".cso", ".zso", ".cdi",
     ".wbfs", ".pbp", ".gba", ".nds", ".3ds", ".cci", ".cia", ".nes", ".fds", ".sfc", ".smc", ".n64", ".z64", ".v64",
-    ".nsp", ".xci", ".nsz", ".xcz", ".wua", ".wux", ".wud", ".vpk", ".pkg", ".gb", ".gbc", ".md", ".gen", ".sms", ".gg", ".pce",
+    ".nsp", ".xci", ".nsz", ".xcz", ".wua", ".wux", ".wud", ".vpk", ".pkg",
+    ".gb", ".sgb", ".gbc", ".cgb", ".vb", ".vboy",
+    ".md", ".gen", ".smd", ".32x", ".sms", ".gg", ".sg",
+    ".pce", ".sgx", ".ngp", ".ngc", ".ws", ".wsc",
+    ".a26", ".a52", ".a78", ".lnx", ".lyx", ".j64", ".jag", ".col", ".mx1", ".mx2", ".vec",
 })
 
 

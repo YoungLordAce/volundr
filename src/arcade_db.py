@@ -24,7 +24,10 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from src.constants import ARCADE_IGNORABLE_SIDECAR_EXTENSIONS as IGNORABLE_SIDECAR_EXTENSIONS
+from src.constants import (
+    ARCADE_IGNORABLE_SIDECAR_EXTENSIONS as IGNORABLE_SIDECAR_EXTENSIONS,
+    MARKDOWN_DOC_STEMS,
+)
 from src.models import ArchiveEntry, DetectionMethod
 
 DEFAULT_FBNEO_CRC_DB_PATH = Path(__file__).resolve().parent / "data" / "fbneo_crc.json.gz"
@@ -36,7 +39,7 @@ NON_ARCADE_EXTENSIONS: frozenset[str] = frozenset({
     ".wbfs", ".gcm", ".gcz", ".ciso", ".m3u", ".nrg", ".ecm", ".cdi",
     # Nintendo handhelds & consoles
     ".nes", ".fds", ".unf", ".unif", ".sfc", ".smc", ".fig", ".swc",
-    ".gb", ".gbc", ".gba", ".agb", ".nds", ".dsi", ".ids", ".srl",
+    ".gb", ".sgb", ".gbc", ".cgb", ".vb", ".vboy", ".gba", ".agb", ".nds", ".dsi", ".ids", ".srl",
     ".3ds", ".cci", ".cxi", ".cfa", ".zcci", ".cia", ".3dsx",
     ".n64", ".z64", ".v64", ".ndd",
     ".wad", ".wux", ".wua", ".wud", ".wuhb", ".rpx",
@@ -45,9 +48,9 @@ NON_ARCADE_EXTENSIONS: frozenset[str] = frozenset({
     # Sony handhelds & consoles
     ".cso", ".zso", ".pbp", ".pkg", ".vpk", ".dpt", ".sfo", ".suprx", ".skprx", ".self", ".psarc",
     # Sega / NEC / Other consoles
-    ".md", ".smd", ".gen", ".32x", ".sms", ".gg",
+    ".md", ".smd", ".gen", ".32x", ".sms", ".gg", ".sg",
     ".pce", ".sgx", ".ws", ".wsc", ".ngp", ".ngc",
-    ".a26", ".a52", ".a78", ".lnx", ".j64", ".col", ".int",
+    ".a26", ".a52", ".a78", ".lnx", ".lyx", ".j64", ".jag", ".col", ".int", ".mx1", ".mx2", ".vec",
     # Common PC / non-ROM archive payloads
     ".exe", ".msi", ".dll", ".bat", ".sh", ".apk", ".ipa",
     ".pdf", ".epub", ".mp3", ".flac", ".ogg", ".wav", ".mp4", ".mkv", ".avi",
@@ -462,8 +465,15 @@ def classify_arcade_archive(
         return False, None, None, None, "Archive contains no files"
 
     # Gate 1: Any unambiguous console/disc/non-ROM extension immediately disqualifies Arcade
+    # (Allow tiny Markdown docs like `README.md` inside arcade zips without confusing them with Genesis `.md` ROMs.)
     for entry in files:
         if entry.suffix in NON_ARCADE_EXTENSIONS:
+            if (
+                entry.suffix == ".md"
+                and entry.size < 32768
+                and Path(entry.filename).stem.strip().lower() in MARKDOWN_DOC_STEMS
+            ):
+                continue
             return (
                 False,
                 None,

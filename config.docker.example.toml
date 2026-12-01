@@ -21,6 +21,7 @@ post_process_action = "move"
 stability_poll_seconds = 2.0
 stability_checks_required = 3
 min_free_staging_gb = 5.0
+auto_register_builtin_systems = true
 
 [paths]
 # Container-internal paths (bind-mount host volumes here in `docker-compose.yml`)
@@ -75,6 +76,8 @@ multidisc_subdir = "_discs"
 wiiu_to_wua = true
 vita_repack_zip = true
 vita_addons_subdir = "_updates_dlc"
+deinterleave_smd = true
+strip_pce_header = false
 
 [systems.cps1]
 folder = "cps1"
@@ -166,4 +169,108 @@ archive_policy = "extract"
 
 [systems.psvita]
 folder = "psvita"
+archive_policy = "extract"
+
+[systems.gb]
+folder = "gb"
+archive_policy = "extract"
+
+[systems.gbc]
+folder = "gbc"
+archive_policy = "extract"
+
+[systems.virtualboy]
+folder = "virtualboy"
+archive_policy = "extract"
+
+[systems.genesis]
+folder = "genesis"
+archive_policy = "extract"
+
+[systems.sega32x]
+folder = "sega32x"
+archive_policy = "extract"
+
+[systems.sms]
+folder = "sms"
+archive_policy = "extract"
+
+[systems.gamegear]
+folder = "gamegear"
+archive_policy = "extract"
+
+[systems.sg1000]
+folder = "sg1000"
+archive_policy = "extract"
+
+[systems.pcengine]
+folder = "pcengine"
+archive_policy = "extract"
+
+[systems.ngp]
+folder = "ngp"
+archive_policy = "extract"
+
+[systems.ngpc]
+folder = "ngpc"
+archive_policy = "extract"
+
+[systems.wonderswan]
+folder = "wonderswan"
+archive_policy = "extract"
+
+[systems.wonderswancolor]
+folder = "wonderswancolor"
+archive_policy = "extract"
+
+[systems.atari2600]
+folder = "atari2600"
+archive_policy = "extract"
+
+[systems.atari5200]
+folder = "atari5200"
+archive_policy = "extract"
+
+[systems.atari7800]
+folder = "atari7800"
+archive_policy = "extract"
+
+[systems.lynx]
+folder = "lynx"
+archive_policy = "extract"
+
+[systems.jaguar]
+folder = "jaguar"
+archive_policy = "extract"
+
+[systems.colecovision]
+folder = "colecovision"
+archive_policy = "extract"
+
+[systems.msx]
+folder = "msx"
+archive_policy = "extract"
+
+[systems.vectrex]
+folder = "vectrex"
+archive_policy = "extract"
+
+[systems.neogeocd]
+folder = "neogeocd"
+archive_policy = "extract"
+
+[systems.3do]
+folder = "3do"
+archive_policy = "extract"
+
+[systems.cdi]
+folder = "cdi"
+archive_policy = "extract"
+
+[systems.xbox]
+folder = "xbox"
+archive_policy = "extract"
+
+[systems.ps3]
+folder = "ps3"
 archive_policy = "extract"

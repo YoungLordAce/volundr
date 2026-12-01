@@ -17,7 +17,11 @@ from src.archive_handler import (
     repack_arcade_rar_to_zip,
     strip_archive_suffixes,
 )
-from src.binary_headers import CisoSectorReader
+from src.binary_headers import (
+    CisoSectorReader,
+    deinterleave_smd_block,
+    is_smd_interleaved_header,
+)
 from src.constants import CD_SUBCHANNEL_EXTENSIONS
 from src.ctr_decrypt import (
     CtrDecryptionError,
@@ -106,7 +110,7 @@ class MissingToolError(ConversionError):
 
 
 CD_CHD_SYSTEMS: frozenset[str] = frozenset({
-    "psx", "saturn", "dreamcast", "segacd", "pcenginecd",
+    "psx", "saturn", "dreamcast", "segacd", "pcenginecd", "neogeocd", "3do", "cdi",
 })
 
 DOLPHIN_CONVERTIBLE_EXTS: frozenset[str] = frozenset({
@@ -1623,6 +1627,8 @@ class CdChdStrategy(ConversionStrategy):
 
         if ext in (".chd", ".pbp", ".m3u"):
             out = primary
+        elif sys_id == "dreamcast" and ext == ".cdi" and config.binaries.chdman is None:
+            out = primary
         else:
             out = job_dir / f"{clean_stem}.chd"
 
@@ -1642,6 +1648,11 @@ class CdChdStrategy(ConversionStrategy):
 
         if ext in (".chd", ".pbp"):
             desc = f"{prefix}Route {ext} as-is -> {dest_dir}"
+        elif sys_id == "dreamcast" and ext == ".cdi":
+            if config.binaries.chdman is None:
+                desc = f"{prefix}Route .cdi as-is -> {dest_dir}"
+            else:
+                desc = f"{prefix}chdman createcd (.chd, fallback .cdi) -> {dest_dir}"
         else:
             desc = f"{prefix}chdman createcd (.chd) -> {dest_dir}"
 
@@ -1667,6 +1678,38 @@ class CdChdStrategy(ConversionStrategy):
                 output_files=(primary,),
                 converted=False,
                 summary=f"Already optimal format ({ext})",
+            )
+        if sys_id == "dreamcast" and ext == ".cdi":
+            if config.binaries.chdman is None:
+                return ConversionArtifact(
+                    system_id="dreamcast",
+                    output_files=(primary,),
+                    converted=False,
+                    summary=f"Dreamcast `.cdi` passthrough ({primary.name})",
+                )
+            try:
+                out_chd = _convert_chd(
+                    "createcd",
+                    primary,
+                    job_dir,
+                    config,
+                    companion_files=item.companion_files,
+                    output_stem=clean_stem,
+                )
+            except ConversionError:
+                # Scrambled selfboot `.cdi` images often fail in `chdman createcd`; route `.cdi` intact
+                return ConversionArtifact(
+                    system_id="dreamcast",
+                    output_files=(primary,),
+                    converted=False,
+                    summary=f"Dreamcast `.cdi` passthrough (chdman unsupported on selfboot `{primary.name}`)",
+                )
+            return ConversionArtifact(
+                system_id="dreamcast",
+                output_files=(out_chd,),
+                converted=True,
+                tool_used="chdman",
+                summary=f"Converted `{primary.name}` -> `{out_chd.name}` (`createcd`)",
             )
         out_chd = _convert_chd(
             "createcd",
@@ -2399,6 +2442,314 @@ class PsVitaStrategy(ConversionStrategy):
         return _convert_psvita_item(item, job_dir, config)
 
 
+def _is_smd_interleaved_path(file_path: Path) -> bool:
+    """Return True if `file_path` is a Super Magic Drive interleaved `.smd` ROM."""
+    try:
+        size = file_path.stat().st_size
+        with file_path.open("rb") as fh:
+            head = fh.read(16)
+        return is_smd_interleaved_header(head, size)
+    except OSError:
+        return False
+
+
+def deinterleave_smd_to_md(src_path: Path, dst_path: Path) -> int:
+    """
+    Convert a Super Magic Drive interleaved `.smd` dump (512-byte header + 16 KiB interleaved
+    blocks) into a linear `.md` ROM file, returning total linear bytes written.
+    """
+    try:
+        file_size = src_path.stat().st_size
+    except OSError as exc:
+        raise ConversionError(f"Cannot read `{src_path.name}`: {exc}") from exc
+
+    if file_size < 512 + 16384 or (file_size - 512) % 16384 != 0:
+        raise ConversionError(
+            f"`{src_path.name}` size ({file_size} bytes) is not a valid 512B + N*16KiB SMD image."
+        )
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    written = 0
+    try:
+        with src_path.open("rb") as fin, dst_path.open("wb") as fout:
+            fin.seek(512)
+            while True:
+                blk = fin.read(16384)
+                if not blk:
+                    break
+                if len(blk) != 16384:
+                    raise ConversionError(f"Truncated 16 KiB block in `{src_path.name}`.")
+                linear = deinterleave_smd_block(blk)
+                fout.write(linear)
+                written += len(linear)
+    except ConversionError:
+        dst_path.unlink(missing_ok=True)
+        raise
+    except OSError as exc:
+        dst_path.unlink(missing_ok=True)
+        raise ConversionError(f"Failed deinterleaving `{src_path.name}`: {exc}") from exc
+
+    _verify_nonzero_output(dst_path, "smd_deinterleave")
+    return written
+
+
+def _has_pce_copier_header(file_path: Path) -> bool:
+    """Return True if a PC Engine / SuperGrafx `.pce`/`.sgx` ROM has a 512-byte copier header."""
+    if file_path.suffix.lower() not in (".pce", ".sgx"):
+        return False
+    try:
+        size = file_path.stat().st_size
+    except OSError:
+        return False
+    return size > 512 and (size % 8192 == 512)
+
+
+class GenesisSmdStrategy(ConversionStrategy):
+    """Strategy for Sega Genesis / 32X Super Magic Drive interleaved `.smd` -> linear `.md`/`.32x`."""
+
+    def matches(self, item: IdentificationResult, config: PipelineConfig) -> bool:
+        return bool(
+            item.system_id in ("genesis", "sega32x")
+            and item.system_id in config.systems
+            and config.conversion.deinterleave_smd
+            and _is_smd_interleaved_path(item.primary_file)
+        )
+
+    def plan(
+        self,
+        item: IdentificationResult,
+        job_dir: Path,
+        config: PipelineConfig,
+        from_archive: bool = False,
+        archive_ext: str = "",
+        psx_multidisc_peers: int = 1,
+    ) -> ConversionPlan:
+        assert item.system_id is not None
+        sys_id = item.system_id
+        clean_stem = effective_rom_stem(item)
+        out_ext = ".32x" if sys_id == "sega32x" else ".md"
+        out_path = job_dir / f"{clean_stem}{out_ext}"
+        dest_dir = config.system_dest_dir(sys_id)
+        prefix = _archive_prefix(item, config, from_archive)
+        return ConversionPlan(
+            artifact=ConversionArtifact(
+                system_id=sys_id,
+                output_files=(out_path,),
+                converted=True,
+                tool_used="smd_deinterleave",
+                summary=f"Deinterleave `{item.primary_file.name}` -> `{out_path.name}`",
+            ),
+            action_description=f"{prefix}Deinterleave .smd -> linear {out_ext} -> {dest_dir}",
+        )
+
+    def execute(
+        self,
+        item: IdentificationResult,
+        job_dir: Path,
+        config: PipelineConfig,
+    ) -> ConversionArtifact:
+        assert item.system_id is not None
+        sys_id = item.system_id
+        clean_stem = effective_rom_stem(item)
+        out_ext = ".32x" if sys_id == "sega32x" else ".md"
+        job_dir.mkdir(parents=True, exist_ok=True)
+        out_path = _unique_staging_output(job_dir, clean_stem, out_ext)
+        deinterleave_smd_to_md(item.primary_file, out_path)
+        return ConversionArtifact(
+            system_id=sys_id,
+            output_files=(out_path,),
+            converted=True,
+            tool_used="smd_deinterleave",
+            summary=f"Deinterleaved `{item.primary_file.name}` -> linear `{out_path.name}`",
+        )
+
+
+class PcEngineHeaderStrategy(ConversionStrategy):
+    """Optional 512-byte copier header stripper for PC Engine / TurboGrafx-16 (`.pce`, `.sgx`)."""
+
+    def matches(self, item: IdentificationResult, config: PipelineConfig) -> bool:
+        return bool(
+            item.system_id == "pcengine"
+            and "pcengine" in config.systems
+            and config.conversion.strip_pce_header
+            and _has_pce_copier_header(item.primary_file)
+        )
+
+    def plan(
+        self,
+        item: IdentificationResult,
+        job_dir: Path,
+        config: PipelineConfig,
+        from_archive: bool = False,
+        archive_ext: str = "",
+        psx_multidisc_peers: int = 1,
+    ) -> ConversionPlan:
+        ext = item.primary_file.suffix.lower()
+        clean_stem = effective_rom_stem(item)
+        out_path = job_dir / f"{clean_stem}{ext}"
+        dest_dir = config.system_dest_dir("pcengine")
+        prefix = _archive_prefix(item, config, from_archive)
+        return ConversionPlan(
+            artifact=ConversionArtifact(
+                system_id="pcengine",
+                output_files=(out_path,),
+                converted=True,
+                tool_used="pce_strip_header",
+                summary=f"Strip 512B copier header -> `{out_path.name}`",
+            ),
+            action_description=f"{prefix}Strip 512B copier header ({ext}) -> {dest_dir}",
+        )
+
+    def execute(
+        self,
+        item: IdentificationResult,
+        job_dir: Path,
+        config: PipelineConfig,
+    ) -> ConversionArtifact:
+        primary = item.primary_file
+        ext = primary.suffix.lower()
+        clean_stem = effective_rom_stem(item)
+        job_dir.mkdir(parents=True, exist_ok=True)
+        out_path = _unique_staging_output(job_dir, clean_stem, ext)
+        try:
+            with primary.open("rb") as fin, out_path.open("wb") as fout:
+                fin.seek(512)
+                shutil.copyfileobj(fin, fout, length=262144)
+        except OSError as exc:
+            out_path.unlink(missing_ok=True)
+            raise ConversionError(f"Failed stripping 512B PCE header from `{primary.name}`: {exc}") from exc
+        _verify_nonzero_output(out_path, "pce_strip_header")
+        return ConversionArtifact(
+            system_id="pcengine",
+            output_files=(out_path,),
+            converted=True,
+            tool_used="pce_strip_header",
+            summary=f"Stripped 512B copier header from `{primary.name}` -> `{out_path.name}`",
+        )
+
+
+def _stage_clean_ps3_tree(
+    sfo_path: Path,
+    companion_files: tuple[Path, ...],
+    dest_root: Path,
+) -> int:
+    """Stage a PlayStation 3 Jailbreak folder tree (`PS3_GAME/`, `PS3_DISC.SFB`, etc.) into `dest_root`."""
+    ps3_game_dir = sfo_path.resolve().parent
+    all_files = (sfo_path.resolve(), *(c.resolve() for c in companion_files))
+    # Determine whether files live under `<GameRoot>/PS3_GAME/...` or directly inside `PS3_GAME/`
+    parent_root = ps3_game_dir.parent
+    has_outer_root = any(not f.is_relative_to(ps3_game_dir) and f.is_relative_to(parent_root) for f in all_files)
+    if has_outer_root or ps3_game_dir.name.lower() == "ps3_game":
+        # Preserve `PS3_GAME/...` subfolder inside `dest_root`
+        src_root = parent_root
+    else:
+        src_root = ps3_game_dir
+
+    if dest_root.exists():
+        shutil.rmtree(dest_root, ignore_errors=True)
+    dest_root.mkdir(parents=True, exist_ok=True)
+
+    staged = 0
+    for f in all_files:
+        if not f.is_file():
+            continue
+        try:
+            rel = f.relative_to(src_root)
+        except ValueError:
+            continue
+        _link_or_copy_file(f, dest_root / rel)
+        staged += 1
+    return staged
+
+
+class Ps3Strategy(ConversionStrategy):
+    """Strategy for PlayStation 3 (`ps3`: clean `.iso`, `PS3_GAME/` JB folder, or `.pkg` + `.rap`)."""
+
+    def matches(self, item: IdentificationResult, config: PipelineConfig) -> bool:
+        return item.system_id == "ps3" and "ps3" in config.systems
+
+    @staticmethod
+    def _is_jb_folder(item: IdentificationResult) -> bool:
+        return (
+            item.primary_file.name.lower() == "param.sfo"
+            and item.primary_file.parent.name.lower() == "ps3_game"
+        )
+
+    def _folder_name(self, item: IdentificationResult) -> str:
+        if item.canonical_stem:
+            return item.canonical_stem
+        if item.internal_title:
+            return item.internal_title
+        parent = item.primary_file.parent.parent.name
+        cleaned = sanitize_rom_stem(parent) if parent else ""
+        if cleaned and not re.match(r"^(?:job_|_inspect_|src_|ps3_game$)", cleaned, re.IGNORECASE):
+            return cleaned
+        return item.product_serial or "PS3_Game"
+
+    def plan(
+        self,
+        item: IdentificationResult,
+        job_dir: Path,
+        config: PipelineConfig,
+        from_archive: bool = False,
+        archive_ext: str = "",
+        psx_multidisc_peers: int = 1,
+    ) -> ConversionPlan:
+        primary = item.primary_file
+        ext = primary.suffix.lower()
+        dest_dir = config.system_dest_dir("ps3")
+        prefix = _archive_prefix(item, config, from_archive)
+
+        if self._is_jb_folder(item):
+            folder_name = self._folder_name(item)
+            out_dir = job_dir / folder_name
+            return ConversionPlan(
+                artifact=ConversionArtifact(
+                    system_id="ps3",
+                    output_files=(out_dir,),
+                    converted=True,
+                    is_directory=True,
+                    summary=f"PS3 JB folder `{folder_name}/` ready",
+                ),
+                action_description=f"{prefix}Route clean PS3 JB folder ({folder_name}/) -> {dest_dir}",
+            )
+
+        out_files = (primary, *item.companion_files) if ext == ".pkg" else (primary,)
+        rap_note = " + .rap" if (ext == ".pkg" and item.companion_files) else ""
+        return ConversionPlan(
+            artifact=ConversionArtifact(
+                system_id="ps3",
+                output_files=out_files,
+                converted=False,
+                summary=f"PS3 {ext} ready ({primary.name})",
+            ),
+            action_description=f"{prefix}Route {ext}{rap_note} as-is -> {dest_dir}",
+        )
+
+    def execute(
+        self,
+        item: IdentificationResult,
+        job_dir: Path,
+        config: PipelineConfig,
+    ) -> ConversionArtifact:
+        if not self._is_jb_folder(item):
+            return self.plan(item, job_dir, config).artifact
+
+        folder_name = self._folder_name(item)
+        job_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = job_dir / folder_name
+        staged = _stage_clean_ps3_tree(item.primary_file, item.companion_files, out_dir)
+        if staged <= 0:
+            raise ConversionError(f"Failed staging PS3 JB folder from `{item.primary_file}`.")
+        return ConversionArtifact(
+            system_id="ps3",
+            output_files=(out_dir,),
+            converted=True,
+            is_directory=True,
+            summary=f"Prepared clean PS3 JB folder `{folder_name}/` ({staged} files)",
+        )
+
+
 class CartridgeDefaultStrategy(ConversionStrategy):
     """Fallback strategy for cartridge and other systems (`gba`, `nds`, `n64`, `snes`, `nes`, etc.)."""
 
@@ -2456,6 +2807,9 @@ CONVERSION_STRATEGIES: tuple[ConversionStrategy, ...] = (
     Ctr3dsStrategy(),
     WiiUStrategy(),
     PsVitaStrategy(),
+    Ps3Strategy(),
+    GenesisSmdStrategy(),
+    PcEngineHeaderStrategy(),
     CartridgeDefaultStrategy(),
 )
 

@@ -26,7 +26,12 @@ from src.archive_handler import (
     inspect_archive,
     is_archive,
 )
-from src.constants import IGNORED_FILENAMES, IGNORED_SIDECAR_EXTENSIONS, PATCH_EXTENSIONS
+from src.constants import (
+    IGNORED_FILENAMES,
+    IGNORED_SIDECAR_EXTENSIONS,
+    PATCH_EXTENSIONS,
+    is_ignored_sidecar_file,
+)
 from src.converter import sanitize_rom_stem
 from src.identifier import parse_cue_sheet, parse_cue_tracks, parse_gdi_sheet
 from src.models import PipelineConfig, RoutingOutcome
@@ -603,7 +608,7 @@ def _pick_rom_file_from_dir(extract_dir: Path) -> Path:
         for p in sorted(extract_dir.rglob("*"))
         if p.is_file()
         and p.name.lower() not in IGNORED_FILENAMES
-        and p.suffix.lower() not in IGNORED_SIDECAR_EXTENSIONS
+        and not is_ignored_sidecar_file(p)
         and p.suffix.lower() not in PATCH_EXTENSIONS
     ]
     if not files:

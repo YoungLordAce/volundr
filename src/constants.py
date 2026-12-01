@@ -31,18 +31,72 @@ ARCADE_IGNORABLE_SIDECAR_EXTENSIONS: frozenset[str] = frozenset({
     ".jpg", ".jpeg", ".png", ".ini",
 })
 
-# Non-ROM promo, document, checksum, and OS metadata sidecar extensions
+# Non-ROM promo, document, checksum, and OS metadata sidecar extensions.
+# Note: `.md` is intentionally NOT unconditionally ignored here because Sega Genesis /
+# Mega Drive ROMs use `.md`; Markdown docs (`README.md`, `CHANGELOG.md`, small plain-text
+# `.md` files) are filtered via `is_ignored_sidecar_file()`.
 NON_ROM_SIDECAR_EXTENSIONS: frozenset[str] = frozenset({
-    ".txt", ".nfo", ".diz", ".md", ".htm", ".html", ".url",
+    ".txt", ".nfo", ".diz", ".htm", ".html", ".url",
     ".desktop", ".lnk", ".website", ".webloc", ".torrent",
     ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".ico",
     ".sfv", ".md5", ".sha1", ".par2", ".ini", ".db", ".ds_store", ".json",
+})
+
+# Common Markdown documentation stems that should always be treated as non-ROM sidecars
+MARKDOWN_DOC_STEMS: frozenset[str] = frozenset({
+    "readme", "read_me", "read-me", "read me",
+    "license", "licence", "changelog", "changes", "history",
+    "notes", "info", "install", "credits", "instructions",
+    "manual", "faq", "todo", "contributing", "notice", "copying",
 })
 
 # Full sidecar set skipped when scanning extracted console directories/archives
 IGNORED_SIDECAR_EXTENSIONS: frozenset[str] = (
     NON_ROM_SIDECAR_EXTENSIONS | CD_SUBCHANNEL_EXTENSIONS
 )
+
+
+def is_ignored_sidecar_file(path) -> bool:
+    """
+    Return True if `path` is a non-ROM sidecar (text/image/checksum/subchannel or Markdown doc).
+    Carefully distinguishes Markdown docs (`README.md`, small UTF-8 text `.md`) from binary
+    Sega Genesis / Mega Drive `.md` ROMs.
+    """
+    ext = path.suffix.lower()
+    if ext in IGNORED_SIDECAR_EXTENSIONS:
+        return True
+    if ext != ".md":
+        return False
+
+    stem_low = path.stem.strip().lower()
+    try:
+        if path.is_file():
+            size = path.stat().st_size
+            with path.open("rb") as fh:
+                head = fh.read(min(max(size, 0), 0x200))
+            # Never ignore a binary Sega Genesis / Mega Drive / 32X ROM
+            if len(head) >= 0x110 and (
+                head[0x100:0x105] == b"SEGA "
+                or b"SEGA MEGA DRIVE" in head[0x100:0x120]
+                or b"SEGA GENESIS" in head[0x100:0x120]
+                or b"SEGA 32X" in head[0x100:0x110]
+            ):
+                return False
+            if stem_low in MARKDOWN_DOC_STEMS:
+                return True
+            # Small plain-text UTF-8 `.md` file without NUL bytes -> Markdown doc sidecar
+            if 0 < size < 32768 and b"\x00" not in head:
+                try:
+                    text = head.decode("utf-8")
+                    printable = sum(1 for ch in text if ch.isprintable() or ch in "\r\n\t")
+                    if text and (printable / len(text)) >= 0.95:
+                        return True
+                except UnicodeDecodeError:
+                    pass
+            return False
+    except OSError:
+        pass
+    return stem_low in MARKDOWN_DOC_STEMS
 
 # OS placeholder and metadata filenames ignored across watcher, switch bundler, and router
 IGNORED_FILENAMES: frozenset[str] = frozenset({
@@ -195,6 +249,71 @@ WATCH_PLATFORM_BUCKET_SYSTEM_MAP: dict[str, str] = {
     "msx": "msx",
     "ngp": "ngp",
     "ngpc": "ngpc",
+}
+
+# All built-in console/platform defaults: `system_id -> (default_folder, default_archive_policy)`.
+# Merged into `PipelineConfig.systems` by `load_config()` whenever
+# `[general].auto_register_builtin_systems` is enabled (default True), allowing existing
+# user `config.toml` files to support all 49 platforms without manual copy-pasting.
+DEFAULT_BUILTIN_SYSTEMS: dict[str, tuple[str, str]] = {
+    # Arcade (5-way FBNeo split)
+    "cps1": ("cps1", "passthrough"),
+    "cps2": ("cps2", "passthrough"),
+    "cps3": ("cps3", "passthrough"),
+    "neogeo": ("neogeo", "passthrough"),
+    "fbneo": ("fbneo", "passthrough"),
+    # Sony
+    "psx": ("psx", "extract"),
+    "ps2": ("ps2", "extract"),
+    "ps3": ("ps3", "extract"),
+    "psp": ("psp", "extract"),
+    "psvita": ("psvita", "extract"),
+    # Nintendo home & optical
+    "nes": ("nes", "extract"),
+    "snes": ("snes", "extract"),
+    "n64": ("n64", "extract"),
+    "gc": ("gc", "extract"),
+    "wii": ("wii", "extract"),
+    "wiiu": ("wiiu", "extract"),
+    "switch": ("switch", "extract"),
+    # Nintendo handhelds
+    "gb": ("gb", "extract"),
+    "gbc": ("gbc", "extract"),
+    "gba": ("gba", "extract"),
+    "virtualboy": ("virtualboy", "extract"),
+    "nds": ("nds", "extract"),
+    "3ds": ("3ds", "extract"),
+    # Sega
+    "sg1000": ("sg1000", "extract"),
+    "sms": ("sms", "extract"),
+    "gamegear": ("gamegear", "extract"),
+    "genesis": ("genesis", "extract"),
+    "sega32x": ("sega32x", "extract"),
+    "segacd": ("segacd", "extract"),
+    "saturn": ("saturn", "extract"),
+    "dreamcast": ("dreamcast", "extract"),
+    # NEC
+    "pcengine": ("pcengine", "extract"),
+    "pcenginecd": ("pcenginecd", "extract"),
+    # SNK & Bandai
+    "neogeocd": ("neogeocd", "extract"),
+    "ngp": ("ngp", "extract"),
+    "ngpc": ("ngpc", "extract"),
+    "wonderswan": ("wonderswan", "extract"),
+    "wonderswancolor": ("wonderswancolor", "extract"),
+    # Atari
+    "atari2600": ("atari2600", "extract"),
+    "atari5200": ("atari5200", "extract"),
+    "atari7800": ("atari7800", "extract"),
+    "lynx": ("lynx", "extract"),
+    "jaguar": ("jaguar", "extract"),
+    # Classic / Other
+    "colecovision": ("colecovision", "extract"),
+    "msx": ("msx", "extract"),
+    "vectrex": ("vectrex", "extract"),
+    "3do": ("3do", "extract"),
+    "cdi": ("cdi", "extract"),
+    "xbox": ("xbox", "extract"),
 }
 
 

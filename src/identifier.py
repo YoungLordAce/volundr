@@ -33,7 +33,7 @@ from src.binary_headers import (
     sniff_binary_header,
     sniff_corrupt_or_html,
 )
-from src.constants import IGNORED_FILENAMES, IGNORED_SIDECAR_EXTENSIONS
+from src.constants import IGNORED_FILENAMES, IGNORED_SIDECAR_EXTENSIONS, is_ignored_sidecar_file
 from src.ctr_decrypt import inspect_3ds_header, inspect_cia_header
 from src.models import DetectionMethod, IdentificationResult
 from src.runner import run_capture
@@ -47,6 +47,12 @@ from src.switch_bundler import (
 # Unambiguous single-system file extensions (Tier-4 fallback when Tier-1 magic is absent)
 UNAMBIGUOUS_EXTENSION_MAP: dict[str, str] = {
     # Nintendo handhelds
+    ".gb": "gb",
+    ".sgb": "gb",
+    ".gbc": "gbc",
+    ".cgb": "gbc",
+    ".vb": "virtualboy",
+    ".vboy": "virtualboy",
     ".gba": "gba",
     ".agb": "gba",
     ".nds": "nds",
@@ -86,6 +92,33 @@ UNAMBIGUOUS_EXTENSION_MAP: dict[str, str] = {
     ".xci": "switch",
     ".nsz": "switch",
     ".xcz": "switch",
+    # Sega cartridges & handhelds
+    ".md": "genesis",
+    ".gen": "genesis",
+    ".smd": "genesis",
+    ".32x": "sega32x",
+    ".sms": "sms",
+    ".gg": "gamegear",
+    ".sg": "sg1000",
+    # NEC / SNK / Bandai handhelds & cartridges
+    ".pce": "pcengine",
+    ".sgx": "pcengine",
+    ".ngp": "ngp",
+    ".ngc": "ngpc",
+    ".ws": "wonderswan",
+    ".wsc": "wonderswancolor",
+    # Atari / Classic consoles & home computers
+    ".a26": "atari2600",
+    ".a52": "atari5200",
+    ".a78": "atari7800",
+    ".lnx": "lynx",
+    ".lyx": "lynx",
+    ".j64": "jaguar",
+    ".jag": "jaguar",
+    ".col": "colecovision",
+    ".mx1": "msx",
+    ".mx2": "msx",
+    ".vec": "vectrex",
     # Sony PS Vita
     ".vpk": "psvita",
     ".dpt": "psvita",
@@ -99,7 +132,7 @@ COMPRESSED_SWITCH_EXTENSIONS: frozenset[str] = frozenset({".nsz", ".xcz"})
 # Extensions requiring binary magic / header inspection
 AMBIGUOUS_DISC_EXTENSIONS: frozenset[str] = frozenset({
     ".iso", ".bin", ".img", ".mdf", ".raw", ".ciso", ".cso", ".zso",
-    ".rvz", ".wia", ".gcz", ".pbp", ".chd", ".pkg",
+    ".rvz", ".wia", ".gcz", ".pbp", ".chd", ".pkg", ".cdi",
 })
 
 # Binary Magic Constants
@@ -1060,7 +1093,42 @@ def _inspect_iso9660(
         except TruncatedPreviewError:
             root_entries = {}
 
-    # 2. PSP Check via PVD System Identifier or Root Directory
+    # 2. PS3 Check (`PS3_DISC.SFB` or `PS3_GAME` in ISO9660 root)
+    if "PS3_DISC.SFB" in root_entries or "PS3_GAME" in root_entries:
+        try:
+            ps3_sfo = read_iso9660_file(reader, ("PS3_GAME", "PARAM.SFO"))
+        except TruncatedPreviewError:
+            ps3_sfo = None
+        meta = parse_psp_sfo_metadata(ps3_sfo) if ps3_sfo else OpticalMetadata()
+        return (
+            "ps3",
+            DetectionMethod.ISO9660_INSPECTION,
+            "ISO9660 root directory contains PlayStation 3 structure (`PS3_DISC.SFB` / `PS3_GAME`)",
+            "dvd",
+            meta,
+        )
+
+    # 2b. Neo Geo CD Check (`NEO-GEO` system ID or `IPL.TXT` + `ABS.TXT`/`CPY.TXT`/`BIB.TXT`)
+    if (
+        "NEO-GEO" in sys_ident
+        or (
+            "IPL.TXT" in root_entries
+            and any(k in root_entries for k in ("ABS.TXT", "CPY.TXT", "BIB.TXT"))
+        )
+    ):
+        return (
+            "neogeocd",
+            DetectionMethod.ISO9660_INSPECTION,
+            (
+                f"Neo Geo CD ISO9660 (`{sys_ident}` / `IPL.TXT`)"
+                if "NEO-GEO" in sys_ident
+                else "Neo Geo CD ISO9660 root directory (`IPL.TXT` + `ABS.TXT`/`CPY.TXT`)"
+            ),
+            "cd",
+            OpticalMetadata(),
+        )
+
+    # 2c. PSP Check via PVD System Identifier or Root Directory
     if "PSP GAME" in sys_ident:
         meta = _extract_psp_iso_metadata(reader, root_entries)
         return (
@@ -1479,7 +1547,85 @@ def _sniff_disc_image_with_meta(
                     OpticalMetadata(),
                 )
 
-            # 5. PSP vs PS1 vs PS2 via ISO9660 PVD & `SYSTEM.CNF`
+            # 4b. 3DO Opera FS Volume Header (`\x01ZZZZZ\x01` at Sector 0 offset 0x00)
+            if any(s.startswith(b"\x01ZZZZZ\x01") for s in header_slices):
+                opera_buf = sec0 if sec0.startswith(b"\x01ZZZZZ\x01") else (
+                    reader.read_raw(0x10, 0x60) if raw0[0x10:0x30].startswith(b"\x01ZZZZZ\x01") else raw0
+                )
+                vol_label = (
+                    opera_buf[0x28:0x48].split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip()
+                    if len(opera_buf) >= 0x48
+                    else ""
+                )
+                opera_title = vol_label if (vol_label and vol_label.lower() != "cd-rom") else None
+                return (
+                    "3do",
+                    DetectionMethod.BINARY_MAGIC,
+                    "3DO Opera FS header (`\\x01ZZZZZ\\x01`) in sector 0",
+                    "cd",
+                    OpticalMetadata(internal_title=opera_title),
+                )
+
+            # 4c. PlayStation 3 optical disc header (`PlayStation3` at Sector 0/1)
+            if b"PlayStation3" in sec0[:64] or b"PlayStation3" in sec1[:64] or b"PlayStation3" in raw0[:64]:
+                ps3_meta = OpticalMetadata()
+                if reader.has_iso9660_pvd:
+                    try:
+                        ps3_sfo = read_iso9660_file(reader, ("PS3_GAME", "PARAM.SFO"))
+                    except TruncatedPreviewError:
+                        ps3_sfo = None
+                    if ps3_sfo:
+                        ps3_meta = parse_psp_sfo_metadata(ps3_sfo)
+                return (
+                    "ps3",
+                    DetectionMethod.BINARY_MAGIC,
+                    "PlayStation 3 optical disc signature (`PlayStation3`)",
+                    "dvd",
+                    ps3_meta,
+                )
+
+            # 4d. Original Xbox XDVDFS (`MICROSOFT*XBOX*MEDIA` at `0x10000` or Redump `0x18310000`)
+            if base_byte_offset == 0:
+                for xbox_off, xbox_kind in (
+                    (0x10000, "XISO XDVDFS at `0x10000`"),
+                    (0x18310000, "Redump XDVDFS at `0x18310000`"),
+                ):
+                    if actual_size >= xbox_off + 20:
+                        fh.seek(xbox_off)
+                        if fh.read(20) == b"MICROSOFT*XBOX*MEDIA":
+                            return (
+                                "xbox",
+                                DetectionMethod.BINARY_MAGIC,
+                                f"Original Xbox `{xbox_kind}` (`MICROSOFT*XBOX*MEDIA`)",
+                                "dvd",
+                                OpticalMetadata(),
+                            )
+
+            # 4e. Philips CD-i CD-RTOS Volume Descriptor (`\x01CD-I ` at Sector 16)
+            for cdi_sec_sz, cdi_data_off in (
+                (2352, 24),
+                (2352, 16),
+                (2048, 0),
+                (2448, 24),
+                (2448, 16),
+                (2448, 0),
+                (2336, 8),
+            ):
+                cdi_pos = base_byte_offset + 16 * cdi_sec_sz + cdi_data_off
+                if cdi_pos + 72 <= actual_size:
+                    fh.seek(cdi_pos)
+                    cdi_hdr = fh.read(72)
+                    if len(cdi_hdr) >= 6 and cdi_hdr[:6] == b"\x01CD-I ":
+                        cdi_vol = cdi_hdr[40:72].split(b"\x00", 1)[0].decode("latin-1", errors="ignore").strip()
+                        return (
+                            "cdi",
+                            DetectionMethod.BINARY_MAGIC,
+                            f"Philips CD-i CD-RTOS Volume Descriptor (`\\x01CD-I ` at Sector 16)",
+                            "cd",
+                            OpticalMetadata(internal_title=cdi_vol or None),
+                        )
+
+            # 5. PSP vs PS1 vs PS2 vs PS3 vs Neo Geo CD via ISO9660 PVD & `SYSTEM.CNF`
             if reader.has_iso9660_pvd:
                 sys_id, method, reason, media, iso_meta = _inspect_iso9660(
                     reader,
@@ -1489,6 +1635,49 @@ def _sniff_disc_image_with_meta(
                 )
                 if sys_id is not None:
                     return sys_id, method, reason, media, iso_meta
+
+            # 6. Sega Dreamcast DiscJuggler `.cdi` (footer `0x80000004..0x80000006` and/or `SEGA SEGAKATANA` scan)
+            if base_byte_offset == 0:
+                cdi_ver: int | None = None
+                if actual_size >= 8:
+                    fh.seek(actual_size - 8)
+                    cdi_tail = fh.read(8)
+                    if len(cdi_tail) == 8:
+                        cand_ver = int.from_bytes(cdi_tail[:4], "little")
+                        if cand_ver in (0x80000004, 0x80000005, 0x80000006):
+                            cdi_ver = cand_ver
+                if cdi_ver is not None or ext == ".cdi":
+                    scan_limit = min(actual_size, 4 * 1024 * 1024)
+                    fh.seek(0)
+                    scanned = 0
+                    overlap = b""
+                    while scanned < scan_limit:
+                        chunk = fh.read(min(262144, scan_limit - scanned))
+                        if not chunk:
+                            break
+                        window = overlap + chunk
+                        hit_idx = window.find(b"SEGA SEGAKATANA")
+                        if hit_idx != -1:
+                            dc_slice = window[hit_idx : hit_idx + 0x100]
+                            if len(dc_slice) < 0x100:
+                                dc_slice += fh.read(0x100 - len(dc_slice))
+                            return (
+                                "dreamcast",
+                                DetectionMethod.BINARY_MAGIC,
+                                "Dreamcast DiscJuggler `.cdi` (`SEGA SEGAKATANA` IP.BIN)",
+                                "cd",
+                                parse_dreamcast_metadata(dc_slice),
+                            )
+                        overlap = chunk[-32:]
+                        scanned += len(chunk)
+                    if cdi_ver is not None:
+                        return (
+                            "dreamcast",
+                            DetectionMethod.BINARY_MAGIC,
+                            f"Dreamcast DiscJuggler `.cdi` footer (`0x{cdi_ver:08X}`)",
+                            "cd",
+                            OpticalMetadata(),
+                        )
 
             return (
                 None,
@@ -1908,7 +2097,7 @@ def identify_single_file(
     if isinstance(bin_hit, BinaryHeaderMatch):
         return _build_binary_header_result(file_path, bin_hit)
 
-    # 3b. Tier 1 — Sony `.pkg` package (`\x7fPKG` + Content ID at 0x30 + embedded `\x00PSF`)
+    # 3b. Tier 1 — Sony `.pkg` package (`\x7fPKG`: PS Vita `pkg_type == 2` or PS3 `pkg_type == 1`)
     try:
         with file_path.open("rb") as _fh:
             _lead4 = _fh.read(4)
@@ -1936,12 +2125,26 @@ def identify_single_file(
                 internal_title=v_title,
                 product_serial=v_tid,
             )
+        ps3_pkg = _inspect_ps3_pkg_header(file_path)
+        if ps3_pkg is not None:
+            p3_tid, p3_title, p3_cid, p3_reason = ps3_pkg
+            rap_companions = _find_ps3_rap_companions(file_path, p3_cid)
+            return IdentificationResult(
+                system_id="ps3",
+                method=DetectionMethod.BINARY_MAGIC,
+                confidence="high",
+                reason=p3_reason,
+                primary_file=file_path,
+                companion_files=rap_companions,
+                internal_title=p3_title,
+                product_serial=p3_tid,
+            )
         if ext == ".pkg":
             return IdentificationResult(
                 system_id=None,
                 method=DetectionMethod.UNIDENTIFIED,
                 confidence="low",
-                reason=f"`.pkg` file `{file_path.name}` is not a recognized PS Vita package",
+                reason=f"`.pkg` file `{file_path.name}` is not a recognized PS Vita or PS3 package",
                 primary_file=file_path,
             )
 
@@ -2592,6 +2795,138 @@ def _detect_psvita_trees(
     return results
 
 
+_PS3_TITLE_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9])((?:BL|BC|NP)[A-Z]{2}\d{5}|[A-Z]{4}\d{5})(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _find_ps3_rap_companions(pkg_path: Path, content_id: str | None = None) -> tuple[Path, ...]:
+    """Find any companion `.rap` license file next to a PlayStation 3 `.pkg`."""
+    parent = pkg_path.resolve().parent
+    if not parent.is_dir():
+        return ()
+    candidates: list[Path] = []
+    if content_id:
+        rap_cid = _find_case_insensitive_file(parent, f"{content_id}.rap")
+        if rap_cid is not None:
+            candidates.append(rap_cid.resolve())
+    rap_stem = _find_case_insensitive_file(parent, f"{pkg_path.stem}.rap")
+    if rap_stem is not None:
+        candidates.append(rap_stem.resolve())
+    pkg_res = pkg_path.resolve()
+    return tuple(dict.fromkeys(c for c in candidates if c.is_file() and c != pkg_res))
+
+
+def _inspect_ps3_pkg_header(
+    file_path: Path,
+) -> tuple[str | None, str | None, str | None, str] | None:
+    """
+    Inspect a PlayStation 3 `.pkg` file (`\\x7fPKG` magic at `0x00` and big-endian `pkg_type == 1`
+    at `0x06..0x08`). Returns `(title_id, clean_title, content_id, reason)` or `None`.
+    """
+    try:
+        with file_path.open("rb") as fh:
+            head = fh.read(65536)
+    except OSError:
+        return None
+
+    if len(head) < 0x54 or head[:4] != b"\x7fPKG":
+        return None
+
+    pkg_type = int.from_bytes(head[0x06:0x08], "big")
+    if pkg_type != 1:
+        return None
+
+    content_id = head[0x30:0x54].split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip()
+    m = _PS3_TITLE_ID_RE.search(content_id) or _PS3_TITLE_ID_RE.search(file_path.stem)
+
+    sfo_tid: str | None = None
+    sfo_title: str | None = None
+    psf_off = head.find(b"\x00PSF")
+    if psf_off != -1:
+        sfo_fields = parse_sfo_bytes(head[psf_off:])
+        raw_tid = str(sfo_fields.get("TITLE_ID", "")).strip().upper()
+        if re.fullmatch(r"[A-Z]{4}\d{5}", raw_tid):
+            sfo_tid = raw_tid
+        raw_t = str(sfo_fields.get("TITLE", "")).strip()
+        if raw_t:
+            sfo_title = _sanitize_wiiu_title(raw_t)
+
+    title_id = sfo_tid or (m.group(1).upper() if m else None)
+    cid_note = f"Content ID `{content_id}`" if content_id else (f"Title ID `{title_id}`" if title_id else "pkg_type=1")
+    return (
+        title_id,
+        sfo_title,
+        content_id or None,
+        f"Sony PlayStation 3 `.pkg` (`\\x7fPKG`, pkg_type=1, {cid_note})",
+    )
+
+
+def _detect_ps3_jb_trees(
+    root_resolved: Path,
+    all_files: list[Path],
+    claimed: set[Path],
+) -> list[IdentificationResult]:
+    """Pass 0d: Detect unpacked PlayStation 3 Jailbreak folder trees (`PS3_GAME/PARAM.SFO`)."""
+    results: list[IdentificationResult] = []
+    sfo_files = [
+        f for f in all_files
+        if f not in claimed
+        and f.name.lower() == "param.sfo"
+        and f.parent.name.lower() == "ps3_game"
+    ]
+    if not sfo_files:
+        return results
+
+    sfo_files.sort(key=lambda p: (len(p.parts), str(p).lower()))
+    for sfo_path in sfo_files:
+        if sfo_path in claimed:
+            continue
+        ps3_game_dir = sfo_path.parent
+        # Standard layout: `<GameRoot>/PS3_GAME/PARAM.SFO` (+ optional `PS3_DISC.SFB` / `PS3_UPDATE/`)
+        # If user dropped `PS3_GAME/` directly as `root_resolved`, keep `ps3_game_dir` as root.
+        game_root = ps3_game_dir.parent if ps3_game_dir != root_resolved else ps3_game_dir
+
+        try:
+            sfo_bytes = sfo_path.read_bytes()
+        except OSError:
+            sfo_bytes = b""
+        sfo_fields = parse_sfo_bytes(sfo_bytes)
+        raw_tid = str(sfo_fields.get("TITLE_ID", "")).strip().upper()
+        title_id = raw_tid if re.fullmatch(r"[A-Z]{4}\d{5}", raw_tid) else None
+        raw_title = str(sfo_fields.get("TITLE", "")).strip()
+        clean_title = _sanitize_wiiu_title(raw_title) if raw_title else None
+
+        tree_files: list[Path] = []
+        for f in all_files:
+            if f in claimed:
+                continue
+            if f.is_relative_to(game_root):
+                claimed.add(f)
+                if f.name.lower() in IGNORED_FILENAMES or (
+                    f.parent == game_root and is_ignored_sidecar_file(f)
+                ):
+                    continue
+                tree_files.append(f)
+
+        tid_note = f" [{title_id}]" if title_id else ""
+        title_note = f" `{clean_title}`" if clean_title else ""
+        results.append(
+            IdentificationResult(
+                system_id="ps3",
+                method=DetectionMethod.BINARY_MAGIC if (title_id or clean_title) else DetectionMethod.UNAMBIGUOUS_EXTENSION,
+                confidence="high",
+                reason=f"PlayStation 3 JB folder (`PS3_GAME/PARAM.SFO`{title_note}{tid_note}, {len(tree_files)} files)",
+                primary_file=sfo_path,
+                companion_files=tuple(f for f in tree_files if f != sfo_path),
+                internal_title=clean_title,
+                product_serial=title_id,
+            )
+        )
+    return results
+
+
 def _detect_wiiu_loadiine_trees(
     root_resolved: Path,
     candidate_dirs: list[Path],
@@ -2801,13 +3136,13 @@ def _detect_standalone_files(
     results: list[IdentificationResult] = []
     ordered_files = sorted(
         all_files,
-        key=lambda p: (0 if p.suffix.lower() == ".wbfs" else 1, str(p).lower()),
+        key=lambda p: (0 if p.suffix.lower() in (".wbfs", ".pkg") else 1, str(p).lower()),
     )
     for file_path in ordered_files:
         if file_path in claimed:
             continue
         if (
-            file_path.suffix.lower() in IGNORED_SIDECAR_EXTENSIONS
+            is_ignored_sidecar_file(file_path)
             or file_path.name.lower() in IGNORED_FILENAMES
         ):
             continue
@@ -2861,6 +3196,7 @@ def identify_directory(
     results.extend(_detect_wiiu_loadiine_trees(root_resolved, candidate_dirs, all_files, claimed))
     results.extend(_detect_wiiu_encrypted_nus_trees(root_resolved, candidate_dirs, all_files, claimed))
     results.extend(_detect_psvita_trees(root_resolved, all_files, claimed, project_root=project_root))
+    results.extend(_detect_ps3_jb_trees(root_resolved, all_files, claimed))
     results.extend(_detect_switch_family_bundles(all_files, claimed))
     results.extend(_detect_disc_descriptors(all_files, claimed, sizes, platform_hint=platform_hint))
     results.extend(

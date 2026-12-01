@@ -28,6 +28,14 @@ NINTENDO_LOGO_BYTES: bytes = bytes.fromhex(
 )
 GBA_NINTENDO_LOGO_PREFIX: bytes = NINTENDO_LOGO_BYTES[:32]
 
+# Official 48-byte Nintendo scrolling boot logo at `0x104..0x134` in Game Boy / Game Boy Color ROMs
+GB_NINTENDO_LOGO_BYTES: bytes = bytes.fromhex(
+    "CEED6666CC0D000B03730083000C000D"
+    "0008111F8889000EDCCC6EE6DDDDD999"
+    "BBBB67636E0EECCCDDDC999FBBB9333E"
+)
+_CD_SYNC_MAGIC: bytes = b"\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00"
+
 # Recognized Nintendo 3DS extensions (including standalone NCCH `.cxi` / `.cfa`)
 RECOGNIZED_3DS_EXTENSIONS: frozenset[str] = frozenset({
     ".3ds", ".cci", ".zcci", ".cxi", ".cfa", ".3dsx", ".cia",
@@ -719,6 +727,541 @@ def sniff_3ds(
     return None
 
 
+def sniff_gb_gbc(head: bytes) -> BinaryHeaderMatch | None:
+    """
+    Identify Game Boy (`gb`) and Game Boy Color (`gbc`) ROMs via the 48-byte Nintendo boot logo
+    at `0x104..0x134`, 8-bit header complement checksum at `0x14D`, and CGB flag at `0x143`.
+    """
+    if len(head) < 0x150:
+        return None
+    if head[0x104:0x134] != GB_NINTENDO_LOGO_BYTES:
+        return None
+
+    chk = 0
+    for b in head[0x134:0x14D]:
+        chk = (chk - b - 1) & 0xFF
+    if head[0x14D] != chk:
+        return None
+
+    cgb_flag = head[0x143]
+    is_gbc = cgb_flag in (0x80, 0xC0)
+    sys_id = "gbc" if is_gbc else "gb"
+    title_raw = head[0x134:0x143] if is_gbc else head[0x134:0x144]
+    title = _clean_ascii_field(title_raw)
+    label = (
+        "Game Boy Color (CGB-only)"
+        if cgb_flag == 0xC0
+        else ("Game Boy Color (CGB-enhanced)" if cgb_flag == 0x80 else "Game Boy")
+    )
+    return BinaryHeaderMatch(
+        system_id=sys_id,
+        reason=f"{label} Nintendo logo + valid header checksum (`0x{chk:02X}`, CGB=`0x{cgb_flag:02X}`)",
+        internal_title=title,
+        extra_flags={"cgb_flag": cgb_flag},
+    )
+
+
+def deinterleave_smd_block(block: bytes) -> bytes:
+    """Deinterleave a single 16 KiB (`0x4000`) Super Magic Drive `.smd` block into linear `.md` order."""
+    if len(block) != 16384:
+        raise ValueError(f"Expected 16384-byte SMD block, got {len(block)}")
+    out = bytearray(16384)
+    out[0::2] = block[8192:]
+    out[1::2] = block[:8192]
+    return bytes(out)
+
+
+def is_smd_interleaved_header(head: bytes, file_size: int) -> bool:
+    """Return True if `head` + `file_size` match a 512-byte Super Magic Drive `.smd` header."""
+    if file_size < 512 + 16384 or (file_size - 512) % 16384 != 0:
+        return False
+    if len(head) < 16:
+        return False
+    return head[8] == 0xAA and head[9] == 0xBB and head[10] in (0x06, 0x07)
+
+
+def _extract_sega_md_title_serial(linear_hdr: bytes) -> tuple[str | None, str | None]:
+    """Extract overseas/domestic title and product serial from a linear Genesis/32X header."""
+    title = None
+    serial = None
+    if len(linear_hdr) >= 0x180:
+        title = (
+            _clean_ascii_field(linear_hdr[0x150:0x180], allow_sjis=True)
+            or _clean_ascii_field(linear_hdr[0x120:0x150], allow_sjis=True)
+        )
+    if len(linear_hdr) >= 0x18E:
+        raw_ser = _clean_ascii_field(linear_hdr[0x180:0x18E])
+        if raw_ser:
+            # Normalize e.g. `GM 00001009-00` -> `GM-00001009-00`
+            compact = re.sub(r"\s+", "-", raw_ser.strip().upper())
+            if _PRINTABLE_SERIAL_RE.fullmatch(compact):
+                serial = compact
+    return title, serial
+
+
+def sniff_genesis_or_32x(
+    fh: BinaryIO,
+    head: bytes,
+    file_size: int,
+    *,
+    ext: str = "",
+) -> BinaryHeaderMatch | None:
+    """
+    Identify Sega Genesis / Mega Drive (`genesis`, linear `.md`/`.gen` or interleaved `.smd`)
+    and Sega 32X (`sega32x`, `SEGA 32X` at `0x100` or `MARS CHECK MODE` at `0x3C0`).
+
+    Carefully excludes Sega CD optical disc images (`.iso`, CD sync headers, `SEGADISCSYSTEM`,
+    `SEGABOOTDISC`, `SEGADATADISC`, and images containing an ISO9660 PVD).
+    """
+    if ext == ".iso" or file_size > 32 * 1024 * 1024 + 512:
+        return None
+    if len(head) >= 12 and head[:12] == _CD_SYNC_MAGIC:
+        return None
+    cd_prefixes = (
+        b"SEGADISCSYSTEM",
+        b"SEGABOOTDISC",
+        b"SEGADATADISC",
+        b"SEGA SEGASATURN",
+        b"SEGA SEGAKATANA",
+    )
+    if head[:16].startswith(cd_prefixes) or head[0x10:0x20].startswith(cd_prefixes):
+        return None
+
+    # Exclude raw/cooked CD images with an ISO9660 PVD at Sector 16
+    if file_size >= 0x9400:
+        for pvd_off in (0x8000, 0x9310, 0x9318):
+            try:
+                fh.seek(pvd_off)
+                if fh.read(6) == b"\x01CD001":
+                    return None
+            except OSError:
+                break
+
+    # 1. Sega 32X (`SEGA 32X` at 0x100 or `MARS CHECK MODE` at 0x3C0)
+    has_32x_100 = len(head) >= 0x110 and b"SEGA 32X" in head[0x100:0x110]
+    has_mars_3c0 = len(head) >= 0x3D0 and b"MARS CHECK MODE" in head[0x3C0:0x3D4]
+    if has_32x_100 or has_mars_3c0:
+        title, serial = _extract_sega_md_title_serial(head)
+        marker = "`SEGA 32X` + `MARS CHECK MODE`" if (has_32x_100 and has_mars_3c0) else (
+            "`SEGA 32X` at `0x100`" if has_32x_100 else "`MARS CHECK MODE` at `0x3C0`"
+        )
+        return BinaryHeaderMatch(
+            system_id="sega32x",
+            reason=f"Sega 32X cartridge header ({marker})",
+            internal_title=title,
+            product_serial=serial,
+            extra_flags={"format": "32x"},
+        )
+
+    # 2. Linear Sega Genesis / Mega Drive (`SEGA MEGA DRIVE` / `SEGA GENESIS` at 0x100)
+    if len(head) >= 0x110:
+        hdr_sig = head[0x100:0x110]
+        if (
+            hdr_sig.startswith((b"SEGA MEGA DRIVE", b"SEGA GENESIS", b"SEGA EVERDRIVE", b"SEGA SSF", b"SEGA MEGAWIFI"))
+            or (
+                hdr_sig.startswith(b"SEGA ")
+                and not hdr_sig.startswith((b"SEGA 32X", b"SEGA PICO", b"SEGA SEGASATURN", b"SEGA SEGAKATANA"))
+                and file_size >= 0x200
+            )
+        ):
+            title, serial = _extract_sega_md_title_serial(head)
+            sig_label = _clean_ascii_field(hdr_sig) or "SEGA"
+            return BinaryHeaderMatch(
+                system_id="genesis",
+                reason=f"Sega Genesis / Mega Drive header (`{sig_label}` at `0x100`)",
+                internal_title=title,
+                product_serial=serial,
+                extra_flags={"format": "md", "is_smd_interleaved": False},
+            )
+
+    # 3. Super Magic Drive interleaved `.smd` (`0xAA 0xBB` at 0x08 + 512B header + 16 KiB blocks)
+    if is_smd_interleaved_header(head, file_size):
+        title: str | None = None
+        serial: str | None = None
+        is_32x_smd = False
+        try:
+            fh.seek(512)
+            blk0 = fh.read(16384)
+            if len(blk0) == 16384:
+                linear0 = deinterleave_smd_block(blk0)
+                title, serial = _extract_sega_md_title_serial(linear0)
+                if b"SEGA 32X" in linear0[0x100:0x110] or b"MARS CHECK MODE" in linear0[0x3C0:0x3D4]:
+                    is_32x_smd = True
+        except OSError:
+            pass
+        sys_id = "sega32x" if is_32x_smd else "genesis"
+        return BinaryHeaderMatch(
+            system_id=sys_id,
+            reason="Sega Super Magic Drive interleaved `.smd` header (`0xAA 0xBB` at `0x08`)",
+            internal_title=title,
+            product_serial=serial,
+            extra_flags={"format": "smd", "is_smd_interleaved": True},
+        )
+
+    return None
+
+
+def sniff_sms_or_gg(
+    fh: BinaryIO,
+    file_size: int,
+    *,
+    ext: str = "",
+) -> BinaryHeaderMatch | None:
+    """
+    Identify Sega Master System (`sms`) and Game Gear (`gamegear`) ROMs via `"TMR SEGA"` at
+    `0x7FF0`, `0x3FF0`, or `0x1FF0` (+ optional 512-byte copier header) and region nibble at `+0x0F`.
+    """
+    if file_size < 0x2000 or file_size > 4 * 1024 * 1024 + 512:
+        return None
+
+    copier_off = 0x200 if (file_size % 1024 == 512) else 0
+    for base_off in (0x7FF0, 0x3FF0, 0x1FF0):
+        abs_off = base_off + copier_off
+        if abs_off + 16 > file_size:
+            continue
+        try:
+            fh.seek(abs_off)
+            blk = fh.read(16)
+        except OSError:
+            continue
+        if len(blk) < 16 or blk[:8] != b"TMR SEGA":
+            continue
+
+        region = (blk[0x0F] >> 4) & 0x0F
+        if region in (5, 6, 7):
+            sys_id = "gamegear"
+            sys_label = "Sega Game Gear"
+        elif region in (3, 4):
+            sys_id = "sms"
+            sys_label = "Sega Master System"
+        elif ext == ".gg":
+            sys_id = "gamegear"
+            sys_label = "Sega Game Gear"
+        else:
+            sys_id = "sms"
+            sys_label = "Sega Master System"
+
+        return BinaryHeaderMatch(
+            system_id=sys_id,
+            reason=f"{sys_label} header (`TMR SEGA` at `0x{abs_off:X}`, region nibble `{region}`)",
+            extra_flags={"region_nibble": region, "has_copier_header": bool(copier_off)},
+        )
+
+    return None
+
+
+def sniff_ngp_ngpc(head: bytes, *, ext: str = "") -> BinaryHeaderMatch | None:
+    """
+    Identify SNK Neo Geo Pocket (`ngp`) and Neo Geo Pocket Color (`ngpc`) ROMs via
+    `"COPYRIGHT BY SNK"` / `" LICENSED BY SNK"` at `0x00` and color mode byte at `0x23`
+    (`0x00` = NGP monochrome, `0x10` = NGPC color). Disambiguates `.ngc` from GameCube!
+    """
+    if len(head) < 0x30:
+        return None
+    if head[:16] not in (b"COPYRIGHT BY SNK", b" LICENSED BY SNK"):
+        return None
+
+    mode_byte = head[0x23]
+    if mode_byte == 0x10:
+        sys_id = "ngpc"
+        label = "Neo Geo Pocket Color"
+    elif mode_byte == 0x00:
+        sys_id = "ngp"
+        label = "Neo Geo Pocket"
+    else:
+        sys_id = "ngpc" if ext == ".ngc" else "ngp"
+        label = "Neo Geo Pocket Color" if sys_id == "ngpc" else "Neo Geo Pocket"
+
+    title = _clean_ascii_field(head[0x24:0x30])
+    return BinaryHeaderMatch(
+        system_id=sys_id,
+        reason=f"{label} SNK header (`0x23 = 0x{mode_byte:02X}`)",
+        internal_title=title,
+        extra_flags={"color_mode": mode_byte},
+    )
+
+
+def sniff_atari7800(head: bytes) -> BinaryHeaderMatch | None:
+    """Identify Atari 7800 `.a78` ROMs via `"ATARI7800"` magic at `0x01..0x0A`."""
+    if len(head) < 0x80 or head[1:10] != b"ATARI7800":
+        return None
+    title = _clean_ascii_field(head[0x11:0x31])
+    return BinaryHeaderMatch(
+        system_id="atari7800",
+        reason=f"Atari 7800 `.a78` header (`ATARI7800` at `0x01`, ver {head[0]})",
+        internal_title=title,
+        extra_flags={"header_version": head[0]},
+    )
+
+
+def sniff_lynx(head: bytes) -> BinaryHeaderMatch | None:
+    """Identify Atari Lynx `.lnx` ROMs via `"LYNX"` magic at `0x00..0x04` (64-byte header)."""
+    if len(head) < 64 or head[:4] != b"LYNX":
+        return None
+    ver = int.from_bytes(head[8:10], "little")
+    if ver not in (1, 2):
+        return None
+    title = _clean_ascii_field(head[10:42])
+    return BinaryHeaderMatch(
+        system_id="lynx",
+        reason=f"Atari Lynx `.lnx` header (`LYNX`, ver {ver})",
+        internal_title=title,
+        extra_flags={"header_version": ver},
+    )
+
+
+def sniff_jaguar(head: bytes, file_size: int) -> BinaryHeaderMatch | None:
+    """
+    Identify Atari Jaguar ROMs via Alpine/JagServer `"JAGR"` header at `0x00` or
+    standard Jaguar cartridge boot header at `0x0400` (ROM width + 68k entry in `0x00800000..0x00DFFFFF`).
+    """
+    if file_size > 16 * 1024 * 1024:
+        return None
+    if len(head) >= 16 and head[:4] == b"JAGR":
+        return BinaryHeaderMatch(
+            system_id="jaguar",
+            reason="Atari Jaguar `.jag` binary header (`JAGR`)",
+            extra_flags={"format": "jag"},
+        )
+    if len(head) >= 0x40C and file_size >= 0x2000:
+        width_field = head[0x400:0x404]
+        start_addr = int.from_bytes(head[0x404:0x408], "big")
+        boot_flags = int.from_bytes(head[0x408:0x40C], "big")
+        if (
+            width_field in (b"\x04\x04\x04\x04", b"\x02\x02\x02\x02", b"\x00\x00\x00\x04", b"\x04\x04\x04\x00")
+            and 0x00800000 <= start_addr < 0x00E00000
+            and boot_flags < 0x00100000
+        ):
+            return BinaryHeaderMatch(
+                system_id="jaguar",
+                reason=f"Atari Jaguar cartridge boot header at `0x0400` (entry `0x{start_addr:08X}`)",
+                extra_flags={"format": "j64", "entry_addr": start_addr},
+            )
+    return None
+
+
+def sniff_vectrex(head: bytes) -> BinaryHeaderMatch | None:
+    """Identify GCE / MB Vectrex ROMs via `"g GCE "` magic at `0x00..0x06`."""
+    if len(head) < 16 or head[:6] != b"g GCE ":
+        return None
+    year = _clean_ascii_field(head[6:10])
+    return BinaryHeaderMatch(
+        system_id="vectrex",
+        reason=f"Vectrex binary header (`g GCE ` at `0x00`{f', {year}' if year else ''})",
+        extra_flags={"copyright_year": year} if year else {},
+    )
+
+
+def sniff_virtualboy(
+    fh: BinaryIO,
+    file_size: int,
+    *,
+    ext: str = "",
+) -> BinaryHeaderMatch | None:
+    """
+    Identify Nintendo Virtual Boy ROMs via the 32-byte footer info block at `EOF - 0x220..EOF - 0x200`
+    (20B title, 5B zero reserved, 2B maker code, 4B game code) and V810 reset vector at `EOF - 0x10`.
+    """
+    if file_size < 0x400 or file_size > 16 * 1024 * 1024:
+        return None
+    is_pow2 = (file_size & (file_size - 1)) == 0
+    if not is_pow2 and not (ext in (".vb", ".vboy") and file_size % 0x400 == 0):
+        return None
+
+    try:
+        fh.seek(file_size - 0x220)
+        tail = fh.read(0x220)
+    except OSError:
+        return None
+    if len(tail) < 0x220:
+        return None
+
+    info = tail[:0x20]
+    reset_vec = tail[0x210:0x220]
+    # Bytes 20..25 are reserved NULs in all licensed & standard Virtual Boy headers
+    if info[20:25] != b"\x00\x00\x00\x00\x00":
+        return None
+    maker_raw = info[25:27]
+    code_raw = info[27:31]
+    if not all((0x30 <= b <= 0x39 or 0x41 <= b <= 0x5A) for b in maker_raw):
+        return None
+    if not all((0x30 <= b <= 0x39 or 0x41 <= b <= 0x5A) for b in code_raw):
+        return None
+    # Non-`.vb` files require a retail `'V'`-prefixed game code to eliminate false positives
+    if ext not in (".vb", ".vboy") and code_raw[0:1] != b"V":
+        return None
+
+    # Validate printable title and active V810 reset vector at `EOF - 0x10`
+    title_raw = info[:20]
+    if any(b < 0x20 and b != 0x00 for b in title_raw):
+        return None
+    title = _clean_ascii_field(title_raw, allow_sjis=True)
+    if not title or len(title) < 2:
+        return None
+
+    rv_word = int.from_bytes(reset_vec[:2], "little")
+    if rv_word in (0x0000, 0xFFFF):
+        return None
+
+    serial = code_raw.decode("ascii")
+    return BinaryHeaderMatch(
+        system_id="virtualboy",
+        reason=f"Virtual Boy footer header at `EOF-0x220` (`{serial}`, reset `0x{rv_word:04X}`)",
+        internal_title=title,
+        product_serial=serial,
+        extra_flags={"maker_code": maker_raw.decode("ascii"), "rom_version": info[31]},
+    )
+
+
+def sniff_wonderswan(
+    fh: BinaryIO,
+    file_size: int,
+    *,
+    ext: str = "",
+) -> BinaryHeaderMatch | None:
+    """
+    Identify Bandai WonderSwan (`wonderswan`) and WonderSwan Color (`wonderswancolor`) ROMs via
+    the 16-byte footer at `EOF - 16` (`0xEA` far jump at `EOF - 16`, color flag at `EOF - 9`,
+    ROM size code at `EOF - 6`, and 16-bit ROM byte-sum checksum at `EOF - 2`).
+    """
+    if file_size < 0x10000 or file_size > 16 * 1024 * 1024 or (file_size % 0x10000) != 0:
+        return None
+
+    try:
+        fh.seek(file_size - 16)
+        footer = fh.read(16)
+    except OSError:
+        return None
+    if len(footer) != 16:
+        return None
+
+    if footer[0] != 0xEA:
+        return None
+    color_flag = footer[7]   # EOF - 9: 0x00 = WS mono, 0x01 = WSC color
+    rom_size_code = footer[10]  # EOF - 6: 0x01..0x09
+    rtc_flag = footer[13]       # EOF - 3: 0x00 or 0x01
+    if color_flag not in (0x00, 0x01):
+        return None
+    if not (0x01 <= rom_size_code <= 0x09):
+        return None
+    if rtc_flag not in (0x00, 0x01):
+        return None
+
+    expected_chk = int.from_bytes(footer[14:16], "little")
+    checksum_verified = False
+    try:
+        fh.seek(0)
+        total = 0
+        rem = file_size - 2
+        while rem > 0:
+            chunk = fh.read(min(65536, rem))
+            if not chunk:
+                break
+            total = (total + sum(chunk)) & 0xFFFF
+            rem -= len(chunk)
+        checksum_verified = (rem == 0 and total == expected_chk)
+    except OSError:
+        checksum_verified = False
+
+    # Outside `.ws`/`.wsc`, require exact 16-bit checksum verification to guarantee zero false positives
+    if not checksum_verified and ext not in (".ws", ".wsc"):
+        return None
+
+    sys_id = "wonderswancolor" if color_flag == 0x01 else "wonderswan"
+    label = "WonderSwan Color" if color_flag == 0x01 else "WonderSwan"
+    chk_note = f", checksum `0x{expected_chk:04X}` verified" if checksum_verified else ""
+    return BinaryHeaderMatch(
+        system_id=sys_id,
+        reason=f"{label} footer (`0xEA` at `EOF-16`, color=`0x{color_flag:02X}`{chk_note})",
+        extra_flags={"color_flag": color_flag, "checksum_verified": checksum_verified},
+    )
+
+
+def sniff_msx(
+    head: bytes,
+    file_size: int,
+    *,
+    ext: str = "",
+) -> BinaryHeaderMatch | None:
+    """
+    Identify MSX cartridge ROMs via `"AB"` magic at `0x00`, active init/entry vector in
+    `0x4000..0xBFFF`, 6 reserved zero bytes at `0x0A..0x10`, and 8 KiB ROM alignment.
+    """
+    if len(head) < 16 or head[:2] != b"AB":
+        return None
+    if file_size < 0x2000 or file_size > 4 * 1024 * 1024 or (file_size % 0x2000) != 0:
+        return None
+    if head[10:16] != b"\x00\x00\x00\x00\x00\x00":
+        return None
+
+    addrs = [
+        int.from_bytes(head[2:4], "little"),
+        int.from_bytes(head[4:6], "little"),
+        int.from_bytes(head[6:8], "little"),
+        int.from_bytes(head[8:10], "little"),
+    ]
+    non_zero = [a for a in addrs if a != 0]
+    if not non_zero:
+        return None
+    if not any(0x4000 <= a <= 0xBFFF for a in non_zero):
+        return None
+    if any(a < 0x4000 for a in non_zero):
+        return None
+
+    return BinaryHeaderMatch(
+        system_id="msx",
+        reason=f"MSX cartridge header (`AB`, init `0x{addrs[0]:04X}`)",
+        extra_flags={"init_addr": addrs[0]},
+    )
+
+
+def sniff_colecovision(
+    head: bytes,
+    file_size: int,
+    *,
+    ext: str = "",
+) -> BinaryHeaderMatch | None:
+    """
+    Identify ColecoVision cartridge ROMs via `0xAA 0x55` / `0x55 0xAA` header at `0x00`
+    and start vector at `0x0A..0x0C` in cartridge space (`>= 0x8000`).
+    """
+    if len(head) < 0x24 or head[:2] not in (b"\xaa\x55", b"\x55\xaa"):
+        return None
+    if file_size < 0x1000 or file_size > 512 * 1024:
+        return None
+
+    start_addr = int.from_bytes(head[0x0A:0x0C], "little")
+    if start_addr < 0x8000:
+        return None
+
+    # For non-`.col` files, require either the standard `/`-delimited title block (for `AA 55`)
+    # or 4 KiB cartridge alignment + Z80 RST/JP/RET vector byte at `0x1C`
+    if ext != ".col":
+        has_slash_title = (
+            head[:2] == b"\xaa\x55"
+            and len(head) >= 0x40
+            and b"/" in head[0x24:0x60]
+        )
+        has_z80_align = (file_size % 0x1000 == 0) and (head[0x1C] in (0xC3, 0xC9, 0x00, 0xED, 0xF3))
+        if not (has_slash_title or has_z80_align):
+            return None
+
+    title: str | None = None
+    if head[:2] == b"\xaa\x55" and len(head) >= 0x40:
+        raw_t = head[0x24:0x50].split(b"/", 1)[0]
+        cand = _clean_ascii_field(raw_t)
+        if cand and len(cand) >= 2:
+            title = cand
+
+    magic_hex = head[:2].hex().upper()
+    return BinaryHeaderMatch(
+        system_id="colecovision",
+        reason=f"ColecoVision cartridge header (`0x{magic_hex}`, start `0x{start_addr:04X}`)",
+        internal_title=title,
+        extra_flags={"start_addr": start_addr},
+    )
+
+
 # ---------------------------------------------------------------------------
 # 3. Compressed ISO (`CISO` / `ZISO`) Sector Reader & Sniffer
 # ---------------------------------------------------------------------------
@@ -1283,7 +1826,7 @@ def sniff_binary_header(
 
     try:
         with file_path.open("rb") as fh:
-            head = fh.read(0x200)
+            head = fh.read(0x420)
             if not head:
                 return None
 
@@ -1306,18 +1849,32 @@ def sniff_binary_header(
                 sniff_n64(head),
                 sniff_gba(head),
                 sniff_nds(head),
+                sniff_gb_gbc(head),
                 sniff_wii_wad(head),
                 sniff_wiiu_single_file(fh, head, file_size),
                 sniff_3ds(fh, head, file_path=file_path),
                 sniff_ciso_or_ziso(fh, head),
+                sniff_ngp_ngpc(head, ext=actual_ext),
+                sniff_atari7800(head),
+                sniff_lynx(head),
+                sniff_vectrex(head),
+                sniff_genesis_or_32x(fh, head, file_size, ext=actual_ext),
+                sniff_sms_or_gg(fh, file_size, ext=actual_ext),
+                sniff_jaguar(head, file_size),
             ):
                 if result is not None:
                     return result
 
-            # 4. SNES internal header scoring (runs last after explicit magic checks)
-            snes_match = sniff_snes(fh, file_size)
-            if snes_match is not None:
-                return snes_match
+            # 4. Footer-based & scored cartridge sniffers (run after explicit magic checks)
+            for result in (
+                sniff_virtualboy(fh, file_size, ext=actual_ext),
+                sniff_wonderswan(fh, file_size, ext=actual_ext),
+                sniff_snes(fh, file_size),
+                sniff_msx(head, file_size, ext=actual_ext),
+                sniff_colecovision(head, file_size, ext=actual_ext),
+            ):
+                if result is not None:
+                    return result
     except OSError:
         return None
 

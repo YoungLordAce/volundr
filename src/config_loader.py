@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from src.constants import (
+    DEFAULT_BUILTIN_SYSTEMS,
     DEFAULT_CTR_KEY_RELPATHS,
     DEFAULT_CTR_SEEDDB_RELPATHS,
     DEFAULT_SWITCH_KEY_RELPATHS,
@@ -405,11 +406,14 @@ def load_config(
     if min_free_gb < 0:
         raise ConfigError("`general.min_free_staging_gb` must be >= 0.")
 
+    auto_register_builtin = bool(gen_raw.get("auto_register_builtin_systems", True))
+
     general = GeneralSettings(
         post_process_action=post_action,
         stability_poll_seconds=poll_sec,
         stability_checks_required=checks_req,
         min_free_staging_gb=min_free_gb,
+        auto_register_builtin_systems=auto_register_builtin,
     )
 
     # 2. [paths] + [paths.<platform>]
@@ -544,21 +548,44 @@ def load_config(
         wiiu_to_wua=bool(conv_raw.get("wiiu_to_wua", True)),
         vita_repack_zip=bool(conv_raw.get("vita_repack_zip", True)),
         vita_addons_subdir=str(conv_raw.get("vita_addons_subdir", "_updates_dlc")).strip("/\\"),
+        deinterleave_smd=bool(conv_raw.get("deinterleave_smd", True)),
+        strip_pce_header=bool(conv_raw.get("strip_pce_header", False)),
     )
 
-    # 5. [systems]
+    # 5. [systems] — seed built-in defaults first when `auto_register_builtin_systems = true`,
+    #    then apply user overrides and per-system `enabled = false` exclusions.
     systems_raw = raw_data.get("systems", {})
-    if not isinstance(systems_raw, dict) or not systems_raw:
-        raise ConfigError("`[systems]` table in config.toml cannot be empty.")
+    if not isinstance(systems_raw, dict):
+        raise ConfigError("`[systems]` table in config.toml must be a TOML table.")
 
     systems: dict[str, SystemConfig] = {}
+    if auto_register_builtin:
+        for b_id, (b_folder, b_pol) in DEFAULT_BUILTIN_SYSTEMS.items():
+            systems[b_id] = SystemConfig(
+                system_id=b_id,
+                folder=b_folder,
+                archive_policy=ArchivePolicy(b_pol),
+            )
+
     for sys_id, entry in systems_raw.items():
         if not isinstance(entry, dict):
             raise ConfigError(f"`[systems.{sys_id}]` must be a TOML table.")
-        folder = str(entry.get("folder", sys_id)).strip()
+        key = sys_id.lower()
+        enabled_raw = entry.get("enabled", True)
+        if not isinstance(enabled_raw, bool):
+            raise ConfigError(f"`systems.{sys_id}.enabled` must be a boolean.")
+        if not enabled_raw:
+            systems.pop(key, None)
+            continue
+
+        builtin_default = DEFAULT_BUILTIN_SYSTEMS.get(key)
+        default_folder = builtin_default[0] if builtin_default else sys_id
+        default_policy = builtin_default[1] if builtin_default else "extract"
+
+        folder = str(entry.get("folder", default_folder)).strip()
         if not folder:
             raise ConfigError(f"`systems.{sys_id}.folder` cannot be empty.")
-        pol_raw = str(entry.get("archive_policy", "extract")).lower()
+        pol_raw = str(entry.get("archive_policy", default_policy)).lower()
         try:
             policy = ArchivePolicy(pol_raw)
         except ValueError as exc:
@@ -567,11 +594,14 @@ def load_config(
                 f"Invalid `systems.{sys_id}.archive_policy` = {pol_raw!r}. Valid: {valid_pols}"
             ) from exc
 
-        systems[sys_id.lower()] = SystemConfig(
-            system_id=sys_id.lower(),
+        systems[key] = SystemConfig(
+            system_id=key,
             folder=folder,
             archive_policy=policy,
         )
+
+    if not systems:
+        raise ConfigError("`[systems]` table in config.toml cannot be empty.")
 
     return PipelineConfig(
         config_path=cfg_file,

@@ -196,6 +196,8 @@ class ConversionSettings:
     wiiu_to_wua: bool = True
     vita_repack_zip: bool = True
     vita_addons_subdir: str = "_updates_dlc"
+    deinterleave_smd: bool = True
+    strip_pce_header: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +208,7 @@ class GeneralSettings:
     stability_poll_seconds: float = 2.0
     stability_checks_required: int = 3
     min_free_staging_gb: float = 5.0
+    auto_register_builtin_systems: bool = True
 
 
 @dataclass(frozen=True, slots=True)

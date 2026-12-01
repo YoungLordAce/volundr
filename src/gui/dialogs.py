@@ -82,6 +82,9 @@ class AdvancedSettingsDialog(QDialog):
         self._spin_min_gb.setSingleStep(1.0)
         self._spin_min_gb.setSuffix(" GiB")
         gen_form.addRow("Min free staging space:", self._spin_min_gb)
+
+        self._chk_auto_builtin = QCheckBox("Auto-register all built-in console defaults (49 systems)")
+        gen_form.addRow(self._chk_auto_builtin)
         layout.addWidget(gen_group)
 
         # 2. Optical & Multi-Disc ([conversion])
@@ -153,6 +156,18 @@ class AdvancedSettingsDialog(QDialog):
         vita_form.addRow("PS Vita updates/DLC subfolder:", self._edit_vita_addons)
         layout.addWidget(vita_group)
 
+        # 5. Classic Cartridges ([conversion])
+        cart_group = QGroupBox("Classic Cartridge Normalization ([conversion])")
+        cart_form = QFormLayout(cart_group)
+        cart_form.setSpacing(8)
+
+        self._chk_deinterleave_smd = QCheckBox("Auto-deinterleave Sega Genesis .smd dumps to linear .md")
+        cart_form.addRow(self._chk_deinterleave_smd)
+
+        self._chk_strip_pce = QCheckBox("Strip 512-byte copier headers from PC Engine (.pce/.sgx) ROMs")
+        cart_form.addRow(self._chk_strip_pce)
+        layout.addWidget(cart_group)
+
         layout.addStretch(1)
         scroll.setWidget(inner)
         outer.addWidget(scroll, stretch=1)
@@ -175,6 +190,7 @@ class AdvancedSettingsDialog(QDialog):
         self._spin_poll_sec.setValue(g.stability_poll_seconds)
         self._spin_checks.setValue(g.stability_checks_required)
         self._spin_min_gb.setValue(g.min_free_staging_gb)
+        self._chk_auto_builtin.setChecked(g.auto_register_builtin_systems)
 
         self._chk_psx_pbp.setChecked(c.psx_multidisc_pbp)
         self._spin_pbp_lvl.setValue(c.psx_pbp_compression_level)
@@ -199,11 +215,15 @@ class AdvancedSettingsDialog(QDialog):
         self._chk_vita_zip.setChecked(c.vita_repack_zip)
         self._edit_vita_addons.setText(c.vita_addons_subdir)
 
+        self._chk_deinterleave_smd.setChecked(c.deinterleave_smd)
+        self._chk_strip_pce.setChecked(c.strip_pce_header)
+
     def _on_save(self) -> None:
         general_updates = {
             "stability_poll_seconds": float(self._spin_poll_sec.value()),
             "stability_checks_required": int(self._spin_checks.value()),
             "min_free_staging_gb": float(self._spin_min_gb.value()),
+            "auto_register_builtin_systems": self._chk_auto_builtin.isChecked(),
         }
         conversion_updates = {
             "psx_multidisc_pbp": self._chk_psx_pbp.isChecked(),
@@ -221,6 +241,8 @@ class AdvancedSettingsDialog(QDialog):
             "wiiu_to_wua": self._chk_wiiu_wua.isChecked(),
             "vita_repack_zip": self._chk_vita_zip.isChecked(),
             "vita_addons_subdir": self._edit_vita_addons.text().strip() or "_updates_dlc",
+            "deinterleave_smd": self._chk_deinterleave_smd.isChecked(),
+            "strip_pce_header": self._chk_strip_pce.isChecked(),
         }
         try:
             save_advanced_settings(

@@ -27,6 +27,7 @@ from src.constants import (
     IGNORED_FILENAMES,
     IGNORED_SIDECAR_EXTENSIONS,
     SINGLE_STREAM_ARCHIVE_EXTENSIONS,
+    is_ignored_sidecar_file,
     is_syncthing_temp as _is_syncthing_temp,
     resolve_platform_hint_for_path,
 )
@@ -94,10 +95,11 @@ class RoutingError(RuntimeError):
 
 M3U_CAPABLE_SYSTEMS: frozenset[str] = frozenset({
     "psx", "ps2", "gc", "wii", "saturn", "dreamcast", "segacd", "pcenginecd",
+    "neogeocd", "3do", "cdi",
 })
 
 DISC_IMAGE_EXTS_FOR_M3U: frozenset[str] = frozenset({
-    ".chd", ".rvz", ".iso", ".cue", ".gdi", ".ciso", ".gcz", ".pbp",
+    ".chd", ".rvz", ".iso", ".cue", ".gdi", ".ciso", ".gcz", ".pbp", ".cdi",
 })
 
 COPY_BUFFER_BYTES = 1024 * 1024  # 1 MiB chunks for optimal SMB/LAN throughput
@@ -759,6 +761,13 @@ def _can_keep_zip_passthrough(
     """Return `system_id` if archive is a single-ROM `.zip` configured with `ArchivePolicy.KEEP_ZIP`."""
     if arc_path.suffix.lower() != ".zip" or entries_count != 1:
         return None
+    # Never bypass binary inspection for `.ngc` (GameCube vs NGPC) or formats requiring normalization
+    if first_ext == ".ngc":
+        return None
+    if first_ext == ".smd" and config.conversion.deinterleave_smd:
+        return None
+    if first_ext in (".pce", ".sgx") and config.conversion.strip_pce_header:
+        return None
     sys_id = UNAMBIGUOUS_EXTENSION_MAP.get(first_ext)
     if not sys_id or sys_id not in config.systems:
         return None
@@ -1019,10 +1028,11 @@ def _process_identified_list(
 
 _GENERIC_STEM_RE = re.compile(
     r"^(?:"
-    r"eboot|game|disc|disk|rom|track(?:\s*0*\d+)?|image|iso|data|bin|dump|backup|"
+    r"eboot|param|game|disc|disk|rom|track(?:\s*0*\d+)?|image|iso|data|bin|dump|backup|"
     r"untitled|download|file|romfile|gamefile|"
     r"(?:cd|disc|disk|dvd|gd|side)[\s\-_]*0*(?:\d+|[a-h]|one|two|three|four)|"
-    r"(?:slus|scus|sles|sces|slps|scps|slpm|ulus|ules|ucus|uces|uljm|npjh|npuh|npug|pcs[a-i]|vljm|vljs)[_\-\s]?\d{3,5}|"
+    r"(?:slus|scus|sles|sces|slps|scps|slpm|ulus|ules|ucus|uces|uljm|npjh|npuh|npug|pcs[a-i]|vljm|vljs|"
+    r"blus|bles|bljm|blas|bcus|bces|bcjs|npub|npeb|npjb)[_\-\s]?\d{3,5}|"
     r"\d+|"
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
     r")$",
@@ -1038,7 +1048,8 @@ _REGION_OR_META_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 _STRUCTURAL_SUBDIR_NAMES: frozenset[str] = frozenset({
-    "code", "content", "meta", "sce_sys", "app", "patch", "addcont", "psp_game", "sysdir", "usrdir",
+    "code", "content", "meta", "sce_sys", "app", "patch", "addcont",
+    "psp_game", "ps3_game", "ps3_update", "sysdir", "usrdir",
 })
 _ARCADE_SYSTEM_IDS: frozenset[str] = frozenset({"fbneo", "cps1", "cps2", "cps3", "neogeo"})
 
@@ -1762,7 +1773,7 @@ def ingest_switch_bundle(
             if f_path.name.lower() in IGNORED_FILENAMES:
                 return
             ext = f_path.suffix.lower()
-            if ext in IGNORED_SIDECAR_EXTENSIONS:
+            if is_ignored_sidecar_file(f_path):
                 return
             if ext in SWITCH_EXTENSIONS:
                 gathered_switch_files.append(f_path)
