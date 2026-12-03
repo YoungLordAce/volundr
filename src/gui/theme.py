@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import (
     QColor,
     QIcon,
@@ -15,7 +15,7 @@ from PySide6.QtGui import (
     QPixmap,
     QRadialGradient,
 )
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QLayout, QLayoutItem, QWidget
 
 _CHEVRON_DOWN_URL = (Path(__file__).resolve().parent / "chevron_down.svg").as_posix()
 _CHECK_MARK_URL = (Path(__file__).resolve().parent / "check.svg").as_posix()
@@ -276,6 +276,12 @@ QScrollBar::sub-page:horizontal {
 
 QAbstractScrollArea::corner {
     background: #10141c;
+}
+
+QScrollArea#TransparentScroll,
+QScrollArea#TransparentScroll > QWidget > QWidget {
+    background-color: transparent;
+    border: none;
 }
 
 QLineEdit, QComboBox {
@@ -583,3 +589,115 @@ class StatusIndicator(QWidget):
 
     def text(self) -> str:
         return self._label.text()
+
+
+def fit_window_to_screen(
+    window: QWidget,
+    preferred_w: int,
+    preferred_h: int,
+    *,
+    min_w: int,
+    min_h: int,
+    max_ratio: float = 0.90,
+) -> None:
+    """
+    Size a top-level window or dialog relative to the active screen's available geometry
+    so it opens spaciously on large monitors while never overflowing smaller or HiDPI-scaled displays.
+    """
+    screen = window.screen() or QApplication.primaryScreen()
+    target_w = preferred_w
+    target_h = preferred_h
+    eff_min_w = min_w
+    eff_min_h = min_h
+
+    if screen is not None:
+        avail = screen.availableGeometry()
+        if avail.width() > 0 and avail.height() > 0:
+            max_w = max(360, int(avail.width() * max_ratio))
+            max_h = max(300, int(avail.height() * max_ratio))
+            eff_min_w = min(min_w, max_w)
+            eff_min_h = min(min_h, max_h)
+            target_w = min(preferred_w, max_w)
+            target_h = min(preferred_h, max_h)
+
+    window.setMinimumSize(eff_min_w, eff_min_h)
+    window.resize(max(target_w, eff_min_w), max(target_h, eff_min_h))
+
+
+class FlowLayout(QLayout):
+    """Responsive wrapping layout: keeps buttons on one row when wide and wraps onto extra lines when narrow."""
+
+    def __init__(self, parent: QWidget | None = None, *, spacing: int = 8) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._spacing = spacing
+
+    def __del__(self) -> None:
+        while self.takeAt(0) is not None:
+            pass
+
+    def addItem(self, item: QLayoutItem) -> None:  # noqa: N802
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:  # noqa: N802
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:  # noqa: N802
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientation:  # noqa: N802
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        return self._do_layout(QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:  # noqa: N802
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:  # noqa: N802
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        margins = self.contentsMargins()
+        size += QSize(margins.left() + margins.right(), margins.top() + margins.bottom())
+        return size
+
+    def _do_layout(self, rect: QRect, *, test_only: bool) -> int:
+        margins = self.contentsMargins()
+        effective = rect.adjusted(margins.left(), margins.top(), -margins.right(), -margins.bottom())
+        x = effective.x()
+        y = effective.y()
+        line_height = 0
+        sp = self._spacing
+
+        for item in self._items:
+            w = item.widget()
+            if w is not None and w.isHidden():
+                continue
+            hint = item.sizeHint()
+            next_x = x + hint.width() + sp
+            if next_x - sp > effective.right() + 1 and line_height > 0:
+                x = effective.x()
+                y = y + line_height + sp
+                next_x = x + hint.width() + sp
+                line_height = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x = next_x
+            line_height = max(line_height, hint.height())
+
+        return y + line_height - rect.y() + margins.bottom()

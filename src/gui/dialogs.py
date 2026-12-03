@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.config_loader import ConfigError, save_advanced_settings
+from src.gui.theme import fit_window_to_screen
 from src.gui.updater import (
     UpdateApplyResult,
     UpdateCheckResult,
@@ -44,8 +45,7 @@ class AdvancedSettingsDialog(QDialog):
         super().__init__(parent)
         self.config = config
         self.setWindowTitle("Völundr — Advanced Settings")
-        self.resize(580, 620)
-        self.setMinimumSize(500, 480)
+        fit_window_to_screen(self, 600, 640, min_w=460, min_h=400)
         self._build_ui()
         self._load_from_config()
 
@@ -276,7 +276,7 @@ class UpdateDialog(QDialog):
         self._signals.apply_done.connect(self._on_apply_done)
 
         self.setWindowTitle("Völundr — Check for Updates")
-        self.resize(560, 400)
+        fit_window_to_screen(self, 580, 440, min_w=440, min_h=340)
         self._build_ui()
         self.start_check()
 

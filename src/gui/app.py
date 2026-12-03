@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSplitter,
     QSystemTrayIcon,
     QTableWidget,
@@ -67,7 +68,13 @@ from src.gui.keys_panel import KeysManagerDialog
 from src.gui.mod_sync_tab import ModSyncTab
 from src.gui.patcher_tab import PatcherTab
 from src.gui.setup_wizard import SetupWizardDialog
-from src.gui.theme import DARK_STYLESHEET, StatusIndicator, build_app_icon
+from src.gui.theme import (
+    DARK_STYLESHEET,
+    FlowLayout,
+    StatusIndicator,
+    build_app_icon,
+    fit_window_to_screen,
+)
 from src.gui.updater import UpdateCheckResult, check_for_updates
 from src.models import PipelineConfig, PostProcessAction, RoutingOutcome
 from src.router import execute_ingestion_batch
@@ -260,8 +267,7 @@ class VolundrMainWindow(QMainWindow):
 
         self.setWindowTitle(f"Völundr v{__version__} — Automatic ROM Forge")
         self.setWindowIcon(self._icon_app)
-        self.resize(1080, 780)
-        self.setMinimumSize(900, 680)
+        fit_window_to_screen(self, 1080, 780, min_w=780, min_h=540)
 
         self._build_ui()
         self._setup_tray()
@@ -500,8 +506,20 @@ class VolundrMainWindow(QMainWindow):
 
     def _build_settings_tab(self) -> QWidget:
         tab = QWidget()
-        layout = QVBoxLayout(tab)
-        layout.setContentsMargins(12, 12, 12, 12)
+        outer = QVBoxLayout(tab)
+        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setSpacing(10)
+
+        scroll = QScrollArea()
+        scroll.setObjectName("TransparentScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        inner = QWidget()
+        inner.setStyleSheet("background-color: transparent;")
+        layout = QVBoxLayout(inner)
+        layout.setContentsMargins(0, 0, 6, 0)
         layout.setSpacing(12)
 
         # Core pipeline settings (persisted to config.toml)
@@ -560,10 +578,9 @@ class VolundrMainWindow(QMainWindow):
         ui_layout.addWidget(self._chk_auto_update_check)
         layout.addWidget(ui_group)
 
-        # Maintenance & Setup shortcuts
+        # Maintenance & Setup shortcuts (wraps automatically on narrower displays)
         maint_group = QGroupBox("Setup && Maintenance")
-        maint_row = QHBoxLayout(maint_group)
-        maint_row.setSpacing(8)
+        maint_row = FlowLayout(maint_group, spacing=8)
 
         btn_wizard = QPushButton("Run Setup Wizard...")
         btn_wizard.clicked.connect(lambda: self.open_setup_wizard(is_first_run=False))
@@ -591,10 +608,12 @@ class VolundrMainWindow(QMainWindow):
             self._btn_create_shortcut.clicked.connect(self._create_desktop_shortcuts)
             maint_row.addWidget(self._btn_create_shortcut)
 
-        maint_row.addStretch(1)
         layout.addWidget(maint_group)
+        layout.addStretch(1)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll, stretch=1)
 
-        # Save bar
+        # Save bar (always pinned cleanly at the bottom)
         save_row = QHBoxLayout()
         self._lbl_settings_status = QLabel("")
         self._lbl_settings_status.setStyleSheet("color: #8b95ad;")
@@ -605,9 +624,8 @@ class VolundrMainWindow(QMainWindow):
         btn_save.setObjectName("PrimaryBtn")
         btn_save.clicked.connect(self._save_settings)
         save_row.addWidget(btn_save)
-        layout.addLayout(save_row)
+        outer.addLayout(save_row)
 
-        layout.addStretch(1)
         return tab
 
     # --------------------------------------------------------------------------
@@ -1576,6 +1594,9 @@ def run_gui_app(
 
     app = QApplication.instance()
     if app is None:
+        QApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
         app = QApplication(sys.argv[:1])
     app.setApplicationName("Völundr")
     app.setApplicationVersion(__version__)

@@ -519,10 +519,30 @@ class GuiAndSettingsTests(unittest.TestCase):
                     win._edit_watch_dir.setText(str(root / "drop"))
                     self.assertTrue(win._lbl_overlap_warning.isHidden())
 
-                    # Verify KeysManagerDialog constructs with all 4 key/license slots
+                    # Verify KeysManagerDialog constructs with all 4 scrollable key/license slots
+                    from PySide6.QtCore import QRect
+                    from PySide6.QtWidgets import QScrollArea
+                    from src.gui.theme import fit_window_to_screen
+
                     kdlg = KeysManagerDialog(cfg_file, platform_key=cfg.platform_key, parent=win)
                     self.assertEqual(len(kdlg.panel._slot_widgets), 4)
+                    self.assertIsInstance(kdlg.panel._slots_scroll, QScrollArea)
                     kdlg.close()
+
+                    # Verify fit_window_to_screen clamps window & minimum size on compact/HiDPI-scaled displays
+                    class _TinyScreen:
+                        def availableGeometry(self) -> QRect:  # noqa: N802
+                            return QRect(0, 0, 1024, 600)
+
+                    from PySide6.QtWidgets import QWidget
+
+                    probe_win = QWidget()
+                    with patch.object(probe_win, "screen", return_value=_TinyScreen()):
+                        fit_window_to_screen(probe_win, 1080, 780, min_w=900, min_h=680)
+                    self.assertLessEqual(probe_win.width(), int(1024 * 0.90))
+                    self.assertLessEqual(probe_win.height(), int(600 * 0.90))
+                    self.assertLessEqual(probe_win.minimumHeight(), int(600 * 0.90))
+                    probe_win.close()
 
                     # Verify doctor slot renders OK/WARN/FAIL rows cleanly
                     win._on_doctor_finished([

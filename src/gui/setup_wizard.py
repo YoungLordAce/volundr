@@ -46,6 +46,7 @@ from src.config_loader import (
     save_basic_settings,
 )
 from src.gui.keys_panel import KeysImportPanel
+from src.gui.theme import fit_window_to_screen
 from src.models import PostProcessAction
 from src.runner import clear_module_cache, has_module
 from src.shortcuts import create_volundr_shortcuts
@@ -242,8 +243,7 @@ class SetupWizardDialog(QDialog):
         self._signals.setup_finished.connect(self._on_setup_finished)
 
         self.setWindowTitle("Völundr — Guided Setup Wizard")
-        self.resize(740, 620)
-        self.setMinimumSize(660, 540)
+        fit_window_to_screen(self, 780, 720, min_w=600, min_h=480)
         self.setModal(True)
 
         self._build_ui()
@@ -318,9 +318,16 @@ class SetupWizardDialog(QDialog):
         root.addWidget(body, stretch=1)
 
     def _build_page_folders(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setObjectName("TransparentScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
         page = QWidget()
+        page.setStyleSheet("background-color: transparent;")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(0, 0, 6, 0)
         layout.setSpacing(12)
 
         intro = QLabel(
@@ -368,7 +375,8 @@ class SetupWizardDialog(QDialog):
 
         layout.addLayout(form)
         layout.addStretch(1)
-        return page
+        scroll.setWidget(page)
+        return scroll
 
     def _build_page_tools(self) -> QWidget:
         page = QWidget()

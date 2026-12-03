@@ -14,11 +14,14 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from src.config_loader import ConfigError, detect_platform_key, load_config
+from src.gui.theme import FlowLayout, fit_window_to_screen
 from src.keys_manager import (
     KeyImportResult,
     KeySlotStatus,
@@ -110,8 +113,7 @@ class KeysImportPanel(QWidget):
         layout.setSpacing(10)
 
         # Action bar: 1-click Emulator Auto-Detect + Multi-file Import + Open tools/
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
+        btn_row = FlowLayout(spacing=8)
 
         self._btn_autodetect = QPushButton("Auto-Detect from Emulators")
         self._btn_autodetect.setObjectName("PrimaryBtn")
@@ -126,8 +128,6 @@ class KeysImportPanel(QWidget):
         self._btn_import.clicked.connect(self._browse_any_files)
         btn_row.addWidget(self._btn_import)
 
-        btn_row.addStretch(1)
-
         btn_help = QPushButton("What are these?")
         btn_help.setToolTip("Plain-English guide on when each key or .tsv file is needed")
         btn_help.clicked.connect(self._show_keys_help)
@@ -140,6 +140,7 @@ class KeysImportPanel(QWidget):
 
         # Drag-and-Drop Zone
         self._drop_zone = _KeyDropZone()
+        self._drop_zone.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self._drop_zone.files_dropped.connect(self._handle_import_paths)
         layout.addWidget(self._drop_zone)
 
@@ -152,10 +153,21 @@ class KeysImportPanel(QWidget):
         self._lbl_feedback.setStyleSheet("color: #9aa5be; font-size: 12px;")
         layout.addWidget(self._lbl_feedback)
 
-        # 4-Row Console Key Checklist
-        self._slots_container = QVBoxLayout()
+        # 4-Row Console Key Checklist (scrollable so cards never clip on smaller / HiDPI screens)
+        self._slots_scroll = QScrollArea()
+        self._slots_scroll.setObjectName("TransparentScroll")
+        self._slots_scroll.setWidgetResizable(True)
+        self._slots_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self._slots_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._slots_scroll.setMinimumHeight(140)
+
+        slots_host = QWidget()
+        slots_host.setStyleSheet("background-color: transparent;")
+        self._slots_container = QVBoxLayout(slots_host)
+        self._slots_container.setContentsMargins(0, 0, 6, 0)
         self._slots_container.setSpacing(6)
-        layout.addLayout(self._slots_container)
+        self._slots_scroll.setWidget(slots_host)
+        layout.addWidget(self._slots_scroll, stretch=1)
 
     def _clear_slot_rows(self) -> None:
         self._slot_widgets.clear()
@@ -181,6 +193,7 @@ class KeysImportPanel(QWidget):
 
         for st in statuses:
             card = QFrame()
+            card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
             card.setStyleSheet(
                 "QFrame { background-color: #161b26; border: 1px solid #283044; border-radius: 6px; }"
             )
@@ -190,7 +203,8 @@ class KeysImportPanel(QWidget):
 
             badge = QLabel(st.badge_text)
             badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            badge.setFixedWidth(92)
+            badge.setMinimumWidth(104)
+            badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             if st.state == "ready":
                 badge.setStyleSheet(
                     "background-color: #153224; color: #4ade80; border: 1px solid #1f5c3d; "
@@ -211,7 +225,7 @@ class KeysImportPanel(QWidget):
                     "background-color: #332714; color: #fbbf24; border: 1px solid #6b4e1e; "
                     "border-radius: 4px; padding: 3px 6px; font-weight: 600; font-size: 11px;"
                 )
-            row.addWidget(badge)
+            row.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
             text_col = QVBoxLayout()
             text_col.setSpacing(2)
@@ -231,11 +245,14 @@ class KeysImportPanel(QWidget):
             row.addLayout(text_col, stretch=1)
 
             btn_pick = QPushButton("Browse...")
+            btn_pick.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             btn_pick.clicked.connect(lambda _c=False, flt=st.file_filter, con=st.console: self._browse_for_slot(con, flt))
-            row.addWidget(btn_pick)
+            row.addWidget(btn_pick, 0, Qt.AlignmentFlag.AlignVCenter)
 
             self._slots_container.addWidget(card)
             self._slot_widgets[st.slot_id] = (badge, title)
+
+        self._slots_container.addStretch(1)
 
     # --------------------------------------------------------------------------
     # Import Actions
@@ -342,8 +359,7 @@ class KeysManagerDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Völundr — Import Console Keys & License .tsv Files")
-        self.resize(760, 540)
-        self.setMinimumSize(680, 480)
+        fit_window_to_screen(self, 780, 620, min_w=600, min_h=440)
         self.setModal(True)
 
         layout = QVBoxLayout(self)
