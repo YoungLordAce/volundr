@@ -38,7 +38,8 @@ ARCADE_IGNORABLE_SIDECAR_EXTENSIONS: frozenset[str] = frozenset({
 NON_ROM_SIDECAR_EXTENSIONS: frozenset[str] = frozenset({
     ".txt", ".nfo", ".diz", ".htm", ".html", ".url",
     ".desktop", ".lnk", ".website", ".webloc", ".torrent",
-    ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".ico",
+    ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".ico", ".webp",
+    ".mp4", ".pdf",
     ".sfv", ".md5", ".sha1", ".par2", ".ini", ".db", ".ds_store", ".json",
 })
 
@@ -98,13 +99,49 @@ def is_ignored_sidecar_file(path) -> bool:
         pass
     return stem_low in MARKDOWN_DOC_STEMS
 
-# OS placeholder and metadata filenames ignored across watcher, switch bundler, and router
+# OS, sync, and frontend placeholder/metadata filenames ignored across watcher, identifier, switch bundler, and router
 IGNORED_FILENAMES: frozenset[str] = frozenset({
     ".gitkeep",
     ".ds_store",
     "thumbs.db",
     "desktop.ini",
+    ".nomedia",
+    ".stignore",
+    ".stignore_shared",
+    ".stfolder",
+    ".gitignore",
+    "gamelist.xml",
+    "systeminfo.txt",
+    "metadata.pegasus.txt",
 })
+
+
+def is_ignored_metadata_name(name: str) -> bool:
+    """Return True if `name` is an OS/sync/frontend metadata filename, macOS `._*` AppleDouble, or `.gamarr.json`."""
+    low = name.lower()
+    return (
+        low in IGNORED_FILENAMES
+        or low.startswith("._")
+        or low.endswith(".gamarr.json")
+    )
+
+
+def is_ignored_metadata_file(path) -> bool:
+    """
+    Return True for OS/sync/frontend metadata junk files (`.nomedia`, `.DS_Store`, `Thumbs.db`,
+    `gamelist.xml`, `systeminfo.txt`, `metadata.pegasus.txt`, macOS `._*`, `.gamarr.json`),
+    as well as any 0-byte dotfile placeholder.
+    """
+    name = path.name
+    if is_ignored_metadata_name(name):
+        return True
+    if name.startswith("."):
+        try:
+            if path.is_file() and path.stat().st_size == 0:
+                return True
+        except OSError:
+            pass
+    return False
 
 # Temporary download extensions created by browsers, torrent clients, and Syncthing
 TEMP_DOWNLOAD_SUFFIXES: frozenset[str] = frozenset({
@@ -322,6 +359,26 @@ def is_syncthing_temp(filename: str) -> bool:
     return filename.lower().startswith(SYNCTHING_TEMP_PREFIXES)
 
 
+def resolve_bucket_platform_hint(
+    folder_name: str,
+    systems: dict | None = None,
+) -> str | None:
+    """Map a recognized platform folder name (e.g. `psx`, `gba`, `megadrive`) to a canonical `system_id`."""
+    bucket = folder_name.strip().lower()
+    if not bucket:
+        return None
+    mapped = WATCH_PLATFORM_BUCKET_SYSTEM_MAP.get(bucket)
+    if mapped:
+        return mapped
+    if systems:
+        if bucket in systems:
+            return bucket
+        for sys_id, sys_cfg in systems.items():
+            if getattr(sys_cfg, "folder", "").lower() == bucket:
+                return sys_id
+    return None
+
+
 def resolve_platform_hint_for_path(
     path,
     watch_dir,
@@ -338,14 +395,4 @@ def resolve_platform_hint_for_path(
         return None
     if len(rel.parts) < 2:
         return None
-    bucket = rel.parts[0].lower()
-    mapped = WATCH_PLATFORM_BUCKET_SYSTEM_MAP.get(bucket)
-    if mapped:
-        return mapped
-    if systems:
-        if bucket in systems:
-            return bucket
-        for sys_id, sys_cfg in systems.items():
-            if getattr(sys_cfg, "folder", "").lower() == bucket:
-                return sys_id
-    return None
+    return resolve_bucket_platform_hint(rel.parts[0], systems=systems)

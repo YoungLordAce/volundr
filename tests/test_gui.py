@@ -394,6 +394,50 @@ class GuiAndSettingsTests(unittest.TestCase):
                     self.assertTrue(ext_nes.is_file())
                     self.assertEqual(win._results_table.item(0, 2).text(), "FORGED")
 
+                    # Verify live FORGING... row updates in-place on completion without duplicating rows
+                    rows_before = win._results_table.rowCount()
+                    win._on_job_started("InProgressTest.nes", "Forging in progress...")
+                    self.assertEqual(win._results_table.rowCount(), rows_before + 1)
+                    self.assertEqual(win._results_table.item(0, 2).text(), "FORGING...")
+                    win._on_outcome_received(
+                        RoutingOutcome(
+                            source_path=ext_dir / "InProgressTest.nes",
+                            routed_files=(lib_dir / "nes" / "InProgressTest.nes",),
+                            post_action_taken="kept source (--keep-source)",
+                        )
+                    )
+                    self.assertEqual(win._results_table.rowCount(), rows_before + 1)
+                    self.assertEqual(win._results_table.item(0, 2).text(), "FORGED")
+
+                    # Verify dropping a multi-game `roms/` folder with `.nomedia` & `._*` expands into per-game rows
+                    roms_pack = root / "roms"
+                    (roms_pack / "nes").mkdir(parents=True)
+                    (roms_pack / "nes" / ".nomedia").write_bytes(b"")
+                    (roms_pack / "nes" / "._Contra.nes").write_bytes(b"\x00\x05\x16\x07" + b"\x00" * 32)
+                    (roms_pack / "nes" / "gamelist.xml").write_text("<gameList/>", encoding="utf-8")
+                    (roms_pack / "nes" / "Contra.nes").write_bytes(b"NES\x1a\x02\x01\x01\x00" + b"\x00" * 32)
+                    (roms_pack / "nes" / "Mega Man.nes").write_bytes(b"NES\x1a\x02\x01\x01\x00" + b"\x00" * 32)
+                    rows_before_pack = win._results_table.rowCount()
+                    win.handle_dropped_paths([roms_pack])
+                    if win._drop_worker_thread is not None:
+                        win._drop_worker_thread.join(timeout=10.0)
+                    app.processEvents()
+                    self.assertTrue((lib_dir / "nes" / "Contra.nes").is_file())
+                    self.assertTrue((lib_dir / "nes" / "Mega Man.nes").is_file())
+                    self.assertTrue((roms_pack / "nes" / "Contra.nes").is_file())
+                    # Each game in the dropped `roms/` folder gets its own Recent Activity row
+                    self.assertEqual(win._results_table.rowCount(), rows_before_pack + 2)
+                    self.assertEqual(win._results_table.item(0, 2).text(), "FORGED")
+                    self.assertEqual(win._results_table.item(1, 2).text(), "FORGED")
+
+                    # Verify Settings tab live overlap warning shows when watch_dir overlaps library_root
+                    self.assertTrue(win._lbl_overlap_warning.isHidden())
+                    win._edit_watch_dir.setText(str(lib_dir))
+                    self.assertFalse(win._lbl_overlap_warning.isHidden())
+                    self.assertIn("watch_dir", win._lbl_overlap_warning.text())
+                    win._edit_watch_dir.setText(str(root / "drop"))
+                    self.assertTrue(win._lbl_overlap_warning.isHidden())
+
                     # Verify KeysManagerDialog constructs with all 4 key/license slots
                     kdlg = KeysManagerDialog(cfg_file, platform_key=cfg.platform_key, parent=win)
                     self.assertEqual(len(kdlg.panel._slot_widgets), 4)

@@ -37,8 +37,11 @@ import setup_volundr
 from src.config_loader import (
     ConfigError,
     MissingConfigError,
+    check_watch_library_overlap,
     detect_platform_key,
     load_config,
+    resolve_library_root,
+    resolve_local_path,
     save_basic_settings,
 )
 from src.gui.keys_panel import KeysImportPanel
@@ -651,7 +654,9 @@ class SetupWizardDialog(QDialog):
             return
         idx = self._stack.currentIndex()
         if idx == 0:
-            if not self._edit_library_root.text().strip():
+            lib_text = self._edit_library_root.text().strip()
+            watch_text = self._edit_watch_dir.text().strip() or "./drop"
+            if not lib_text:
                 reply = QMessageBox.question(
                     self,
                     "ROM Library Folder Empty",
@@ -660,6 +665,23 @@ class SetupWizardDialog(QDialog):
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 )
                 if reply != QMessageBox.StandardButton.Yes:
+                    return
+            else:
+                try:
+                    w_path = resolve_local_path(watch_text, self.project_root)
+                    l_path = resolve_library_root(lib_text, self.project_root, self.platform_key)
+                    overlap_err = check_watch_library_overlap(w_path, l_path)
+                except ConfigError as exc:
+                    QMessageBox.warning(self, "Invalid Folder Path", str(exc))
+                    return
+                if overlap_err:
+                    QMessageBox.warning(
+                        self,
+                        "Overlapping Folders",
+                        f"{overlap_err}\n\n"
+                        "Tip: Keep Watch Folder as ./drop for incoming downloads, or point ROM Library "
+                        "to a separate destination folder and drag existing ROMs onto Völundr.",
+                    )
                     return
             self._stack.setCurrentIndex(1)
             self._refresh_step_ui()

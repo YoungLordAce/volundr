@@ -3,6 +3,17 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [0.5.1] - 2026-12-03
+
+### Added
+- **Smart Multi-Game Folder Drop Expansion & Live `FORGING...` Activity Status (`src/watcher.py`, `src/gui/app.py`):** Dragging a multi-game library tree (such as `roms/` or console platform folders like `psx/`, `gba/`, `snes/`) onto **Forge & Activity** now automatically expands it into individual per-game jobs (preserving each console subfolder's Tier-3 platform hint and grouping sibling multi-disc sets and Switch families) while keeping single-game folders intact (Wii U Loadiine `code/*.rpx`, encrypted Wii U WUP/NUS, PS3 JB `PS3_GAME/PARAM.SFO`, PS Vita `sce_sys/param.sfo` / single-TitleID bundles, single multi-disc `CD1/`/`CD2/` folders, and single-family Switch folders). **Recent Activity** now displays a live blue **`FORGING...`** row with `(current/total)` progress that updates in-place as each game completes across drag-and-drop, **Auto Forge**, and **Forge Now**.
+- **Overlapping `watch_dir` / `library_root` Loop Guard (`src/config_loader.py`, `src/watcher.py`, `src/gui/app.py`, `src/gui/setup_wizard.py`):** Added `check_watch_library_overlap()` to block configuring `watch_dir` and `library_root` as the same folder or nested inside each other (preventing infinite Auto Forge watch loops), with immediate validation in `load_config()`, `save_basic_settings()`, **Setup Wizard Step 1**, **Settings** (including a live inline warning banner), and watcher/scan entrypoints.
+
+### Fixed
+- **Ignored OS, Sync & Frontend Junk Files (`src/constants.py`, `src/identifier.py`, `src/router.py`, `src/watcher.py`, `src/switch_bundler.py`, `src/patcher.py`, `src/keys_manager.py`, `src/mod_sync.py`):** Added `.nomedia`, `.stignore`, `.stignore_shared`, `.stfolder`, `.gitignore`, `gamelist.xml`, `systeminfo.txt`, `metadata.pegasus.txt`, macOS `._*` AppleDouble resource forks, `.webp`/`.mp4`/`.pdf` frontend media sidecars, and automatic 0-byte dotfile filtering via unified `is_ignored_metadata_file()` / `is_ignored_metadata_name()` helpers so Android/handheld folder packs no longer fail or quarantine metadata placeholders.
+- **0-Byte Quarantine Crash (`src/router.py`):** Allowed `route_to_quarantine()` (`allow_empty=True`) to safely copy 0-byte unidentified files into `quarantine/` instead of raising `Refusing to route 0-byte file`, while keeping the strict `> 0`-byte verification active for all ROM library destinations.
+- **Per-Item Error Isolation Inside Multi-Item Folders & Archives (`src/router.py`, `src/models.py`, `src/gui/app.py`, `main.py`):** Isolated individual item and nested-archive errors inside `_process_identified_list()` and `_ingest_directory_source()` so a single bad file logs an error (`RoutingOutcome.item_errors` + amber **`PARTIAL`** GUI status) and continues forging remaining games instead of aborting the entire folder, while automatically downgrading `post_process_action = "delete"` to `"move"` whenever any item errors so originals are never lost.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added

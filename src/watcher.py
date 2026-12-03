@@ -27,7 +27,12 @@ from src.archive_handler import (
     is_secondary_multipart_volume,
     is_staging_lock_held,
 )
-from src.config_loader import ConfigError, ensure_local_directories, load_config
+from src.config_loader import (
+    ConfigError,
+    check_watch_library_overlap,
+    ensure_local_directories,
+    load_config,
+)
 from src.constants import (
     IGNORED_FILENAMES,
     IGNORED_SIDECAR_EXTENSIONS,
@@ -35,19 +40,23 @@ from src.constants import (
     SUPPORTED_ARCHIVE_EXTENSIONS,
     TEMP_DOWNLOAD_SUFFIXES,
     WATCH_PLATFORM_BUCKETS,
+    is_ignored_metadata_file,
     is_ignored_sidecar_file,
     is_syncthing_temp,
+    resolve_bucket_platform_hint,
     resolve_platform_hint_for_path,
 )
 from src.converter import ConversionError
 from src.identifier import (
     AMBIGUOUS_DISC_EXTENSIONS,
+    SWITCH_EXTENSIONS,
     UNAMBIGUOUS_EXTENSION_MAP,
     _find_pkg_license_companions,
     find_cue_sidecar_companions,
     find_wbfs_split_companions,
     parse_ccd_companions,
     parse_cue_tracks,
+    parse_disc_token_only,
     parse_gdi_tracks,
     parse_mds_companions,
     sanitize_rom_stem,
@@ -129,12 +138,6 @@ def is_temp_download_file(path: Path) -> bool:
     if is_syncthing_temp(path.name):
         return True
     return path.suffix.lower() in TEMP_DOWNLOAD_SUFFIXES
-
-
-def is_ignored_metadata_file(path: Path) -> bool:
-    """Return True for OS metadata placeholders and downloader sidecars (e.g. `.gamarr.json`)."""
-    name_lower = path.name.lower()
-    return name_lower in IGNORED_FILENAMES or name_lower.endswith(".gamarr.json")
 
 
 def has_sibling_temp_marker(file_path: Path) -> bool:
@@ -524,6 +527,307 @@ def _collect_candidates_in_dir(
             candidates.append(resolved)
 
 
+def _find_child_ci(directory: Path, target_lower: str) -> Path | None:
+    """Return the first direct child of `directory` whose lowercase name matches `target_lower`."""
+    try:
+        for entry in directory.iterdir():
+            if entry.name.lower() == target_lower:
+                return entry
+    except OSError:
+        return None
+    return None
+
+
+def _has_structural_game_markers(directory: Path) -> bool:
+    """
+    Return True if `directory` is an unpacked single-game directory tree that must stay
+    grouped as one atomic job (Wii U Loadiine, encrypted Wii U WUP/NUS, PS3 JB, or PS Vita).
+    Uses only shallow 1-2 level directory probes so huge `roms/` trees expand instantaneously.
+    """
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return False
+
+    subdirs: dict[str, Path] = {}
+    file_names_low: set[str] = set()
+    file_exts_low: set[str] = set()
+    for e in entries:
+        if e.is_dir():
+            subdirs[e.name.lower()] = e
+        elif e.is_file():
+            file_names_low.add(e.name.lower())
+            file_exts_low.add(e.suffix.lower())
+
+    # 1. Wii U Loadiine (`code/*.rpx`)
+    code_dir = subdirs.get("code")
+    if code_dir is not None:
+        try:
+            if any(f.is_file() and f.suffix.lower() == ".rpx" for f in code_dir.iterdir()):
+                return True
+        except OSError:
+            pass
+
+    # 2. Encrypted Wii U WUP/NUS (`title.tmd` + `title.tik`/`*.app`)
+    if "title.tmd" in file_names_low and ("title.tik" in file_names_low or ".app" in file_exts_low):
+        return True
+
+    # 3. PlayStation 3 JB (`PS3_GAME/PARAM.SFO`, or dropped `PS3_GAME/` directly)
+    ps3_dir = subdirs.get("ps3_game")
+    if ps3_dir is not None:
+        sfo = _find_child_ci(ps3_dir, "param.sfo")
+        if sfo is not None and sfo.is_file():
+            return True
+    if directory.name.lower() == "ps3_game" and "param.sfo" in file_names_low:
+        return True
+
+    # 4. PlayStation Vita dump (`sce_sys/param.sfo`, or single-TitleID `app/`/`patch/`/`addcont/` bundle)
+    sce_dir = subdirs.get("sce_sys")
+    if sce_dir is not None:
+        sfo = _find_child_ci(sce_dir, "param.sfo")
+        if sfo is not None and sfo.is_file():
+            return True
+
+    vita_container_keys = {"app", "patch", "addcont"}
+    visible_subdirs = {
+        k: v for k, v in subdirs.items()
+        if not k.startswith((".", "~syncthing~")) and k != "__macosx"
+    }
+    if visible_subdirs and set(visible_subdirs.keys()).issubset(vita_container_keys):
+        tids_found: set[str] = set()
+        for vdir in visible_subdirs.values():
+            try:
+                for tid_dir in vdir.iterdir():
+                    if not tid_dir.is_dir():
+                        continue
+                    sub_sce = _find_child_ci(tid_dir, "sce_sys")
+                    if sub_sce is not None and sub_sce.is_dir():
+                        sub_sfo = _find_child_ci(sub_sce, "param.sfo")
+                        if sub_sfo is not None and sub_sfo.is_file():
+                            tids_found.add(tid_dir.name.upper())
+            except OSError:
+                continue
+        if len(tids_found) == 1:
+            return True
+
+    return False
+
+
+_CONTAINER_DIR_NAMES: frozenset[str] = frozenset({"roms", "games", "library", "downloads"})
+
+
+def _collect_direct_dropped_entries(directory: Path) -> tuple[list[Path], list[Path]]:
+    """
+    Return `(direct_files, direct_subdirs)` for `directory`, skipping OS/frontend junk,
+    temp files, and sidecars, and collapsing companion tracks/parts onto their owning descriptor.
+    """
+    try:
+        raw_entries = sorted(directory.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return [], []
+
+    direct_files: list[Path] = []
+    seen_files: set[Path] = set()
+    direct_subdirs: list[Path] = []
+
+    for entry in raw_entries:
+        if entry.is_dir():
+            low = entry.name.lower()
+            if low.startswith((".", "~syncthing~")) or low == "__macosx":
+                continue
+            direct_subdirs.append(entry.resolve())
+            continue
+
+        if not entry.is_file():
+            continue
+        if (
+            is_ignored_metadata_file(entry)
+            or is_temp_download_file(entry)
+            or is_ignored_sidecar_file(entry)
+        ):
+            continue
+
+        resolved = entry.resolve()
+        owner_desc = find_claiming_descriptor_in_dir(entry, directory)
+        if owner_desc is not None:
+            if owner_desc.is_file():
+                target = owner_desc.resolve()
+                if target not in seen_files:
+                    seen_files.add(target)
+                    direct_files.append(target)
+            continue
+
+        if is_secondary_multipart_volume(entry):
+            continue
+
+        if resolved not in seen_files:
+            seen_files.add(resolved)
+            direct_files.append(resolved)
+
+    return direct_files, direct_subdirs
+
+
+def _is_single_multidisc_file_set(files: list[Path]) -> bool:
+    """Return True if all `files` represent distinct discs (1..N) of a single game."""
+    if len(files) < 2:
+        return False
+    disc_nums: list[int] = []
+    base_keys: set[str] = set()
+    all_bare_disc = True
+    for f in files:
+        md = probe_multidisc_source_title(f)
+        if md is not None:
+            all_bare_disc = False
+            base_keys.add(md[0].lower())
+            disc_nums.append(md[1])
+            continue
+        bare = parse_disc_token_only(f.stem)
+        if bare is not None:
+            disc_nums.append(bare)
+            continue
+        return False
+    if len(set(disc_nums)) != len(disc_nums):
+        return False
+    return all_bare_disc or len(base_keys) == 1
+
+
+def _is_single_switch_game_file_set(files: list[Path], config: PipelineConfig) -> bool:
+    """Return True if all `files` are Switch packages/archives belonging to <= 1 TitleID family."""
+    if len(files) < 2 or "switch" not in config.systems:
+        return False
+    families: set[str] = set()
+    for f in files:
+        if f.suffix.lower() not in SWITCH_EXTENSIONS and not is_archive(f):
+            return False
+        info = probe_switch_source(f, config)
+        if info is None:
+            return False
+        families.update(info.family_ids)
+        if len(families) > 1:
+            return False
+    return True
+
+
+def _is_atomic_game_directory(
+    directory: Path,
+    config: PipelineConfig,
+    direct_files: list[Path],
+    direct_subdirs: list[Path],
+) -> bool:
+    """
+    Decide whether `directory` represents ONE game (keep intact as a single job)
+    versus a multi-game / platform / library container (expand into individual per-game jobs).
+    """
+    if _has_structural_game_markers(directory):
+        return True
+
+    low_name = directory.name.lower()
+    if resolve_bucket_platform_hint(low_name, config.systems) is not None or low_name in _CONTAINER_DIR_NAMES:
+        return False
+
+    if direct_subdirs:
+        # Single multi-disc game structured as `Game/CD1/`, `Game/CD2/`
+        if not direct_files and all(parse_disc_token_only(sub.name) is not None for sub in direct_subdirs):
+            return True
+        return False
+
+    if len(direct_files) == 0:
+        return False
+    if len(direct_files) == 1:
+        return True
+    if _is_single_multidisc_file_set(direct_files):
+        return True
+    if _is_single_switch_game_file_set(direct_files, config):
+        return True
+    return False
+
+
+def _expand_directory_recursive(
+    directory: Path,
+    config: PipelineConfig,
+    inherited_hint: str | None,
+    out_batches: list[tuple[str, list[Path], str | None]],
+    *,
+    max_depth: int = 6,
+) -> None:
+    if _has_structural_game_markers(directory):
+        out_batches.append(("single", [directory], inherited_hint))
+        return
+
+    dir_hint = resolve_bucket_platform_hint(directory.name, config.systems) or inherited_hint
+    direct_files, direct_subdirs = _collect_direct_dropped_entries(directory)
+
+    if max_depth <= 0 or _is_atomic_game_directory(directory, config, direct_files, direct_subdirs):
+        if direct_files or direct_subdirs:
+            out_batches.append(("single", [directory], dir_hint))
+        return
+
+    key_files = [f for f in direct_files if is_recognized_key_or_tsv_drop(f)]
+    rom_files = [f for f in direct_files if f not in key_files]
+
+    for kp in key_files:
+        out_batches.append(("single", [kp], None))
+    if rom_files:
+        for b_kind, b_paths in group_ingestion_batches(rom_files, config):
+            out_batches.append((b_kind, b_paths, dir_hint))
+
+    for sub in direct_subdirs:
+        _expand_directory_recursive(
+            sub,
+            config,
+            dir_hint,
+            out_batches,
+            max_depth=max_depth - 1,
+        )
+
+
+def expand_dropped_paths(
+    dropped_paths: list[Path],
+    config: PipelineConfig,
+) -> list[tuple[str, list[Path], str | None]]:
+    """
+    Expand dragged-and-dropped files/folders into ordered `(batch_kind, paths, platform_hint)`
+    jobs so multi-game and console-bucket folders forge game-by-game with live Recent Activity
+    updates, while single-game folders (Wii U Loadiine, PS3 JB, PS Vita, single multi-disc or
+    single Switch bundles) remain grouped intact.
+    """
+    batches: list[tuple[str, list[Path], str | None]] = []
+    top_keys: list[Path] = []
+    top_roms: list[Path] = []
+    top_dirs: list[Path] = []
+
+    for p in dropped_paths:
+        if not p.exists():
+            continue
+        if p.is_dir():
+            top_dirs.append(p.resolve())
+        elif p.is_file():
+            if is_ignored_metadata_file(p) or is_temp_download_file(p):
+                continue
+            if is_recognized_key_or_tsv_drop(p):
+                top_keys.append(p.resolve())
+            else:
+                top_roms.append(p.resolve())
+
+    for kp in top_keys:
+        batches.append(("single", [kp], None))
+
+    if top_roms:
+        for b_kind, b_paths in group_ingestion_batches(top_roms, config):
+            hint = resolve_platform_hint_for_path(
+                b_paths[0], config.paths.watch_dir, config.systems
+            )
+            batches.append((b_kind, b_paths, hint))
+
+    for d in top_dirs:
+        base_hint = resolve_platform_hint_for_path(
+            d, config.paths.watch_dir, config.systems
+        )
+        _expand_directory_recursive(d, config, base_hint, batches)
+
+    return batches
+
+
 def discover_watch_candidates(
     watch_dir: Path,
     config: PipelineConfig | None = None,
@@ -624,11 +928,13 @@ class PipelineWatcher:
         on_event_log: Callable[[str], None] | None = None,
         on_outcome: Callable[[RoutingOutcome], None] | None = None,
         on_error: Callable[[Path, Exception], None] | None = None,
+        on_job_start: Callable[[str, str], None] | None = None,
     ) -> None:
         self.config = config
         self._log = on_event_log or (lambda _msg: None)
         self._on_outcome = on_outcome or (lambda _out: None)
         self._on_error = on_error or (lambda _p, _e: None)
+        self._on_job_start = on_job_start or (lambda _src, _detail: None)
 
         self.job_queue: queue.Queue[tuple[str, tuple[Path, ...]] | None] = queue.Queue()
         self._lock = threading.Lock()
@@ -1156,6 +1462,15 @@ class PipelineWatcher:
                     self._log(f"Processing multi-disc bundle ({len(existing)} items): {names}")
                 else:
                     self._log(f"Processing job: {existing[0].name}")
+                src_label = (
+                    f"{existing[0].name} (+{len(existing) - 1})"
+                    if len(existing) > 1
+                    else existing[0].name
+                )
+                try:
+                    self._on_job_start(src_label, "Forging in progress...")
+                except Exception:
+                    pass
                 outcome = execute_ingestion_batch(batch_kind, existing, self.config, dry_run=False)
                 if outcome.keys_installed:
                     try:
@@ -1192,6 +1507,11 @@ class PipelineWatcher:
 
     def start_background(self, scan_existing: bool = True) -> None:
         """Start Watchdog observer, stability poller, and sequential worker threads."""
+        overlap_err = check_watch_library_overlap(
+            self.config.paths.watch_dir, self.config.paths.library_root
+        )
+        if overlap_err is not None:
+            raise ConfigError(overlap_err)
         ensure_local_directories(self.config)
         purge_stale_staging(self.config)
         self._watcher_lock = acquire_staging_lock(self.config.paths.staging_dir / ".lock_watcher")
@@ -1284,12 +1604,16 @@ def scan_watch_dir_once(
     verify_stability: bool = True,
     on_outcome: Callable[[RoutingOutcome], None] | None = None,
     on_error: Callable[[Path, Exception], None] | None = None,
+    on_job_start: Callable[[str, str], None] | None = None,
 ) -> tuple[list[RoutingOutcome], int]:
     """
     One-shot sequential backlog pass over `watch_dir` (`python main.py scan`).
 
     Returns `(outcomes, error_count)`.
     """
+    overlap_err = check_watch_library_overlap(config.paths.watch_dir, config.paths.library_root)
+    if overlap_err is not None:
+        raise ConfigError(overlap_err)
     ensure_local_directories(config)
     if not dry_run:
         purge_stale_staging(config)
@@ -1318,12 +1642,30 @@ def scan_watch_dir_once(
     for b_kind, batch in batches:
         seq_queue.put((b_kind, batch))
 
+    total_batches = len(batches)
     active_config = config
     outcomes: list[RoutingOutcome] = []
     errors = 0
+    batch_idx = 0
     while not seq_queue.empty():
         b_kind, batch = seq_queue.get()
+        batch_idx += 1
         try:
+            if on_job_start:
+                src_label = (
+                    f"{batch[0].name} (+{len(batch) - 1})"
+                    if len(batch) > 1
+                    else batch[0].name
+                )
+                detail = (
+                    f"({batch_idx}/{total_batches}) Forging in progress..."
+                    if total_batches > 1
+                    else "Forging in progress..."
+                )
+                try:
+                    on_job_start(src_label, detail)
+                except Exception:
+                    pass
             out = execute_ingestion_batch(b_kind, batch, active_config, dry_run=dry_run)
             if out.keys_installed and not dry_run:
                 try:

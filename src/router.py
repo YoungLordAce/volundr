@@ -24,11 +24,12 @@ from src.archive_handler import (
 )
 from src.config_loader import ensure_local_directories, try_mount_smb_if_needed
 from src.constants import (
-    IGNORED_FILENAMES,
     IGNORED_SIDECAR_EXTENSIONS,
     SINGLE_STREAM_ARCHIVE_EXTENSIONS,
+    is_ignored_metadata_file,
     is_ignored_sidecar_file,
     is_syncthing_temp as _is_syncthing_temp,
+    resolve_bucket_platform_hint,
     resolve_platform_hint_for_path,
 )
 from src.converter import (
@@ -147,12 +148,14 @@ def atomic_copy_to_destination(
     overwrite_policy: str = "allow",
     product_serial: str | None = None,
     from_generic_stem: bool = False,
+    allow_empty: bool = False,
 ) -> Path:
     """
     Two-stage Syncthing-safe cross-filesystem commit:
       1. Stream bytes to `<dest_dir>/~syncthing~<dest_name>.tmp` (natively ignored by
          Syncthing on all OSes without triggering Samba dotfile `Hidden` attributes).
-      2. Verify destination byte count matches `src_file` and is > 0.
+      2. Verify destination byte count matches `src_file` and is > 0 (unless `allow_empty=True`
+         for quarantine transfers).
       3. Perform same-volume `os.replace()` -> `<dest_dir>/<dest_name>` for instant reveal.
 
     Overwrite Guard: If `final_path` already exists on the NAS with a different byte size,
@@ -163,7 +166,7 @@ def atomic_copy_to_destination(
         raise RoutingError(f"Source file for routing does not exist: {src_file}")
 
     expected_size = src_file.stat().st_size
-    if expected_size <= 0:
+    if expected_size <= 0 and not allow_empty:
         raise RoutingError(f"Refusing to route 0-byte file: {src_file.name}")
 
     try:
@@ -214,7 +217,7 @@ def atomic_copy_to_destination(
             pass
 
         actual_size = tmp_path.stat().st_size
-        if actual_size != expected_size or actual_size <= 0:
+        if actual_size != expected_size or (actual_size <= 0 and not allow_empty):
             raise RoutingError(
                 f"Size mismatch after network copy for `{final_name}`: "
                 f"expected {expected_size} B, got {actual_size} B."
@@ -647,7 +650,12 @@ def route_to_quarantine(
     target_name = _collision_safe_name(q_dir, file_path.name)
     if dry_run:
         return q_dir / target_name
-    return atomic_copy_to_destination(file_path, q_dir, dest_name=target_name)
+    return atomic_copy_to_destination(
+        file_path,
+        q_dir,
+        dest_name=target_name,
+        allow_empty=True,
+    )
 
 
 def _collision_safe_name(directory: Path, desired_name: str) -> str:
@@ -885,16 +893,23 @@ def _process_identified_list(
     library_root: Path,
     config: PipelineConfig,
     dry_run: bool,
-) -> tuple[list[Path], list[Path], list[Path], list[Path]]:
+    *,
+    isolate_errors: bool = False,
+) -> tuple[list[Path], list[Path], list[Path], list[Path], list[str]]:
     """
     Convert and route a batch of identified items inside `job_dir`.
 
-    Returns `(routed_files, m3u_playlists, quarantined_files, superseded_files)`.
+    When `isolate_errors=True` (multi-item folders/archives), per-item failures are
+    recorded in `item_errors` and remaining items continue processing instead of aborting
+    the entire batch.
+
+    Returns `(routed_files, m3u_playlists, quarantined_files, superseded_files, item_errors)`.
     """
     routed_all: list[Path] = []
     m3u_all: list[Path] = []
     quarantined_all: list[Path] = []
     superseded_all: list[Path] = []
+    item_errors: list[str] = []
     consumed_indices: set[int] = set()
 
     # 1. Group multi-disc PS1 sets into single `<Base Title>.pbp` packages when configured
@@ -933,97 +948,107 @@ def _process_identified_list(
             for idx, _, _ in indexed_entries:
                 consumed_indices.add(idx)
 
-            if dry_run:
-                pred_pbp = job_dir / f"{base_title}.pbp"
-                preview_art = ConversionArtifact(
-                    system_id="psx",
-                    output_files=(pred_pbp,),
-                    converted=True,
-                    tool_used="psxpackager",
+            try:
+                if dry_run:
+                    pred_pbp = job_dir / f"{base_title}.pbp"
+                    preview_art = ConversionArtifact(
+                        system_id="psx",
+                        output_files=(pred_pbp,),
+                        converted=True,
+                        tool_used="psxpackager",
+                    )
+                    r_files, m_files = route_converted_artifact(preview_art, library_root, config, dry_run=True)
+                    routed_all.extend(r_files)
+                    m3u_all.extend(m_files)
+                    superseded_all.extend(p for p in nas_superseded if p not in r_files)
+                    continue
+
+                combined_disc_entries: list[tuple[int, IdentificationResult]] = [
+                    (d_num, it) for _, d_num, it in indexed_entries
+                ]
+
+                # Pull any earlier NAS donor discs (`.chd`/`.iso`/`.cue`) into local staging first
+                if missing_donor_nums:
+                    donor_stage_dir = job_dir / f"_nas_psx_donor_{uuid.uuid4().hex[:6]}"
+                    donor_stage_dir.mkdir(parents=True, exist_ok=True)
+                    for d_num in missing_donor_nums:
+                        nas_disc = nas_donors[d_num]
+                        staged_disc = donor_stage_dir / nas_disc.name
+                        with nas_disc.open("rb") as fsrc, staged_disc.open("wb") as fdst:
+                            shutil.copyfileobj(fsrc, fdst, length=COPY_BUFFER_BYTES)
+                        if nas_disc.suffix.lower() == ".cue":
+                            for trk in parse_cue_tracks(nas_disc):
+                                staged_trk = donor_stage_dir / trk.name
+                                with trk.open("rb") as fsrc, staged_trk.open("wb") as fdst:
+                                    shutil.copyfileobj(fsrc, fdst, length=COPY_BUFFER_BYTES)
+                        donor_id = identify_single_file(
+                            staged_disc,
+                            chdman_bin=config.binaries.chdman,
+                            project_root=config.paths.project_root,
+                        )
+                        combined_disc_entries.append((d_num, donor_id))
+
+                pbp_artifact = merge_psx_multidisc_pbp(
+                    combined_disc_entries,
+                    base_title,
+                    job_dir,
+                    config,
                 )
-                r_files, m_files = route_converted_artifact(preview_art, library_root, config, dry_run=True)
+                r_files, m_files = route_converted_artifact(
+                    pbp_artifact, library_root, config, dry_run=False, overwrite_policy="upgrade"
+                )
                 routed_all.extend(r_files)
                 m3u_all.extend(m_files)
-                superseded_all.extend(p for p in nas_superseded if p not in r_files)
-                continue
-
-            combined_disc_entries: list[tuple[int, IdentificationResult]] = [
-                (d_num, it) for _, d_num, it in indexed_entries
-            ]
-
-            # Pull any earlier NAS donor discs (`.chd`/`.iso`/`.cue`) into local staging first
-            if missing_donor_nums:
-                donor_stage_dir = job_dir / f"_nas_psx_donor_{uuid.uuid4().hex[:6]}"
-                donor_stage_dir.mkdir(parents=True, exist_ok=True)
-                for d_num in missing_donor_nums:
-                    nas_disc = nas_donors[d_num]
-                    staged_disc = donor_stage_dir / nas_disc.name
-                    with nas_disc.open("rb") as fsrc, staged_disc.open("wb") as fdst:
-                        shutil.copyfileobj(fsrc, fdst, length=COPY_BUFFER_BYTES)
-                    if nas_disc.suffix.lower() == ".cue":
-                        for trk in parse_cue_tracks(nas_disc):
-                            staged_trk = donor_stage_dir / trk.name
-                            with trk.open("rb") as fsrc, staged_trk.open("wb") as fdst:
-                                shutil.copyfileobj(fsrc, fdst, length=COPY_BUFFER_BYTES)
-                    donor_id = identify_single_file(
-                        staged_disc,
-                        chdman_bin=config.binaries.chdman,
-                        project_root=config.paths.project_root,
+                superseded_all.extend(
+                    _cleanup_superseded_psx_nas_files(
+                        psx_dir,
+                        config.conversion.multidisc_subdir,
+                        r_files,
+                        nas_superseded,
                     )
-                    combined_disc_entries.append((d_num, donor_id))
-
-            pbp_artifact = merge_psx_multidisc_pbp(
-                combined_disc_entries,
-                base_title,
-                job_dir,
-                config,
-            )
-            r_files, m_files = route_converted_artifact(
-                pbp_artifact, library_root, config, dry_run=False, overwrite_policy="upgrade"
-            )
-            routed_all.extend(r_files)
-            m3u_all.extend(m_files)
-            superseded_all.extend(
-                _cleanup_superseded_psx_nas_files(
-                    psx_dir,
-                    config.conversion.multidisc_subdir,
-                    r_files,
-                    nas_superseded,
                 )
-            )
+            except Exception as exc:
+                if not isolate_errors:
+                    raise
+                item_errors.append(f"{base_title}: {exc}")
 
     # 2. Process all remaining individual items
     for idx, item in enumerate(items):
         if idx in consumed_indices:
             continue
 
-        if (
-            not item.system_id
-            or item.system_id not in config.systems
-            or (
-                item.is_encrypted_3ds
-                and not (item.is_zerokey_3ds or can_decrypt_3ds(item.primary_file, config))
-            )
-            or (item.is_encrypted_wiiu and config.binaries.cdecrypt is None)
-        ):
-            q_path = route_to_quarantine(item.primary_file, config, dry_run=dry_run)
-            quarantined_all.append(q_path)
-            continue
+        try:
+            if (
+                not item.system_id
+                or item.system_id not in config.systems
+                or (
+                    item.is_encrypted_3ds
+                    and not (item.is_zerokey_3ds or can_decrypt_3ds(item.primary_file, config))
+                )
+                or (item.is_encrypted_wiiu and config.binaries.cdecrypt is None)
+            ):
+                q_path = route_to_quarantine(item.primary_file, config, dry_run=dry_run)
+                quarantined_all.append(q_path)
+                continue
 
-        if dry_run:
-            # Preview conversion output filename without invoking external conversion binaries
-            preview_art = _build_dry_run_artifact(item, job_dir, config)
-            r_files, m_files = route_converted_artifact(preview_art, library_root, config, dry_run=True)
+            if dry_run:
+                # Preview conversion output filename without invoking external conversion binaries
+                preview_art = _build_dry_run_artifact(item, job_dir, config)
+                r_files, m_files = route_converted_artifact(preview_art, library_root, config, dry_run=True)
+                routed_all.extend(r_files)
+                m3u_all.extend(m_files)
+                continue
+
+            artifact = convert_identified_item(item, job_dir, config)
+            r_files, m_files = route_converted_artifact(artifact, library_root, config, dry_run=False)
             routed_all.extend(r_files)
             m3u_all.extend(m_files)
-            continue
+        except Exception as exc:
+            if not isolate_errors:
+                raise
+            item_errors.append(f"{item.primary_file.name}: {exc}")
 
-        artifact = convert_identified_item(item, job_dir, config)
-        r_files, m_files = route_converted_artifact(artifact, library_root, config, dry_run=False)
-        routed_all.extend(r_files)
-        m3u_all.extend(m_files)
-
-    return routed_all, m3u_all, quarantined_all, superseded_all
+    return routed_all, m3u_all, quarantined_all, superseded_all, item_errors
 
 
 _GENERIC_STEM_RE = re.compile(
@@ -1333,6 +1358,7 @@ def _unpack_nested_archives_in_staging(
                 if p.is_file()
                 and is_archive(p)
                 and not is_secondary_multipart_volume(p)
+                and not is_ignored_metadata_file(p)
                 and p.resolve() not in preserved_paths
             ),
             key=lambda p: (len(p.parts), str(p).lower()),
@@ -1531,6 +1557,7 @@ def _finalize_sources(
     keep_source: bool,
     has_routed: bool,
     has_quarantined: bool,
+    has_errors: bool = False,
     deferred_notes: list[str] | None = None,
     skipped_notes: list[str] | None = None,
 ) -> str:
@@ -1547,14 +1574,14 @@ def _finalize_sources(
         return "; ".join(deferred_notes)
     if skipped_notes and not has_routed and not has_quarantined:
         notes = [
-            _finalize_source_item(s, config, had_quarantine=False)
+            _finalize_source_item(s, config, had_quarantine=has_errors)
             for s in sources
         ]
         cleanup = notes[0] if len(notes) == 1 else f"finalized {len(sources)} sources ({notes[0]}; ...)"
         return f"{'; '.join(skipped_notes)}; {cleanup}"
     if has_routed or has_quarantined:
         notes = [
-            _finalize_source_item(s, config, had_quarantine=has_quarantined)
+            _finalize_source_item(s, config, had_quarantine=(has_quarantined or has_errors))
             for s in sources
         ]
         return notes[0] if len(notes) == 1 else f"finalized {len(sources)} sources ({notes[0]}; ...)"
@@ -1573,8 +1600,13 @@ def _build_routing_outcome(
     keep_source: bool,
     deferred_notes: list[str] | None = None,
     skipped_notes: list[str] | None = None,
+    item_errors: list[str] | None = None,
 ) -> RoutingOutcome:
     """Deduplicate output lists, finalize source(s), and build a `RoutingOutcome`."""
+    errs = list(item_errors or ())
+    if errs and not routed_files and not quarantined_files and not deferred_notes and not skipped_notes:
+        raise RoutingError("; ".join(errs))
+
     unique_m3u = tuple(dict.fromkeys(m3u_files))
     unique_sup = tuple(dict.fromkeys(superseded_files))
     post_note = _finalize_sources(
@@ -1584,6 +1616,7 @@ def _build_routing_outcome(
         keep_source=keep_source,
         has_routed=bool(routed_files),
         has_quarantined=bool(quarantined_files),
+        has_errors=bool(errs),
         deferred_notes=deferred_notes,
         skipped_notes=skipped_notes,
     )
@@ -1599,6 +1632,7 @@ def _build_routing_outcome(
         superseded_files=unique_sup,
         user_notices=notices,
         action_required=action_required,
+        item_errors=tuple(errs),
     )
 
 
@@ -1740,6 +1774,7 @@ def ingest_switch_bundle(
     superseded_files: list[Path] = []
     deferred_notes: list[str] = []
     skipped_notes: list[str] = []
+    item_errors: list[str] = []
 
     with StagingJobDir(config, create=True) as job_dir:
         # 1. Inspect all archives in the bundle upfront and verify combined staging space
@@ -1751,7 +1786,7 @@ def ingest_switch_bundle(
                 archives_to_extract.append((f"src_{idx}", s))
             elif s.is_dir():
                 for child in sorted(p for p in s.rglob("*") if p.is_file()):
-                    if is_secondary_multipart_volume(child):
+                    if is_secondary_multipart_volume(child) or is_ignored_metadata_file(child):
                         continue
                     if is_archive(child):
                         archives_to_extract.append((f"src_{idx}_arc_{len(archives_to_extract)}", child))
@@ -1770,7 +1805,7 @@ def ingest_switch_bundle(
         unexpected_other_files: list[Path] = []
 
         def _collect_candidate_file(f_path: Path) -> None:
-            if f_path.name.lower() in IGNORED_FILENAMES:
+            if is_ignored_metadata_file(f_path):
                 return
             ext = f_path.suffix.lower()
             if is_ignored_sidecar_file(f_path):
@@ -1962,17 +1997,19 @@ def ingest_switch_bundle(
                 )
                 for p in unexpected_other_files
             ]
-            r_o, m_o, q_o, s_o = _process_identified_list(
+            r_o, m_o, q_o, s_o, e_o = _process_identified_list(
                 other_items,
                 job_dir / "conv_other",
                 library_root,
                 config,
                 dry_run=False,
+                isolate_errors=True,
             )
             routed_files.extend(r_o)
             m3u_files.extend(m_o)
             quarantined_files.extend(q_o)
             superseded_files.extend(s_o)
+            item_errors.extend(e_o)
 
     return _build_routing_outcome(
         srcs,
@@ -1985,6 +2022,7 @@ def ingest_switch_bundle(
         keep_source=keep_source,
         deferred_notes=deferred_notes,
         skipped_notes=skipped_notes,
+        item_errors=item_errors,
     )
 
 
@@ -2085,6 +2123,7 @@ def ingest_multidisc_bundle(
     m3u_files: list[Path] = []
     quarantined_files: list[Path] = []
     superseded_files: list[Path] = []
+    item_errors: list[str] = []
 
     with StagingJobDir(config, create=True) as job_dir:
         archives = [(idx, s) for idx, s in enumerate(srcs) if s.is_file() and is_archive(s)]
@@ -2141,17 +2180,19 @@ def ingest_multidisc_bundle(
                 combined_items.extend(_enrich_identified_naming([single_it], s))
 
         if combined_items:
-            r_f, m_f, q_f, s_f = _process_identified_list(
+            r_f, m_f, q_f, s_f, e_f = _process_identified_list(
                 combined_items,
                 job_dir,
                 library_root,
                 config,
                 dry_run=dry_run,
+                isolate_errors=(len(combined_items) > 1),
             )
             routed_files.extend(r_f)
             m3u_files.extend(m_f)
             quarantined_files.extend(q_f)
             superseded_files.extend(s_f)
+            item_errors.extend(e_f)
 
     return _build_routing_outcome(
         srcs,
@@ -2162,6 +2203,7 @@ def ingest_multidisc_bundle(
         superseded_files=superseded_files,
         dry_run=dry_run,
         keep_source=keep_source,
+        item_errors=item_errors,
     )
 
 
@@ -2190,6 +2232,19 @@ def _convert_and_route_arcade_archive(
     return route_converted_artifact(artifact, library_root, config, dry_run=dry_run)
 
 
+def _resolve_nested_platform_hint(path: Path, root_dir: Path, systems: dict) -> str | None:
+    """Resolve a platform bucket hint from any parent subfolder of `path` inside `root_dir`."""
+    try:
+        rel = path.resolve().relative_to(root_dir.resolve())
+    except (OSError, ValueError):
+        return None
+    for part in reversed(rel.parts[:-1]):
+        hint = resolve_bucket_platform_hint(part, systems=systems)
+        if hint is not None:
+            return hint
+    return None
+
+
 def _ingest_archive_source(
     src: Path,
     job_dir: Path,
@@ -2197,7 +2252,7 @@ def _ingest_archive_source(
     config: PipelineConfig,
     dry_run: bool,
     platform_hint: str | None = None,
-) -> tuple[list[Path], list[Path], list[Path], list[Path]]:
+) -> tuple[list[Path], list[Path], list[Path], list[Path], list[str]]:
     """Inspect, extract (if non-arcade/non-keep_zip), convert, and route a single archive source."""
     arc_info = inspect_archive(src, config)
 
@@ -2206,7 +2261,7 @@ def _ingest_archive_source(
         r_f, m_f = _convert_and_route_arcade_archive(
             arc_info, src, job_dir, library_root, config, dry_run=dry_run
         )
-        return r_f, m_f, [], []
+        return r_f, m_f, [], [], []
 
     # 1b. Optional `keep_zip` cartridge policy
     if (
@@ -2223,7 +2278,7 @@ def _ingest_archive_source(
             converted=False,
         )
         r_f, m_f = route_converted_artifact(art, library_root, config, dry_run=dry_run)
-        return r_f, m_f, [], []
+        return r_f, m_f, [], [], []
 
     # 1c. Console / Disc Archive -> Stage & identify inside `job_dir`
     active_dir, items = _stage_and_identify_archive(
@@ -2235,10 +2290,17 @@ def _ingest_archive_source(
         platform_hint=platform_hint,
     )
     if _should_quarantine_source_archive_whole(items, config):
-        return [], [], [route_to_quarantine(src, config, dry_run=dry_run)], []
+        return [], [], [route_to_quarantine(src, config, dry_run=dry_run)], [], []
 
     conv_dir = job_dir if dry_run else active_dir
-    return _process_identified_list(items, conv_dir, library_root, config, dry_run=dry_run)
+    return _process_identified_list(
+        items,
+        conv_dir,
+        library_root,
+        config,
+        dry_run=dry_run,
+        isolate_errors=(len(items) > 1),
+    )
 
 
 def _ingest_directory_source(
@@ -2248,12 +2310,13 @@ def _ingest_directory_source(
     config: PipelineConfig,
     dry_run: bool,
     platform_hint: str | None = None,
-) -> tuple[list[Path], list[Path], list[Path], list[Path]]:
+) -> tuple[list[Path], list[Path], list[Path], list[Path], list[str]]:
     """Identify, convert, and route a dropped directory (including any nested archives)."""
     routed_files: list[Path] = []
     m3u_files: list[Path] = []
     quarantined_files: list[Path] = []
     superseded_files: list[Path] = []
+    item_errors: list[str] = []
 
     job_dir.mkdir(parents=True, exist_ok=True)
     loose_items = _enrich_identified_naming(
@@ -2266,35 +2329,53 @@ def _ingest_directory_source(
         src,
         staging_root=src,
     )
+    nested_archives = sorted(
+        p for p in src.rglob("*")
+        if p.is_file()
+        and is_archive(p)
+        and not is_secondary_multipart_volume(p)
+        and not is_ignored_metadata_file(p)
+    )
+    isolate_errors = (len(loose_items) + len(nested_archives)) > 1
+
     if loose_items:
-        r_f, m_f, q_f, s_f = _process_identified_list(
-            loose_items, job_dir, library_root, config, dry_run=dry_run
+        r_f, m_f, q_f, s_f, e_f = _process_identified_list(
+            loose_items,
+            job_dir,
+            library_root,
+            config,
+            dry_run=dry_run,
+            isolate_errors=isolate_errors,
         )
         routed_files.extend(r_f)
         m3u_files.extend(m_f)
         quarantined_files.extend(q_f)
         superseded_files.extend(s_f)
+        item_errors.extend(e_f)
 
     # Also process any primary archives nested inside the dropped folder (keep_source=True until parent finishes)
-    nested_archives = sorted(
-        p for p in src.rglob("*")
-        if p.is_file() and is_archive(p) and not is_secondary_multipart_volume(p)
-    )
     for b_kind, b_paths in group_ingestion_batches(nested_archives, config):
-        sub_outcome = execute_ingestion_batch(
-            b_kind,
-            b_paths,
-            config,
-            dry_run=dry_run,
-            keep_source=True,
-            platform_hint=platform_hint,
-        )
-        routed_files.extend(sub_outcome.routed_files)
-        m3u_files.extend(sub_outcome.m3u_playlists)
-        quarantined_files.extend(sub_outcome.quarantined_files)
-        superseded_files.extend(sub_outcome.superseded_files)
+        sub_hint = platform_hint or _resolve_nested_platform_hint(b_paths[0], src, config.systems)
+        try:
+            sub_outcome = execute_ingestion_batch(
+                b_kind,
+                b_paths,
+                config,
+                dry_run=dry_run,
+                keep_source=True,
+                platform_hint=sub_hint,
+            )
+            routed_files.extend(sub_outcome.routed_files)
+            m3u_files.extend(sub_outcome.m3u_playlists)
+            quarantined_files.extend(sub_outcome.quarantined_files)
+            superseded_files.extend(sub_outcome.superseded_files)
+            item_errors.extend(sub_outcome.item_errors)
+        except Exception as exc:
+            if not isolate_errors:
+                raise
+            item_errors.append(f"{b_paths[0].name}: {exc}")
 
-    return routed_files, m3u_files, quarantined_files, superseded_files
+    return routed_files, m3u_files, quarantined_files, superseded_files, item_errors
 
 
 def ingest_target(
@@ -2357,11 +2438,11 @@ def ingest_target(
 
     with StagingJobDir(config) as job_dir:
         if src.is_file() and is_archive(src):
-            routed_files, m3u_files, quarantined_files, superseded_files = _ingest_archive_source(
+            routed_files, m3u_files, quarantined_files, superseded_files, item_errors = _ingest_archive_source(
                 src, job_dir, library_root, config, dry_run=dry_run, platform_hint=effective_hint
             )
         elif src.is_dir():
-            routed_files, m3u_files, quarantined_files, superseded_files = _ingest_directory_source(
+            routed_files, m3u_files, quarantined_files, superseded_files, item_errors = _ingest_directory_source(
                 src, job_dir, library_root, config, dry_run=dry_run, platform_hint=effective_hint
             )
         else:
@@ -2373,7 +2454,7 @@ def ingest_target(
                 platform_hint=effective_hint,
             )
             enriched = _enrich_identified_naming([single_item], src)
-            routed_files, m3u_files, quarantined_files, superseded_files = _process_identified_list(
+            routed_files, m3u_files, quarantined_files, superseded_files, item_errors = _process_identified_list(
                 enriched, job_dir, library_root, config, dry_run=dry_run
             )
 
@@ -2386,6 +2467,7 @@ def ingest_target(
         superseded_files=superseded_files,
         dry_run=dry_run,
         keep_source=keep_source,
+        item_errors=item_errors,
     )
 
 

@@ -27,7 +27,7 @@ from src.archive_handler import (
     is_archive,
 )
 from src.constants import (
-    IGNORED_FILENAMES,
+    is_ignored_metadata_file,
     IGNORED_SIDECAR_EXTENSIONS,
     PATCH_EXTENSIONS,
     is_ignored_sidecar_file,
@@ -607,7 +607,7 @@ def _pick_rom_file_from_dir(extract_dir: Path) -> Path:
         p
         for p in sorted(extract_dir.rglob("*"))
         if p.is_file()
-        and p.name.lower() not in IGNORED_FILENAMES
+        and not is_ignored_metadata_file(p)
         and not is_ignored_sidecar_file(p)
         and p.suffix.lower() not in PATCH_EXTENSIONS
     ]

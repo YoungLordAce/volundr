@@ -33,7 +33,11 @@ from src.binary_headers import (
     sniff_binary_header,
     sniff_corrupt_or_html,
 )
-from src.constants import IGNORED_FILENAMES, IGNORED_SIDECAR_EXTENSIONS, is_ignored_sidecar_file
+from src.constants import (
+    IGNORED_SIDECAR_EXTENSIONS,
+    is_ignored_metadata_file,
+    is_ignored_sidecar_file,
+)
 from src.ctr_decrypt import inspect_3ds_header, inspect_cia_header
 from src.models import DetectionMethod, IdentificationResult
 from src.runner import run_capture
@@ -2727,7 +2731,7 @@ def _detect_psvita_trees(
                 if any(f.is_relative_to(r) for r in pkg_roots):
                     claimed.add(f)
                     # Strip OS metadata junk anywhere in tree and ROM-site watermark sidecars at package root
-                    if f.name.lower() in IGNORED_FILENAMES or (
+                    if is_ignored_metadata_file(f) or (
                         f.parent in pkg_root_set and f.suffix.lower() in IGNORED_SIDECAR_EXTENSIONS
                     ):
                         continue
@@ -2737,7 +2741,7 @@ def _detect_psvita_trees(
             for f in all_files:
                 if f not in claimed and (
                     f.suffix.lower() in IGNORED_SIDECAR_EXTENSIONS
-                    or f.name.lower() in IGNORED_FILENAMES
+                    or is_ignored_metadata_file(f)
                 ):
                     claimed.add(f)
 
@@ -2904,7 +2908,7 @@ def _detect_ps3_jb_trees(
                 continue
             if f.is_relative_to(game_root):
                 claimed.add(f)
-                if f.name.lower() in IGNORED_FILENAMES or (
+                if is_ignored_metadata_file(f) or (
                     f.parent == game_root and is_ignored_sidecar_file(f)
                 ):
                     continue
@@ -3143,7 +3147,7 @@ def _detect_standalone_files(
             continue
         if (
             is_ignored_sidecar_file(file_path)
-            or file_path.name.lower() in IGNORED_FILENAMES
+            or is_ignored_metadata_file(file_path)
         ):
             continue
         res = identify_single_file(
@@ -3180,7 +3184,10 @@ def identify_directory(
         (
             p.resolve()
             for p in directory.rglob("*")
-            if p.is_file() and not is_archive(p) and not is_secondary_multipart_volume(p)
+            if p.is_file()
+            and not is_archive(p)
+            and not is_secondary_multipart_volume(p)
+            and not is_ignored_metadata_file(p)
         ),
         key=lambda p: str(p).lower(),
     )

@@ -33,7 +33,7 @@ from src.archive_handler import (
     is_archive,
     validate_safe_entries,
 )
-from src.constants import IGNORED_FILENAMES, SYNCTHING_TEMP_PREFIXES
+from src.constants import SYNCTHING_TEMP_PREFIXES, is_ignored_metadata_file
 from src.converter import sanitize_rom_stem
 from src.ctr_decrypt import inspect_cia_header
 from src.models import PipelineConfig
@@ -351,7 +351,7 @@ def scan_owned_games(system_id: str, config: PipelineConfig) -> list[OwnedGame]:
             return
         for entry in entries:
             name_low = entry.name.lower()
-            if name_low in IGNORED_FILENAMES or any(name_low.startswith(p) for p in SYNCTHING_TEMP_PREFIXES):
+            if is_ignored_metadata_file(entry) or any(name_low.startswith(p) for p in SYNCTHING_TEMP_PREFIXES):
                 continue
             if entry.is_dir():
                 if not _is_ignored_dir(entry.name):

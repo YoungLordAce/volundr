@@ -15,7 +15,8 @@ import zipfile
 
 from src.archive_handler import ArchiveError, is_archive, list_archive_entries
 from src.constants import (
-    IGNORED_FILENAMES as _IGNORED_FILENAMES,
+    is_ignored_metadata_file as _is_ignored_metadata_file,
+    is_ignored_metadata_name as _is_ignored_metadata_name,
     NON_ROM_SIDECAR_EXTENSIONS as _SWITCH_IGNORED_SIDECARS,
     is_syncthing_temp,
 )
@@ -805,7 +806,7 @@ def _probe_switch_file_cached(
         actionable = [
             e for e in entries
             if not e.is_dir
-            and e.filename.lower() not in _IGNORED_FILENAMES
+            and not _is_ignored_metadata_name(e.filename)
             and e.suffix not in _SWITCH_IGNORED_SIDECARS
         ]
         if not actionable:
@@ -944,7 +945,7 @@ def probe_switch_source(path: Path, config: PipelineConfig) -> SwitchSourceInfo 
 
         sub_infos: list[SwitchSourceInfo] = []
         for child in children:
-            if child.name.lower() in _IGNORED_FILENAMES:
+            if _is_ignored_metadata_file(child):
                 continue
             ext = child.suffix.lower()
             if ext in _SWITCH_IGNORED_SIDECARS:

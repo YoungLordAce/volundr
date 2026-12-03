@@ -197,6 +197,49 @@ def parse_smb_uri(uri: str) -> tuple[str, str, tuple[str, ...]]:
     return parsed.hostname, share, subpath_parts
 
 
+def check_watch_library_overlap(watch_dir: Path, library_root: Path) -> str | None:
+    """
+    Return a human-readable error message if `watch_dir` and `library_root` are identical
+    or nested inside one another (which would create an infinite Auto Forge watch loop or
+    mix raw intake files into the finished ROM library). Returns `None` if safely separated.
+    """
+    try:
+        w = watch_dir.expanduser().resolve()
+    except OSError:
+        w = watch_dir
+    try:
+        lib = library_root.expanduser().resolve()
+    except OSError:
+        lib = library_root
+
+    if os.name == "nt":
+        w_cmp = Path(os.path.normcase(str(w)))
+        lib_cmp = Path(os.path.normcase(str(lib)))
+    else:
+        w_cmp = w
+        lib_cmp = lib
+
+    if w_cmp == lib_cmp:
+        return (
+            f"`watch_dir` and `library_root` point to the same folder ({w}). "
+            "Keep `watch_dir` as a separate intake folder (e.g. `./drop`) so Auto Forge "
+            "cannot re-ingest your forged ROM library in an infinite loop."
+        )
+    if lib_cmp.is_relative_to(w_cmp):
+        return (
+            f"`library_root` ({lib}) is inside `watch_dir` ({w}). "
+            "Writing forged ROMs inside the watch folder would trigger an infinite Auto Forge loop. "
+            "Choose a separate destination folder for `library_root`."
+        )
+    if w_cmp.is_relative_to(lib_cmp):
+        return (
+            f"`watch_dir` ({w}) is inside `library_root` ({lib}). "
+            "Keep `watch_dir` outside your ROM library (e.g. `./drop`) so frontends/Syncthing "
+            "and Auto Forge never collide."
+        )
+    return None
+
+
 def resolve_library_root(
     raw_root: str,
     base_dir: Path,
@@ -447,6 +490,10 @@ def load_config(
         raw_library_root=raw_lib_root,
         auto_mount_smb=auto_mount_smb,
     )
+
+    overlap_err = check_watch_library_overlap(paths.watch_dir, paths.library_root)
+    if overlap_err is not None:
+        raise ConfigError(overlap_err)
 
     # 3. [binaries.<platform>]
     bins_root = raw_data.get("binaries", {})
@@ -743,9 +790,13 @@ def save_basic_settings(
     tmp_file = cfg_file.with_name(f"~{cfg_file.name}.tmp")
     try:
         tmp_file.write_text(text, encoding="utf-8")
+        # Validate full schema & path-overlap rules on temp file before replacing live config.toml
+        load_config(tmp_file, platform_override=platform_key)
         os.replace(tmp_file, cfg_file)
-    except OSError as exc:
+    except Exception as exc:
         tmp_file.unlink(missing_ok=True)
+        if isinstance(exc, ConfigError):
+            raise
         raise ConfigError(f"Failed writing `{cfg_file}`: {exc}") from exc
 
     return cfg_file

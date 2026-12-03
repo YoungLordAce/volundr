@@ -27,7 +27,7 @@ from src.config_loader import (
     load_config,
     try_mount_smb_if_needed,
 )
-from src.constants import resolve_platform_hint_for_path
+from src.constants import is_ignored_metadata_file, resolve_platform_hint_for_path
 from src.converter import ConversionError, describe_planned_action, effective_rom_stem
 from src.identifier import (
     TruncatedPreviewError,
@@ -372,7 +372,10 @@ def _inspect_single_target(
         # 2. Also inspect any primary archives nested inside the directory
         for child_arc in sorted(
             p for p in target.rglob("*")
-            if p.is_file() and is_archive(p) and not is_secondary_multipart_volume(p)
+            if p.is_file()
+            and is_archive(p)
+            and not is_secondary_multipart_volume(p)
+            and not is_ignored_metadata_file(p)
         ):
             _, sub_items = _inspect_single_target(child_arc, config)
             items.extend(sub_items)
@@ -527,11 +530,13 @@ def _render_routing_outcome(outcome: RoutingOutcome) -> None:
             lines.append(f"  [bold magenta]♫ Playlist (.m3u):[/bold magenta] {rich_escape(str(m3u))}")
         for qf in outcome.quarantined_files:
             lines.append(f"  [bold yellow]⚠ Quarantined:[/bold yellow] {rich_escape(str(qf))}")
+        for err in outcome.item_errors:
+            lines.append(f"  [bold red]✖ Item Error:[/bold red] {rich_escape(err)}")
         for note in outcome.user_notices:
             tag = "[bold yellow]ℹ Action Needed:[/bold yellow]" if outcome.action_required else "[bold cyan]ℹ Tip:[/bold cyan]"
             lines.append(f"  {tag} {rich_escape(note)}")
         lines.append(f"  [dim]Post-Process:[/dim] {rich_escape(outcome.post_action_taken)}")
-        border = "yellow" if (outcome.quarantined_files or outcome.action_required or outcome.dry_run or is_deferred) else "green"
+        border = "yellow" if (outcome.quarantined_files or outcome.item_errors or outcome.action_required or outcome.dry_run or is_deferred) else "green"
         console.print(Panel("\n".join(lines), border_style=border))
         return
 
@@ -549,6 +554,8 @@ def _render_routing_outcome(outcome: RoutingOutcome) -> None:
         print(f"  [PLAYLIST]    {m3u}")
     for qf in outcome.quarantined_files:
         print(f"  [QUARANTINED] {qf}")
+    for err in outcome.item_errors:
+        print(f"  [ITEM ERROR]  {err}")
     for note in outcome.user_notices:
         print(f"  [NOTE]        {note}")
     print(f"  [CLEANUP]     {outcome.post_action_taken}")

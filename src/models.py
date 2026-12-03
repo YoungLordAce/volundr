@@ -146,6 +146,7 @@ class RoutingOutcome:
     user_notices: tuple[str, ...] = ()
     action_required: bool = False
     keys_installed: tuple[str, ...] = ()
+    item_errors: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

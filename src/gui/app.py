@@ -55,8 +55,11 @@ from src import __version__
 from src.config_loader import (
     ConfigError,
     MissingConfigError,
+    check_watch_library_overlap,
     ensure_local_directories,
     load_config,
+    resolve_library_root,
+    resolve_local_path,
     save_basic_settings,
 )
 from src.gui.dialogs import AdvancedSettingsDialog, UpdateDialog
@@ -66,12 +69,16 @@ from src.gui.patcher_tab import PatcherTab
 from src.gui.setup_wizard import SetupWizardDialog
 from src.gui.theme import DARK_STYLESHEET, StatusIndicator, build_app_icon
 from src.gui.updater import UpdateCheckResult, check_for_updates
-from src.keys_manager import is_recognized_key_or_tsv_drop
 from src.models import PipelineConfig, PostProcessAction, RoutingOutcome
-from src.router import execute_ingestion_batch, group_ingestion_batches
+from src.router import execute_ingestion_batch
 from src.runner import terminate_active_subprocesses
 from src.shortcuts import create_volundr_shortcuts
-from src.watcher import PipelineWatcher, find_claiming_descriptor_in_dir, scan_watch_dir_once
+from src.watcher import (
+    PipelineWatcher,
+    expand_dropped_paths,
+    find_claiming_descriptor_in_dir,
+    scan_watch_dir_once,
+)
 
 MAX_LOG_BLOCKS = 2000
 MAX_RESULT_ROWS = 200
@@ -85,6 +92,7 @@ class _GuiSignals(QObject):
     """Thread-safe signal bridge from background watcher/worker threads into the Qt UI thread."""
 
     event_logged = Signal(str, str)       # (timestamp, message)
+    job_started = Signal(str, str)        # (source_label, detail)
     outcome_received = Signal(object)     # RoutingOutcome
     error_received = Signal(str, str)     # (item_name, error_text)
     doctor_finished = Signal(list)        # list[(category, check, status, detail)]
@@ -231,6 +239,7 @@ class VolundrMainWindow(QMainWindow):
 
         self._signals = _GuiSignals(self)
         self._signals.event_logged.connect(self._on_event_logged)
+        self._signals.job_started.connect(self._on_job_started)
         self._signals.outcome_received.connect(self._on_outcome_received)
         self._signals.error_received.connect(self._on_error_received)
         self._signals.doctor_finished.connect(self._on_doctor_finished)
@@ -502,6 +511,7 @@ class VolundrMainWindow(QMainWindow):
 
         watch_row = QHBoxLayout()
         self._edit_watch_dir = QLineEdit()
+        self._edit_watch_dir.textChanged.connect(self._update_settings_overlap_warning)
         btn_browse_watch = QPushButton("Browse...")
         btn_browse_watch.clicked.connect(self._browse_watch_dir)
         watch_row.addWidget(self._edit_watch_dir, stretch=1)
@@ -510,11 +520,21 @@ class VolundrMainWindow(QMainWindow):
 
         lib_row = QHBoxLayout()
         self._edit_library_root = QLineEdit()
+        self._edit_library_root.textChanged.connect(self._update_settings_overlap_warning)
         btn_browse_lib = QPushButton("Browse...")
         btn_browse_lib.clicked.connect(self._browse_library_root)
         lib_row.addWidget(self._edit_library_root, stretch=1)
         lib_row.addWidget(btn_browse_lib)
         form.addRow(f"ROM Library ({self.config.platform_key} library_root):", lib_row)
+
+        self._lbl_overlap_warning = QLabel("")
+        self._lbl_overlap_warning.setWordWrap(True)
+        self._lbl_overlap_warning.setStyleSheet(
+            "color: #fbbf24; background-color: #2d2312; border: 1px solid #92400e; "
+            "border-radius: 6px; padding: 6px 10px; font-size: 12px;"
+        )
+        self._lbl_overlap_warning.setVisible(False)
+        form.addRow("", self._lbl_overlap_warning)
 
         self._combo_post_action = QComboBox()
         self._combo_post_action.addItem("move — Move originals to processed/ (recommended)", "move")
@@ -677,12 +697,19 @@ class VolundrMainWindow(QMainWindow):
     def start_watching(self) -> None:
         if self._watching or self._scanning:
             return
+        overlap_err = check_watch_library_overlap(
+            self.config.paths.watch_dir, self.config.paths.library_root
+        )
+        if overlap_err:
+            QMessageBox.critical(self, "Invalid Folder Configuration", overlap_err)
+            return
         ensure_local_directories(self.config)
         watcher = PipelineWatcher(
             self.config,
             on_event_log=lambda msg: self._signals.event_logged.emit(_now_hms(), msg),
             on_outcome=lambda outcome: self._signals.outcome_received.emit(outcome),
             on_error=lambda path, exc: self._signals.error_received.emit(path.name, str(exc)),
+            on_job_start=lambda src, det: self._signals.job_started.emit(src, det),
         )
         watcher.start_background(scan_existing=True)
         self._watcher = watcher
@@ -713,6 +740,7 @@ class VolundrMainWindow(QMainWindow):
         threading.Thread(target=_stop_worker, name="volundr-gui-stop", daemon=True).start()
 
     def _on_watcher_stopped(self) -> None:
+        self._clear_dangling_in_progress_rows()
         self._append_log("Watcher paused.")
         self._refresh_state_ui()
 
@@ -721,6 +749,12 @@ class VolundrMainWindow(QMainWindow):
             return
         if self._watching:
             self._append_log("Watcher is already active — newly dropped files are processed automatically.")
+            return
+        overlap_err = check_watch_library_overlap(
+            self.config.paths.watch_dir, self.config.paths.library_root
+        )
+        if overlap_err:
+            QMessageBox.critical(self, "Invalid Folder Configuration", overlap_err)
             return
         self._scanning = True
         self._refresh_state_ui()
@@ -734,6 +768,7 @@ class VolundrMainWindow(QMainWindow):
                     verify_stability=True,
                     on_outcome=lambda o: self._signals.outcome_received.emit(o),
                     on_error=lambda p, e: self._signals.error_received.emit(p.name, str(e)),
+                    on_job_start=lambda src, det: self._signals.job_started.emit(src, det),
                 )
                 self._signals.scan_finished.emit(len(outcomes), errs)
             except Exception as exc:
@@ -744,6 +779,7 @@ class VolundrMainWindow(QMainWindow):
 
     def _on_scan_finished(self, count: int, errors: int) -> None:
         self._scanning = False
+        self._clear_dangling_in_progress_rows()
         if count == 0 and errors == 0:
             self._append_log("One-shot scan complete: no actionable ROMs found in drop folder.")
         else:
@@ -824,14 +860,24 @@ class VolundrMainWindow(QMainWindow):
                 ensure_local_directories(active_cfg)
                 watch_root = active_cfg.paths.watch_dir.resolve()
 
-                key_items = [p for p in dropped_paths if p.is_file() and is_recognized_key_or_tsv_drop(p)]
-                rom_items = [p for p in dropped_paths if p not in key_items]
+                batches = expand_dropped_paths(dropped_paths, active_cfg)
+                if not batches:
+                    names = ", ".join(p.name for p in dropped_paths[:3])
+                    self._signals.event_logged.emit(
+                        _now_hms(),
+                        f"• No actionable ROMs found in dropped item(s): {names}",
+                    )
+                    continue
 
-                batches: list[tuple[str, list[Path]]] = [("single", [kp]) for kp in key_items]
-                if rom_items:
-                    batches.extend(group_ingestion_batches(rom_items, active_cfg))
+                if len(batches) > len(dropped_paths) or any(p.is_dir() for p in dropped_paths):
+                    if len(batches) > 1:
+                        self._signals.event_logged.emit(
+                            _now_hms(),
+                            f"Expanded dropped folder(s) into {len(batches)} game job(s).",
+                        )
 
-                for batch_kind, batch in batches:
+                total_jobs = len(batches)
+                for idx, (batch_kind, batch, platform_hint) in enumerate(batches, start=1):
                     if self._quitting:
                         break
                     existing = [p for p in batch if p.exists()]
@@ -849,13 +895,28 @@ class VolundrMainWindow(QMainWindow):
                             break
                     keep_source = not all_inside_watch
 
+                    src_label = (
+                        f"{existing[0].name} (+{len(existing) - 1})"
+                        if len(existing) > 1
+                        else existing[0].name
+                    )
                     if batch_kind == "switch" and len(existing) > 1:
                         label = f"Switch bundle ({len(existing)} items): " + " + ".join(p.name for p in existing)
                     elif batch_kind == "multidisc" and len(existing) > 1:
                         label = f"multi-disc bundle ({len(existing)} items): " + " + ".join(p.name for p in existing)
                     else:
                         label = existing[0].name
-                    self._signals.event_logged.emit(_now_hms(), f"Forging dropped job: {label}")
+
+                    progress_tag = f"({idx}/{total_jobs}) " if total_jobs > 1 else ""
+                    hint_tag = f" [{platform_hint}]" if platform_hint else ""
+                    self._signals.job_started.emit(
+                        src_label,
+                        f"{progress_tag}Forging in progress{hint_tag}...",
+                    )
+                    self._signals.event_logged.emit(
+                        _now_hms(),
+                        f"Forging dropped job {progress_tag}{label}{hint_tag}",
+                    )
 
                     try:
                         outcome = execute_ingestion_batch(
@@ -864,6 +925,7 @@ class VolundrMainWindow(QMainWindow):
                             active_cfg,
                             dry_run=False,
                             keep_source=keep_source,
+                            platform_hint=platform_hint,
                         )
                         if outcome.keys_installed:
                             try:
@@ -882,6 +944,7 @@ class VolundrMainWindow(QMainWindow):
         self._signals.drop_batch_finished.emit()
 
     def _on_drop_batch_finished(self) -> None:
+        self._clear_dangling_in_progress_rows()
         if self._drop_queue.empty():
             self._drop_forging = False
             self._refresh_state_ui()
@@ -931,16 +994,67 @@ class VolundrMainWindow(QMainWindow):
     def _on_event_logged(self, ts: str, msg: str) -> None:
         self._append_log(msg, ts=ts)
 
-    def _add_result_row(self, source_label: str, status_label: str, detail: str, color_hex: str) -> None:
-        self._results_table.insertRow(0)
+    def _find_in_progress_row(self) -> int:
+        for row in range(self._results_table.rowCount()):
+            status_item = self._results_table.item(row, 2)
+            if status_item is not None and bool(status_item.data(Qt.ItemDataRole.UserRole)):
+                return row
+        return -1
+
+    def _clear_dangling_in_progress_rows(self) -> None:
+        for row in range(self._results_table.rowCount() - 1, -1, -1):
+            status_item = self._results_table.item(row, 2)
+            if status_item is not None and bool(status_item.data(Qt.ItemDataRole.UserRole)):
+                self._results_table.removeRow(row)
+
+    def _set_row_cells(
+        self,
+        row: int,
+        source_label: str,
+        status_label: str,
+        detail: str,
+        color_hex: str,
+        *,
+        in_progress: bool = False,
+    ) -> None:
         vals = (_now_hms(), source_label, status_label, detail)
         for col, text in enumerate(vals):
             item = QTableWidgetItem(text)
             if col == 2:
                 item.setForeground(QColor(color_hex))
-            self._results_table.setItem(0, col, item)
+                item.setData(Qt.ItemDataRole.UserRole, in_progress)
+            self._results_table.setItem(row, col, item)
+
+    def _add_result_row(
+        self,
+        source_label: str,
+        status_label: str,
+        detail: str,
+        color_hex: str,
+        *,
+        in_progress: bool = False,
+    ) -> None:
+        if not in_progress:
+            active_row = self._find_in_progress_row()
+            if active_row >= 0:
+                self._set_row_cells(
+                    active_row,
+                    source_label,
+                    status_label,
+                    detail,
+                    color_hex,
+                    in_progress=False,
+                )
+                return
+
+        self._results_table.insertRow(0)
+        self._set_row_cells(0, source_label, status_label, detail, color_hex, in_progress=in_progress)
         while self._results_table.rowCount() > MAX_RESULT_ROWS:
             self._results_table.removeRow(self._results_table.rowCount() - 1)
+
+    def _on_job_started(self, source_label: str, detail: str) -> None:
+        self._clear_dangling_in_progress_rows()
+        self._add_result_row(source_label, "FORGING...", detail, "#60a5fa", in_progress=True)
 
     def _on_outcome_received(self, outcome: RoutingOutcome) -> None:
         src_label = outcome.source_path.name
@@ -958,10 +1072,22 @@ class VolundrMainWindow(QMainWindow):
                 self._reload_config_and_apply(f"Keys auto-installed at {_now_hms()} ✓")
             except ConfigError:
                 self.refresh_doctor()
+        elif outcome.routed_files and outcome.item_errors:
+            dest_names = ", ".join(str(p) for p in outcome.routed_files)
+            err_summary = f"{len(outcome.routed_files)} forged, {len(outcome.item_errors)} error(s): {outcome.item_errors[0]}"
+            self._add_result_row(src_label, "PARTIAL", err_summary, "#fbbf24")
+            self._append_log(f"✔ Forged {src_label} -> {dest_names}")
+            for err in outcome.item_errors:
+                self._append_log(f"✖ ERROR ({src_label}): {err}")
+            for note in outcome.user_notices:
+                self._append_log(f"ℹ Tip: {note}")
+            self._notify("Völundr — Partial Forge", err_summary, warning=True)
         elif outcome.quarantined_files:
             detail = ", ".join(p.name for p in outcome.quarantined_files)
             self._add_result_row(src_label, "QUARANTINED", detail, "#fbbf24")
             self._append_log(f"⚠ Quarantined {src_label}: {detail}")
+            for err in outcome.item_errors:
+                self._append_log(f"✖ ERROR ({src_label}): {err}")
             self._notify("Völundr — Quarantined", f"{src_label}\n{detail}", warning=True)
         elif outcome.routed_files:
             dest_names = ", ".join(str(p) for p in outcome.routed_files)
@@ -1089,6 +1215,25 @@ class VolundrMainWindow(QMainWindow):
         idx = self._combo_post_action.findData(self.config.general.post_process_action.value)
         if idx >= 0:
             self._combo_post_action.setCurrentIndex(idx)
+        self._update_settings_overlap_warning()
+
+    def _update_settings_overlap_warning(self) -> None:
+        watch_val = self._edit_watch_dir.text().strip()
+        lib_val = self._edit_library_root.text().strip()
+        if not watch_val or not lib_val:
+            self._lbl_overlap_warning.setVisible(False)
+            return
+        try:
+            w_path = resolve_local_path(watch_val, self.config.paths.project_root)
+            l_path = resolve_library_root(lib_val, self.config.paths.project_root, self.config.platform_key)
+            overlap_err = check_watch_library_overlap(w_path, l_path)
+        except ConfigError:
+            overlap_err = None
+        if overlap_err:
+            self._lbl_overlap_warning.setText(f"⚠ {overlap_err}")
+            self._lbl_overlap_warning.setVisible(True)
+        else:
+            self._lbl_overlap_warning.setVisible(False)
 
     def _reload_config_and_apply(self, status_note: str) -> None:
         reloaded = load_config(self.config.config_path, platform_override=self.config.platform_key)

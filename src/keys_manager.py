@@ -22,7 +22,7 @@ import tempfile
 import zipfile
 
 from src.archive_handler import ArchiveEntry, ArchiveError, validate_safe_entries
-from src.constants import IGNORED_FILENAMES
+from src.constants import is_ignored_metadata_file, is_ignored_metadata_name
 from src.models import PipelineConfig
 
 # Canonical destinations inside `<project_root>/tools/`
@@ -172,7 +172,7 @@ def classify_key_or_tsv_file(file_path: Path) -> ClassifiedKeyFile | None:
         return None
 
     name_low = file_path.name.lower()
-    if name_low in IGNORED_FILENAMES:
+    if is_ignored_metadata_file(file_path):
         return None
 
     # 1. Nintendo Switch (`prod.keys` or NSCB `keys.txt`)
@@ -237,7 +237,7 @@ def _is_key_only_zip(zip_path: Path) -> bool:
             file_infos = [
                 info for info in zf.infolist()
                 if not info.is_dir()
-                and PurePosixPath(info.filename).name.lower() not in IGNORED_FILENAMES
+                and not is_ignored_metadata_name(PurePosixPath(info.filename).name)
                 and not info.filename.startswith("__MACOSX/")
             ]
     except (OSError, zipfile.BadZipFile):
