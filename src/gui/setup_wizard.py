@@ -14,6 +14,7 @@ import threading
 from PySide6.QtCore import QObject, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QTextCursor
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -99,7 +100,13 @@ def detect_tool_install_status(project_root: Path, platform_key: str) -> dict[st
             )
         ) or bool(shutil.which("DolphinTool"))
     else:
-        dol_found = bool(shutil.which("dolphin-tool") or shutil.which("DolphinTool"))
+        dol_found = any(
+            p.is_file()
+            for p in (
+                project_root / "tools" / "dolphin" / "dolphin-tool",
+                project_root / "tools" / "dolphin" / "DolphinTool",
+            )
+        ) or bool(shutil.which("dolphin-tool") or shutil.which("DolphinTool"))
     status["dolphin"] = ("installed", "Installed") if dol_found else ("missing", "Missing")
 
     # switch
@@ -107,17 +114,30 @@ def detect_tool_install_status(project_root: Path, platform_key: str) -> dict[st
         sq_found = (project_root / "tools" / "nscb" / "ztools" / "squirrel.exe").is_file()
         status["switch"] = ("installed", "Installed") if sq_found else ("missing", "Missing")
     else:
+        sq_bin_found = any(
+            p.is_file()
+            for p in (
+                project_root / "tools" / "nscb" / "ztools" / "squirrel",
+                project_root / "tools" / "nscb" / "ztools" / "squirrel.py",
+                project_root / "tools" / "nscb" / "py" / "ztools" / "squirrel.py",
+            )
+        ) or bool(shutil.which("squirrel"))
         venv_nsz = setup_volundr._venv_python_path(project_root, platform_key).parent / "nsz"
         nsz_found = venv_nsz.is_file() or bool(shutil.which("nsz"))
-        status["switch"] = ("installed", "Installed") if nsz_found else ("missing", "Missing")
+        if sq_bin_found:
+            status["switch"] = ("installed", "Installed (squirrel)")
+        elif nsz_found:
+            status["switch"] = ("partial", "nsz only — no .xci merge")
+        else:
+            status["switch"] = ("missing", "Missing")
 
     # wiiu (check both zarchive and cdecrypt)
     if platform_key == "windows":
         has_za = (project_root / "tools" / "wiiu" / "zarchive.exe").is_file() or bool(shutil.which("zarchive"))
         has_cd = (project_root / "tools" / "wiiu" / "cdecrypt.exe").is_file() or bool(shutil.which("cdecrypt"))
     else:
-        has_za = bool(shutil.which("zarchive"))
-        has_cd = bool(shutil.which("cdecrypt"))
+        has_za = (project_root / "tools" / "wiiu" / "zarchive").is_file() or bool(shutil.which("zarchive"))
+        has_cd = (project_root / "tools" / "wiiu" / "cdecrypt").is_file() or bool(shutil.which("cdecrypt"))
 
     if has_za and has_cd:
         status["wiiu"] = ("installed", "Installed")
@@ -131,7 +151,7 @@ def detect_tool_install_status(project_root: Path, platform_key: str) -> dict[st
     if platform_key == "windows":
         has_p2z = (project_root / "tools" / "psvita" / "pkg2zip.exe").is_file() or bool(shutil.which("pkg2zip"))
     else:
-        has_p2z = bool(shutil.which("pkg2zip"))
+        has_p2z = (project_root / "tools" / "psvita" / "pkg2zip").is_file() or bool(shutil.which("pkg2zip"))
     status["psvita"] = ("installed", "Installed") if has_p2z else ("missing", "Missing")
 
     # xdelta3
@@ -458,6 +478,40 @@ class SetupWizardDialog(QDialog):
         list_layout.addStretch(1)
         scroll.setWidget(container)
         layout.addWidget(scroll, stretch=1)
+
+        # Linux native package helper banner when `chdman` or `dolphin-tool` is missing
+        if self.platform_key == "linux" and (
+            self._tool_status.get("chdman", ("missing", ""))[0] != "installed"
+            or self._tool_status.get("dolphin", ("missing", ""))[0] != "installed"
+        ):
+            pkg_info = setup_volundr._detect_linux_pkg_manager()
+            if pkg_info is not None:
+                pkg_mgr, full_cmd = pkg_info
+                cmd_str = " ".join(full_cmd)
+                tip_frame = QFrame()
+                tip_frame.setObjectName("InfoStrip")
+                tip_row = QHBoxLayout(tip_frame)
+                tip_row.setContentsMargins(10, 8, 10, 8)
+                tip_row.setSpacing(8)
+                tip_lbl = QLabel(
+                    f"<b>Linux system packages ({pkg_mgr}):</b> "
+                    f"Install <code>chdman</code> &amp; <code>dolphin-tool</code> via:<br>{_code(cmd_str)}"
+                )
+                tip_lbl.setWordWrap(True)
+                tip_row.addWidget(tip_lbl, stretch=1)
+                btn_copy_cmd = QPushButton("Copy Command")
+                btn_copy_cmd.setObjectName("CompactBtn")
+
+                def _copy_pkg_cmd(_checked: bool = False, text: str = cmd_str, btn: QPushButton = btn_copy_cmd) -> None:
+                    clip = QApplication.clipboard()
+                    if clip is not None:
+                        clip.setText(text)
+                    btn.setText("Copied ✓")
+
+                btn_copy_cmd.clicked.connect(_copy_pkg_cmd)
+                tip_row.addWidget(btn_copy_cmd)
+                layout.addWidget(tip_frame)
+
         return page
 
     def _build_page_install(self) -> QWidget:
@@ -503,11 +557,15 @@ class SetupWizardDialog(QDialog):
         )
         layout.addWidget(self._keys_panel, stretch=1)
 
-        self._chk_create_shortcuts = QCheckBox(
+        supported_shortcut_os = sys.platform == "win32" or sys.platform.startswith("linux")
+        shortcut_label = (
             "Create Desktop && Start Menu shortcuts (with Völundr icon)"
+            if sys.platform == "win32"
+            else "Create Application Menu && Desktop shortcut (with Völundr icon)"
         )
-        self._chk_create_shortcuts.setChecked(self.is_first_run and sys.platform == "win32")
-        self._chk_create_shortcuts.setVisible(sys.platform == "win32")
+        self._chk_create_shortcuts = QCheckBox(shortcut_label)
+        self._chk_create_shortcuts.setChecked(self.is_first_run and supported_shortcut_os)
+        self._chk_create_shortcuts.setVisible(supported_shortcut_os)
         layout.addWidget(self._chk_create_shortcuts)
 
         tips = QLabel(
@@ -709,19 +767,20 @@ class SetupWizardDialog(QDialog):
             self._stack.setCurrentIndex(3)
             self._refresh_step_ui()
         else:
-            if sys.platform == "win32" and self._chk_create_shortcuts.isChecked():
+            supported_shortcut_os = sys.platform == "win32" or sys.platform.startswith("linux")
+            if supported_shortcut_os and self._chk_create_shortcuts.isChecked():
                 try:
                     create_volundr_shortcuts(
                         self.project_root,
                         desktop=True,
                         start_menu=True,
-                        local_folder=True,
+                        local_folder=(sys.platform == "win32"),
                     )
                 except Exception as exc:
                     QMessageBox.warning(
                         self,
                         "Shortcut Warning",
-                        f"Setup finished, but creating Windows shortcuts failed:\n{exc}",
+                        f"Setup finished, but creating desktop shortcuts failed:\n{exc}",
                     )
             self.accept()
 

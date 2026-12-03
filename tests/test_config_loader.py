@@ -110,6 +110,38 @@ class ConfigLoaderUXTests(unittest.TestCase):
         rendered = out_buf.getvalue()
         self.assertIn("[v262144]", rendered)
 
+    def test_legacy_linux_config_auto_discovers_standalone_squirrel_and_local_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Simulate an older Linux config.toml that only listed squirrel.py + nsz and lacked local tool paths
+            legacy_cfg = root / "config.toml"
+            legacy_cfg.write_text(
+                '[paths]\nwatch_dir = "./drop"\n\n'
+                '[paths.linux]\nlibrary_root = "/tmp/volundr_test_lib"\n\n'
+                '[binaries.linux]\n'
+                'squirrel = ["./tools/nscb/ztools/squirrel.py", "nsz"]\n'
+                'zarchive = ["zarchive"]\n'
+                'cdecrypt = ["cdecrypt"]\n'
+                'pkg2zip = ["pkg2zip"]\n\n'
+                '[systems.switch]\nfolder = "switch"\narchive_policy = "extract"\n',
+                encoding="utf-8",
+            )
+            sq_bin = root / "tools" / "nscb" / "ztools" / "squirrel"
+            sq_py = root / "tools" / "nscb" / "ztools" / "squirrel.py"
+            za_bin = root / "tools" / "wiiu" / "zarchive"
+            cd_bin = root / "tools" / "wiiu" / "cdecrypt"
+            p2z_bin = root / "tools" / "psvita" / "pkg2zip"
+            for f in (sq_bin, sq_py, za_bin, cd_bin, p2z_bin):
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_bytes(b"\x7fELF")
+
+            cfg = load_config(legacy_cfg, platform_override="linux")
+            # Standalone `./tools/nscb/ztools/squirrel` must take priority over `squirrel.py` & `nsz`
+            self.assertEqual(cfg.binaries.squirrel, sq_bin.resolve())
+            self.assertEqual(cfg.binaries.zarchive, za_bin.resolve())
+            self.assertEqual(cfg.binaries.cdecrypt, cd_bin.resolve())
+            self.assertEqual(cfg.binaries.pkg2zip, p2z_bin.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

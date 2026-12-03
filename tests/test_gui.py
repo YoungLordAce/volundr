@@ -211,6 +211,58 @@ class GuiAndSettingsTests(unittest.TestCase):
             self.assertFalse(_stdout_is_tty())
             run_streaming([sys.executable, "-c", "print('ok')"], "pythonw smoke test")
 
+    def test_linux_desktop_entry_shortcuts_and_launcher_script(self) -> None:
+        """Verify Freedesktop `.desktop` shortcut generation and LF-only `start_volundr.sh`."""
+        from src.shortcuts import create_linux_desktop_entry, create_volundr_shortcuts
+
+        # Verify repo-root start_volundr.sh uses strict LF line endings for Linux execution
+        launcher_sh = PROJECT_ROOT / "start_volundr.sh"
+        self.assertTrue(launcher_sh.is_file())
+        raw_sh = launcher_sh.read_bytes()
+        self.assertNotIn(b"\r", raw_sh)
+        self.assertTrue(raw_sh.startswith(b"#!/usr/bin/env bash\n"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "My Volundr"
+            (root / ".venv" / "bin").mkdir(parents=True)
+            (root / ".venv" / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+            (root / "main.py").write_text("# entry\n", encoding="utf-8")
+            (root / "docs" / "assets").mkdir(parents=True)
+            (root / "docs" / "assets" / "logo.svg").write_text("<svg/>", encoding="utf-8")
+
+            desktop_file = Path(tmp) / "out" / "volundr.desktop"
+            written = create_linux_desktop_entry(root, desktop_file)
+            self.assertEqual(written, desktop_file.resolve())
+            raw_desktop = written.read_bytes()
+            self.assertNotIn(b"\r", raw_desktop)
+            text = raw_desktop.decode("utf-8")
+            self.assertIn("[Desktop Entry]", text)
+            self.assertIn("Name=Völundr", text)
+            self.assertIn("StartupWMClass=volundr", text)
+            self.assertIn("Categories=Game;Utility;", text)
+            self.assertIn("logo.svg", text)
+            self.assertIn('main.py" gui', text)
+
+            # Simulate Linux shortcut creation with XDG_DATA_HOME and optional Desktop dir
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir()
+            fake_xdg = Path(tmp) / "xdg_data"
+            with (
+                patch("src.shortcuts.sys.platform", "linux"),
+                patch("src.shortcuts.Path.home", return_value=fake_home),
+                patch.dict(os.environ, {"XDG_DATA_HOME": str(fake_xdg), "XDG_DESKTOP_DIR": ""}, clear=False),
+            ):
+                # Without ~/Desktop, only Application Menu entry is created
+                created_no_desk = create_volundr_shortcuts(root, desktop=True, start_menu=True, local_folder=False)
+                self.assertEqual(len(created_no_desk), 1)
+                self.assertEqual(created_no_desk[0], (fake_xdg / "applications" / "volundr.desktop").resolve())
+
+                # Once ~/Desktop exists, both Application Menu and Desktop entries are created
+                (fake_home / "Desktop").mkdir()
+                created_with_desk = create_volundr_shortcuts(root, desktop=True, start_menu=True, local_folder=False)
+                self.assertEqual(len(created_with_desk), 2)
+                self.assertIn((fake_home / "Desktop" / "Volundr.desktop").resolve(), created_with_desk)
+
     @unittest.skipUnless(has_module("PySide6"), "Requires optional PySide6")
     def test_pyside6_main_window_offscreen_smoke(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -324,10 +376,39 @@ class GuiAndSettingsTests(unittest.TestCase):
                     self.assertTrue(
                         VolundrMainWindow._read_bool_setting(isolated_settings, "ui/auto_watch_on_launch", False)
                     )
-                    win._chk_min_to_tray.setChecked(False)
-                    self.assertFalse(
-                        VolundrMainWindow._read_bool_setting(isolated_settings, "ui/minimize_to_tray", True)
-                    )
+                    if win._tray is not None:
+                        win._chk_min_to_tray.setChecked(False)
+                        self.assertFalse(
+                            VolundrMainWindow._read_bool_setting(isolated_settings, "ui/minimize_to_tray", True)
+                        )
+                    else:
+                        self.assertFalse(win._chk_min_to_tray.isEnabled())
+                        self.assertFalse(win._chk_min_to_tray.isChecked())
+                        self.assertIn("unavailable", win._chk_min_to_tray.text().lower())
+
+                    # Deterministically verify tray-unavailable fallback without overwriting saved QSettings
+                    isolated_settings.setValue("ui/minimize_to_tray", True)
+                    isolated_settings.sync()
+                    from PySide6.QtWidgets import QSystemTrayIcon
+
+                    with patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=False):
+                        no_tray_win = VolundrMainWindow(cfg, auto_watch=False)
+                        try:
+                            self.assertIsNone(no_tray_win._tray)
+                            self.assertFalse(no_tray_win._chk_min_to_tray.isEnabled())
+                            self.assertFalse(no_tray_win._chk_min_to_tray.isChecked())
+                            self.assertIn("unavailable", no_tray_win._chk_min_to_tray.text().lower())
+                            no_tray_win._save_ui_preferences()
+                            self.assertTrue(
+                                VolundrMainWindow._read_bool_setting(
+                                    isolated_settings, "ui/minimize_to_tray", False
+                                )
+                            )
+                        finally:
+                            no_tray_win._quitting = True
+                            no_tray_win._shutdown_cleanup()
+                            no_tray_win.close()
+                            app.processEvents()
 
                     # Verify outcome slot populates results table & activity log
                     outcome = RoutingOutcome(
@@ -481,6 +562,29 @@ class GuiAndSettingsTests(unittest.TestCase):
                     tool_map = detect_tool_install_status(root, cfg.platform_key)
                     self.assertIn("7z", tool_map)
                     self.assertIn("wiiu", tool_map)
+
+                    # Verify Linux tool status detection recognizes `./tools/` binaries & marks `nsz`-only partial
+                    lin_root = root / "lin_probe"
+                    (lin_root / "tools" / "wiiu").mkdir(parents=True)
+                    (lin_root / "tools" / "psvita").mkdir(parents=True)
+                    (lin_root / "tools" / "dolphin").mkdir(parents=True)
+                    (lin_root / ".venv" / "bin").mkdir(parents=True)
+                    (lin_root / "tools" / "wiiu" / "zarchive").write_bytes(b"\x7fELF")
+                    (lin_root / "tools" / "wiiu" / "cdecrypt").write_bytes(b"\x7fELF")
+                    (lin_root / "tools" / "psvita" / "pkg2zip").write_bytes(b"\x7fELF")
+                    (lin_root / "tools" / "dolphin" / "dolphin-tool").write_bytes(b"\x7fELF")
+                    (lin_root / ".venv" / "bin" / "nsz").write_bytes(b"#!/bin/sh\n")
+                    with patch("src.gui.setup_wizard.shutil.which", return_value=None):
+                        lin_status = detect_tool_install_status(lin_root, "linux")
+                    self.assertEqual(lin_status["wiiu"][0], "installed")
+                    self.assertEqual(lin_status["psvita"][0], "installed")
+                    self.assertEqual(lin_status["dolphin"][0], "installed")
+                    self.assertEqual(lin_status["switch"], ("partial", "nsz only — no .xci merge"))
+                    (lin_root / "tools" / "nscb" / "ztools").mkdir(parents=True)
+                    (lin_root / "tools" / "nscb" / "ztools" / "squirrel").write_bytes(b"\x7fELF")
+                    with patch("src.gui.setup_wizard.shutil.which", return_value=None):
+                        lin_status2 = detect_tool_install_status(lin_root, "linux")
+                    self.assertEqual(lin_status2["switch"], ("installed", "Installed (squirrel)"))
                     wiz = SetupWizardDialog(cfg_file, is_first_run=False, parent=win)
                     self.assertEqual(wiz._edit_library_root.text(), str(lib_dir))
                     self.assertEqual(wiz._stack.currentIndex(), 0)

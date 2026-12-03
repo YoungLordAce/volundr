@@ -13,11 +13,14 @@ Double-click **`Start Volundr.bat`** in your `volundr` folder. On first run it a
 
 *(You can also create or refresh Desktop, Start Menu, and local shortcuts anytime via **Settings → Setup & Maintenance → Create Desktop Shortcut**, or launch directly via `volundr_gui.pyw` / `.\.venv\Scripts\python.exe main.py gui`.)*
 
-### Linux / macOS
+### Linux / macOS (One-Command Launcher)
 ```bash
-./.venv/bin/pip install -r requirements-gui.txt
-./.venv/bin/python main.py gui
+chmod +x start_volundr.sh
+./start_volundr.sh
 ```
+On first run, `start_volundr.sh` automatically creates `.venv`, installs `requirements.txt` + `requirements-gui.txt`, and launches the Desktop GUI. On Linux, the **Setup Wizard** (and **Settings → Setup & Maintenance → Create Desktop Shortcut**) can create Freedesktop **`.desktop`** launchers in `~/.local/share/applications/volundr.desktop` (and `~/Desktop/Volundr.desktop` if present) with the Völundr SVG icon and Wayland `StartupWMClass=volundr` dock matching.
+
+*(Or run manually inside an existing venv via `./.venv/bin/python main.py gui`.)*
 
 ### Launch Flags
 
@@ -35,7 +38,7 @@ Double-click **`Start Volundr.bat`** in your `volundr` folder. On first run it a
 - **Live Glowing Status Indicator:** Shows **Auto-Forging** (green), **Forging...** (blue), **Paused** (amber), or **Error** (red).
 - **Quick Controls & Drag-and-Drop Forging:** Toggle **Auto Forge / Pause Forge**, trigger a one-shot **Forge Now**, open your **Drop** and **Library** folders directly in Explorer/Files, or drag and drop ROM files, archives, multi-disc sets, or folders anywhere onto **Forge & Activity** to forge them immediately (originals outside `drop/` are kept untouched).
 - **Recent Activity & Color-Coded Live Event Log:** Track every **FORGED**, **ACTION NEEDED**, **SKIPPED**, **DEFERRED**, or **QUARANTINED** item alongside a real-time dark console log with color-coded lines (**green** for `✔ Forged` / `🔑 Installed`, **blue** for `ℹ Tip:`, **amber** for `⚠ Action Needed` / `Quarantined`, **red** for `✖ ERROR`), plus one-click **Copy Log** and **Clear Log** buttons for easy issue reporting.
-- **System Tray:** Closing the window optionally minimizes Völundr to the system tray (with a live green/amber status dot on the tray icon, desktop notifications, and a right-click quick menu).
+- **System Tray:** Closing the window optionally minimizes Völundr to the system tray (with a live green/amber status dot on the tray icon, desktop notifications, and a right-click quick menu). On Linux desktops without a system tray (such as GNOME without an AppIndicator extension), the *Hide to system tray* option is automatically disabled and closing the window exits Völundr cleanly.
 
 ### ROM Patcher
 Apply fan translations, bugfixes, and ROM hacks directly without touching the drop folder or modifying your originals:
@@ -61,12 +64,12 @@ Run non-blocking read-only status checks on your Python dependencies, disk space
 ![Völundr Desktop GUI — Console Keys Importer](assets/gui-keys.png)
 
 ### Settings & Advanced Settings
-Configure `watch_dir`, `library_root`, and `post_process_action` safely (preserving all comments and formatting in `config.toml`), customize desktop/tray behavior (default startup state is **Paused**, toggleable with *Start Auto Forge automatically when Völundr launches*), create branded Windows Desktop & Start Menu shortcuts (**Create Desktop Shortcut**), and open **Advanced Settings...** for stability polling, staging headroom, PS1 PBP compression, Switch merge format, 3DS `.cia` → `.cci`, and Wii U `.wua` options.
+Configure `watch_dir`, `library_root`, and `post_process_action` safely (preserving all comments and formatting in `config.toml`), customize desktop/tray behavior (default startup state is **Paused**, toggleable with *Start Auto Forge automatically when Völundr launches*), create branded Desktop & Start/Application Menu shortcuts on Windows and Linux (**Create Desktop Shortcut**), and open **Advanced Settings...** for stability polling, staging headroom, PS1 PBP compression, Switch merge format, 3DS `.cia` → `.cci`, and Wii U `.wua` options.
 
 ![Völundr Desktop GUI — Settings](assets/gui-settings.png)
 
 ### Guided Setup Wizard
-Opens automatically on first launch (or whenever `config.toml` is missing) and can be reopened anytime from **Settings → Setup & Maintenance → Run Setup Wizard...**. It auto-detects which external CLI tools and Python dependencies are missing or partial (dynamically switching **Run Setup** to **Next** when nothing needs installing), downloads official upstream releases via `setup_volundr.py` with live log streaming, embeds the **Console Keys & `.tsv` Importer** plus a Windows Desktop & Start Menu shortcut option on Step 4, and refreshes **Tools & Keys** automatically when finished.
+Opens automatically on first launch (or whenever `config.toml` is missing) and can be reopened anytime from **Settings → Setup & Maintenance → Run Setup Wizard...**. It auto-detects which external CLI tools and Python dependencies are missing or partial (dynamically switching **Run Setup** to **Next** when nothing needs installing, and showing a one-click copyable distro package command banner on Linux for `chdman` & `dolphin-tool`), downloads official upstream & `volundr-tools` mirror releases via `setup_volundr.py` with live log streaming, embeds the **Console Keys & `.tsv` Importer** plus a Windows/Linux Desktop & Menu shortcut option on Step 4, and refreshes **Tools & Keys** automatically when finished.
 
 ![Völundr Desktop GUI — Setup Wizard](assets/gui-wizard.png)
 

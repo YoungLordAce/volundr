@@ -1219,7 +1219,7 @@ def extract_header_preview_to_staging(
     is_vita_tree = any(
         PurePosixPath(e.path).name.lower() == "param.sfo"
         and len(PurePosixPath(e.path).parts) >= 2
-        and PurePosixPath(e.path).parts[-2].lower() == "sce_sys"
+        and PurePosixPath(e.path).parts[-2].lower() in ("sce_sys", "ps3_game")
         for e in file_entries
     )
     has_cd_descriptor = any(e.suffix in (".cue", ".gdi") for e in file_entries)

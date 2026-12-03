@@ -893,9 +893,10 @@ def patch_and_route(
         log(f"Detected patch format: {patch_info.format.value}" + (f" ({patch_info.description})" if patch_info.description else ""))
 
         if patch_info.requires_xdelta3 and config.binaries.xdelta3 is None:
+            xdelta_bin = "xdelta3.exe" if config.platform_key == "windows" else "xdelta3"
             raise PatchError(
                 "`xdelta3` is required for `.xdelta`/`.vcdiff` patches. "
-                "Install it via Settings -> Run Setup Wizard... (or place `xdelta3.exe` in `tools/xdelta3/`)."
+                f"Install it via Settings -> Run Setup Wizard... (or place `{xdelta_bin}` in `tools/xdelta3/`)."
             )
 
         # 2. Resolve base ROM (extract archive, resolve `.cue` data track, or unpack .chd / .rvz)

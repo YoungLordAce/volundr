@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 from src.config_loader import (
     ConfigError,
@@ -15,7 +17,7 @@ from src.config_loader import (
 )
 from src.constants import is_ignored_metadata_file, is_ignored_metadata_name
 from src.converter import ConversionError, convert_identified_item
-from src.identifier import identify_directory
+from src.identifier import find_structured_game_roots, identify_directory
 from src.models import (
     ArchivePolicy,
     BinaryPaths,
@@ -92,6 +94,38 @@ def _make_config(
 
 def _nes_bytes() -> bytes:
     return b"NES\x1a\x02\x01\x01\x00" + b"\x00" * 32
+
+
+def _make_minimal_sfo(fields: dict[str, str]) -> bytes:
+    """Build a valid Sony `\\x00PSF` (`param.sfo`) binary table for Vita/PS3 tests."""
+    keys = sorted(fields.keys())
+    key_blob = b""
+    val_blob = b""
+    entries: list[tuple[int, int, int, int, int]] = []
+    for k in keys:
+        k_off = len(key_blob)
+        key_blob += k.encode("utf-8") + b"\x00"
+        v_raw = fields[k].encode("utf-8") + b"\x00"
+        v_padded = v_raw + (b"\x00" * ((4 - len(v_raw) % 4) % 4))
+        v_off = len(val_blob)
+        val_blob += v_padded
+        entries.append((k_off, 0x0204, len(v_raw), len(v_padded), v_off))
+
+    key_table_pad = (4 - (len(key_blob) % 4)) % 4
+    key_blob += b"\x00" * key_table_pad
+    key_table_start = 20 + 16 * len(entries)
+    data_table_start = key_table_start + len(key_blob)
+
+    header = struct.pack(
+        "<4sIIII",
+        b"\x00PSF",
+        0x00000101,
+        key_table_start,
+        data_table_start,
+        len(entries),
+    )
+    index = b"".join(struct.pack("<HHIII", *e) for e in entries)
+    return header + index + key_blob + val_blob
 
 
 class FolderDropAndResilienceTests(unittest.TestCase):
@@ -340,6 +374,102 @@ class FolderDropAndResilienceTests(unittest.TestCase):
             self.assertIn(("single", (ps3_game.resolve(),), "ps3"), normalized)
             self.assertIn(("single", (vita_game.resolve(),), "psvita"), normalized)
             self.assertEqual(len(normalized), 8)
+
+    def test_structured_game_trees_preserve_internal_zip_and_gz_assets_without_unpacking(self) -> None:
+        """
+        Regression test for PS Vita / Wii U / PS3 games containing internal `.zip`/`.gz`
+        assets (e.g. NoNpDrm encrypted `patch/PCSB00061/data/settings.zip`):
+          - Must NEVER invoke 7z or unpack game-internal `.zip`/`.gz` assets in staging
+          - Must preserve those assets byte-for-byte in forged Vita3K `.zip`, Wii U, and PS3 outputs
+          - Must also work when the Vita archive is nested inside an outer archive
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _make_config(root)
+
+            vita_sfo = _make_minimal_sfo({
+                "TITLE_ID": "PCSB00061",
+                "TITLE": "Rayman Origins",
+                "CATEGORY": "gp",
+                "APP_VER": "01.01",
+            })
+            # Simulated NoNpDrm PFS-encrypted `settings.zip` (NOT a valid ZIP header!)
+            encrypted_settings_zip = b"\xde\xad\xbe\xef" + b"\x55" * 128
+
+            # Also build a real valid ZIP asset to confirm even valid ZIPs inside a game tree aren't unpacked
+            inner_valid_zip_path = root / "_tmp_inner_asset.zip"
+            with zipfile.ZipFile(inner_valid_zip_path, "w") as zf:
+                zf.writestr("shaders/bloom.glsl", "void main(){}")
+            valid_asset_zip_bytes = inner_valid_zip_path.read_bytes()
+            inner_valid_zip_path.unlink()
+
+            # 1. Direct PS Vita `.zip` archive containing `patch/PCSB00061/data/settings.zip`
+            vita_arc = root / "Rayman Origins [PCSB00061] [Patch].zip"
+            with zipfile.ZipFile(vita_arc, "w") as zf:
+                zf.writestr("patch/PCSB00061/sce_sys/param.sfo", vita_sfo)
+                zf.writestr("patch/PCSB00061/data/settings.zip", encrypted_settings_zip)
+                zf.writestr("patch/PCSB00061/data/real_asset.zip", valid_asset_zip_bytes)
+
+            # Dry-run (`inspect` preview path) must succeed without failing on `settings.zip`
+            dry_out = ingest_target(vita_arc, cfg, dry_run=True, keep_source=True)
+            self.assertEqual(dry_out.quarantined_files, ())
+            self.assertEqual(dry_out.item_errors, ())
+            self.assertEqual(len(dry_out.routed_files), 1)
+
+            # Live run must repack Vita3K `.zip` with BOTH internal `.zip` assets preserved byte-for-byte
+            live_out = ingest_target(vita_arc, cfg, dry_run=False, keep_source=True)
+            self.assertEqual(live_out.quarantined_files, ())
+            self.assertEqual(live_out.item_errors, ())
+            repacked_zip = next(p for p in live_out.routed_files if p.suffix.lower() == ".zip")
+            self.assertTrue(repacked_zip.is_file())
+            with zipfile.ZipFile(repacked_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("PCSB00061/data/settings.zip", names)
+                self.assertIn("PCSB00061/data/real_asset.zip", names)
+                self.assertEqual(zf.read("PCSB00061/data/settings.zip"), encrypted_settings_zip)
+                self.assertEqual(zf.read("PCSB00061/data/real_asset.zip"), valid_asset_zip_bytes)
+
+            # 2. Nested archive (`Outer.zip` -> `Rayman.zip` -> `patch/PCSB00061/data/settings.zip`)
+            nested_outer = root / "OuterBundle.zip"
+            with zipfile.ZipFile(nested_outer, "w") as zf:
+                zf.write(vita_arc, arcname="Rayman.zip")
+            nested_out = ingest_target(nested_outer, cfg, dry_run=False, keep_source=True)
+            self.assertEqual(nested_out.quarantined_files, ())
+            self.assertEqual(nested_out.item_errors, ())
+            self.assertTrue(any(p.suffix.lower() == ".zip" for p in nested_out.routed_files))
+
+            # 3. Unpacked Wii U Loadiine folder with internal `.gz` & `.zip` game assets
+            wiiu_dir = root / "Sample Wii U Game"
+            (wiiu_dir / "code").mkdir(parents=True)
+            (wiiu_dir / "content").mkdir(parents=True)
+            (wiiu_dir / "code" / "Game.rpx").write_bytes(b"RPX_DATA" * 16)
+            (wiiu_dir / "content" / "level.gz").write_bytes(b"NOT_REAL_GZIP_ASSET")
+            (wiiu_dir / "content" / "pack.zip").write_bytes(encrypted_settings_zip)
+
+            self.assertIn(wiiu_dir.resolve(), find_structured_game_roots(wiiu_dir))
+            wiiu_out = ingest_target(wiiu_dir, cfg, dry_run=False, keep_source=True)
+            self.assertEqual(wiiu_out.quarantined_files, ())
+            self.assertEqual(wiiu_out.item_errors, ())
+            routed_wiiu = cfg.paths.library_root / "wiiu" / "Sample Wii U Game"
+            self.assertEqual((routed_wiiu / "content" / "level.gz").read_bytes(), b"NOT_REAL_GZIP_ASSET")
+            self.assertEqual((routed_wiiu / "content" / "pack.zip").read_bytes(), encrypted_settings_zip)
+
+            # 4. Unpacked PS3 JB folder with internal `.zip` game asset
+            ps3_dir = root / "Sample PS3 Game"
+            (ps3_dir / "PS3_GAME" / "USRDIR").mkdir(parents=True)
+            (ps3_dir / "PS3_GAME" / "PARAM.SFO").write_bytes(
+                _make_minimal_sfo({"TITLE_ID": "BLUS30443", "TITLE": "Demons Souls"})
+            )
+            (ps3_dir / "PS3_GAME" / "USRDIR" / "assets.zip").write_bytes(encrypted_settings_zip)
+
+            ps3_out = ingest_target(ps3_dir, cfg, dry_run=False, keep_source=True)
+            self.assertEqual(ps3_out.quarantined_files, ())
+            self.assertEqual(ps3_out.item_errors, ())
+            routed_ps3 = ps3_out.routed_files[0]
+            self.assertEqual(
+                (routed_ps3 / "PS3_GAME" / "USRDIR" / "assets.zip").read_bytes(),
+                encrypted_settings_zip,
+            )
 
 
 if __name__ == "__main__":

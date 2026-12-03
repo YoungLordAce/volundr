@@ -3,6 +3,16 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [Unreleased]
+
+### Added
+- **`volundr-tools` Mirror & Linux Prebuilt Tool Support (`setup_volundr.py`, `src/constants.py`, `src/config_loader.py`, `src/gui/setup_wizard.py`, `config.example.toml`):** Integrated SHA-256 verified downloads from `YoungLordAce/volundr-tools` (`--prefer-mirror` CLI flag & `VOLUNDR_TOOLS_MANIFEST_URL` override) — enabling zero-compiler Linux installation of standalone `squirrel` (full `.xci` merging with zero host Python dependency), `zarchive`, `cdecrypt`, `pkg2zip`, and `xdelta3`, adding Linux `arm64` `7zz` support and automatic mirror fallback on Windows whenever upstream GitHub API rate-limits (HTTP 403/429) or fails, adding built-in default relative tool fallbacks (`DEFAULT_TOOL_RELPATHS`) so existing `config.toml` files automatically discover `./tools/` binaries (prioritizing standalone `./tools/nscb/ztools/squirrel` ahead of `squirrel.py` and `nsz`), and adding Linux `./tools/` detection, `nsz`-only `partial` status, and a one-click copyable distro package command banner in **Setup Wizard Step 2**.
+- **Linux Desktop Launcher, `.desktop` Shortcuts, Wayland Dock Icon & Flatpak Key Auto-Detection (`start_volundr.sh`, `src/shortcuts.py`, `src/gui/app.py`, `src/gui/setup_wizard.py`, `src/keys_manager.py`):** Added `./start_volundr.sh` one-command Linux/macOS bootstrap & GUI launcher mirroring `Start Volundr.bat`; extended `create_volundr_shortcuts()` with `create_linux_desktop_entry()` to install Freedesktop `.desktop` launchers (`~/.local/share/applications/volundr.desktop` and existing `~/Desktop/Volundr.desktop`) using `docs/assets/logo.svg` and `StartupWMClass=volundr` (available from both **Setup Wizard Step 4** and **Settings → Create Desktop Shortcut**); set `app.setDesktopFileName("volundr")` on Linux for Wayland dock icon matching; disabled and clearly annotated the *Hide to system tray* checkbox (without overwriting saved `QSettings`) on desktops where no system tray is available; and added Linux **Flatpak** (`~/.var/app/...`) emulator search paths for Eden, Citron, Sudachi, Yuzu, Ryujinx/GreemDev, Azahar, Citra, and Lime3DS in **Auto-Detect from Emulators**.
+
+### Fixed
+- **OS-Aware `xdelta3` Missing Binary Hint (`src/patcher.py`):** Updated the missing-`xdelta3` patch error message to recommend `tools/xdelta3/xdelta3` on Linux/macOS instead of Windows-specific `xdelta3.exe`.
+- **Protected Game-Internal `.zip`/`.gz` Assets Inside PS Vita, Wii U & PS3 Trees (`src/identifier.py`, `src/router.py`, `src/archive_handler.py`, `main.py`):** Added `find_structured_game_roots()` to detect unpacked PS Vita (`sce_sys/param.sfo`), PS3 JB (`PS3_GAME/PARAM.SFO`), Wii U Loadiine (`code/*.rpx`), and Wii U WUP/NUS (`title.tmd`) trees so `_unpack_nested_archives_in_staging()`, `identify_directory()`, `_ingest_directory_source()`, and `_inspect_single_target()` never run `7z` on or strip game-internal archive-extension files (such as NoNpDrm-encrypted Vita `data/settings.zip` or Wii U `content/*.gz`), preserving them byte-for-byte in forged outputs.
+
 ## [0.5.1] - 2026-12-03
 
 ### Added

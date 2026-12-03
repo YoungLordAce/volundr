@@ -408,15 +408,16 @@ def import_key_files(paths: list[Path], project_root: Path) -> KeyImportResult:
 # One-Click Local Emulator Key Auto-Detection
 # ------------------------------------------------------------------------------
 def _default_emulator_search_roots() -> list[tuple[str, Path]]:
-    """Return standard read-only local emulator key/sysdata folders for Windows & Linux."""
+    """Return standard read-only local emulator key/sysdata folders for Windows & Linux (native + Flatpak)."""
     home = Path.home()
     appdata_env = os.environ.get("APPDATA")
     appdata = Path(appdata_env) if appdata_env else (home / "AppData" / "Roaming")
     xdg_data = Path(os.environ.get("XDG_DATA_HOME", str(home / ".local" / "share")))
     xdg_config = Path(os.environ.get("XDG_CONFIG_HOME", str(home / ".config")))
+    flatpak_root = home / ".var" / "app"
 
     return [
-        # Switch emulators
+        # Switch emulators (Windows + native Linux + Flatpak)
         ("Switch (~/.switch)", home / ".switch"),
         ("Eden", appdata / "eden" / "keys"),
         ("Citron", appdata / "citron" / "keys"),
@@ -428,7 +429,16 @@ def _default_emulator_search_roots() -> list[tuple[str, Path]]:
         ("Sudachi (Linux)", xdg_data / "sudachi" / "keys"),
         ("Yuzu (Linux)", xdg_data / "yuzu" / "keys"),
         ("Ryujinx (Linux)", xdg_config / "Ryujinx" / "system"),
-        # 3DS emulators
+        ("Eden (Flatpak)", flatpak_root / "dev.eden_emu.eden" / "data" / "eden" / "keys"),
+        ("Citron (Flatpak)", flatpak_root / "org.citron_emu.citron" / "data" / "citron" / "keys"),
+        ("Sudachi (Flatpak)", flatpak_root / "org.sudachi_emu.sudachi" / "data" / "sudachi" / "keys"),
+        ("Yuzu (Flatpak)", flatpak_root / "org.yuzu_emu.yuzu" / "data" / "yuzu" / "keys"),
+        ("Ryujinx (Flatpak)", flatpak_root / "org.ryujinx.Ryujinx" / "config" / "Ryujinx" / "system"),
+        (
+            "Ryujinx / GreemDev (Flatpak)",
+            flatpak_root / "io.github.ryubing.Ryujinx" / "config" / "Ryujinx" / "system",
+        ),
+        # 3DS emulators (Windows + native Linux + Flatpak)
         ("Azahar", appdata / "Azahar" / "sysdata"),
         ("Citra", appdata / "Citra" / "sysdata"),
         ("Lime3DS", appdata / "Lime3DS" / "sysdata"),
@@ -436,6 +446,9 @@ def _default_emulator_search_roots() -> list[tuple[str, Path]]:
         ("Azahar (Linux)", xdg_data / "azahar-emu" / "sysdata"),
         ("Citra (Linux)", xdg_data / "citra-emu" / "sysdata"),
         ("Lime3DS (Linux)", xdg_data / "lime3ds-emu" / "sysdata"),
+        ("Azahar (Flatpak)", flatpak_root / "org.azahar_emu.Azahar" / "data" / "azahar-emu" / "sysdata"),
+        ("Citra (Flatpak)", flatpak_root / "org.citra_emu.citra" / "data" / "citra-emu" / "sysdata"),
+        ("Lime3DS (Flatpak)", flatpak_root / "io.github.lime3ds.Lime3DS" / "data" / "lime3ds-emu" / "sysdata"),
     ]
 
 

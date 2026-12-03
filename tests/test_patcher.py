@@ -14,6 +14,7 @@ from src.config_loader import load_config
 from src.models import PathSettings, PipelineConfig, PostProcessAction
 from src.patcher import (
     PatchChecksumError,
+    PatchError,
     PatchFormat,
     apply_bps,
     apply_ips,
@@ -311,6 +312,38 @@ class RomPatcherTests(unittest.TestCase):
             ])
             self.assertEqual(rc, 0)
             self.assertEqual((cli_out / "CLI Patched.gba").read_bytes(), patched_gba)
+
+    def test_missing_xdelta3_error_message_is_os_aware(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._make_isolated_config(root)
+            cfg_no_xd = replace(cfg, binaries=replace(cfg.binaries, xdelta3=None))
+
+            rom = root / "Game.gba"
+            rom.write_bytes(b"\x00" * 64)
+            xd_patch = root / "hack.xdelta"
+            xd_patch.write_bytes(b"\xd6\xc3\xc4\x00" + b"\x00" * 16)
+
+            with self.assertRaises(PatchError) as ctx_lin:
+                patch_and_route(
+                    rom,
+                    xd_patch,
+                    replace(cfg_no_xd, platform_key="linux"),
+                    route_to_library=False,
+                    output_dir=root / "out",
+                )
+            self.assertIn("`xdelta3` in `tools/xdelta3/`", str(ctx_lin.exception))
+            self.assertNotIn("xdelta3.exe", str(ctx_lin.exception))
+
+            with self.assertRaises(PatchError) as ctx_win:
+                patch_and_route(
+                    rom,
+                    xd_patch,
+                    replace(cfg_no_xd, platform_key="windows"),
+                    route_to_library=False,
+                    output_dir=root / "out",
+                )
+            self.assertIn("`xdelta3.exe` in `tools/xdelta3/`", str(ctx_win.exception))
 
 
 if __name__ == "__main__":

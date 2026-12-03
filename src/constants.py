@@ -201,6 +201,37 @@ DEFAULT_XDELTA3_RELPATHS: tuple[str, ...] = (
     "./tools/xdelta3/xdelta3",
 )
 
+# Built-in default relative tool paths merged into `config_loader.load_config()` so
+# existing user `config.toml` files automatically discover tools installed into `./tools/`.
+DEFAULT_TOOL_RELPATHS: dict[str, dict[str, tuple[str, ...]]] = {
+    "windows": {
+        "seven_zip": ("./tools/7z/7z.exe",),
+        "chdman": ("./tools/chdman/chdman.exe",),
+        "dolphin_tool": ("./tools/dolphin/DolphinTool.exe",),
+        "squirrel": ("./tools/nscb/ztools/squirrel.exe",),
+        "psxpackager": ("./tools/psxpackager/psxpackager.exe",),
+        "zarchive": ("./tools/wiiu/zarchive.exe",),
+        "cdecrypt": ("./tools/wiiu/cdecrypt.exe",),
+        "pkg2zip": ("./tools/psvita/pkg2zip.exe",),
+        "xdelta3": ("./tools/xdelta3/xdelta3.exe",),
+    },
+    "linux": {
+        "seven_zip": ("./tools/7z/7zz",),
+        "chdman": ("./tools/chdman/chdman",),
+        "dolphin_tool": ("./tools/dolphin/dolphin-tool", "./tools/dolphin/DolphinTool"),
+        "squirrel": (
+            "./tools/nscb/ztools/squirrel",
+            "./tools/nscb/ztools/squirrel.py",
+            "./tools/nscb/py/ztools/squirrel.py",
+        ),
+        "psxpackager": ("./tools/psxpackager/psxpackager",),
+        "zarchive": ("./tools/wiiu/zarchive",),
+        "cdecrypt": ("./tools/wiiu/cdecrypt",),
+        "pkg2zip": ("./tools/psvita/pkg2zip",),
+        "xdelta3": ("./tools/xdelta3/xdelta3",),
+    },
+}
+
 # Platform subfolder names created by ROMarr/Gamarr (e.g. `drop/switch/Game.xci`).
 # When present directly inside `watch_dir`, their children are processed individually
 # instead of treating the entire platform folder as one game unit.

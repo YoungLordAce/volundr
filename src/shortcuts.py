@@ -1,8 +1,10 @@
-"""Windows branded `.lnk` shortcut creator for Völundr (uses `docs/assets/volundr.ico`)."""
+"""Branded desktop shortcut creators for Völundr (Windows `.lnk` and Linux `.desktop`)."""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import re
 import sys
 
 from src.runner import run_capture
@@ -11,6 +13,96 @@ from src.runner import run_capture
 def _ps_quote(value: str) -> str:
     """Single-quote a string safely for PowerShell."""
     return "'" + value.replace("'", "''") + "'"
+
+
+def _desktop_exec_quote(value: str) -> str:
+    """Quote a path argument safely for Freedesktop `.desktop` `Exec=` fields."""
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("`", "\\`")
+        .replace("$", "\\$")
+    )
+    return f'"{escaped}"'
+
+
+def _resolve_linux_desktop_dir() -> Path | None:
+    """
+    Resolve the user's Linux Desktop directory via `XDG_DESKTOP_DIR`,
+    `~/.config/user-dirs.dirs`, or `~/Desktop`, returning it only if it exists.
+    """
+    env_dir = os.environ.get("XDG_DESKTOP_DIR", "").strip()
+    if env_dir:
+        candidate = Path(os.path.expandvars(env_dir)).expanduser()
+        if candidate.is_dir():
+            return candidate
+
+    user_dirs_file = (
+        Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+        / "user-dirs.dirs"
+    )
+    if user_dirs_file.is_file():
+        try:
+            text = user_dirs_file.read_text(encoding="utf-8", errors="replace")
+            m = re.search(r'^\s*XDG_DESKTOP_DIR\s*=\s*"([^"]+)"', text, flags=re.MULTILINE)
+            if m:
+                raw = m.group(1).replace("$HOME", str(Path.home()))
+                candidate = Path(raw).expanduser()
+                if candidate.is_dir():
+                    return candidate
+        except OSError:
+            pass
+
+    fallback = Path.home() / "Desktop"
+    return fallback if fallback.is_dir() else None
+
+
+def create_linux_desktop_entry(project_root: Path, dest_desktop: Path) -> Path:
+    """
+    Create (or update) a Freedesktop `.desktop` launcher entry for Völundr using
+    `docs/assets/logo.svg` and `StartupWMClass=volundr` for Wayland/X11 docks.
+    """
+    root = project_root.resolve()
+    desktop_path = dest_desktop.expanduser().resolve()
+    desktop_path.parent.mkdir(parents=True, exist_ok=True)
+
+    venv_py = root / ".venv" / "bin" / "python"
+    main_py = root / "main.py"
+    sh_entry = root / "start_volundr.sh"
+    icon_svg = root / "docs" / "assets" / "logo.svg"
+
+    if venv_py.is_file() and main_py.is_file():
+        exec_line = f"{_desktop_exec_quote(str(venv_py))} {_desktop_exec_quote(str(main_py))} gui"
+    elif sh_entry.is_file():
+        exec_line = _desktop_exec_quote(str(sh_entry))
+    else:
+        exec_line = f"python3 {_desktop_exec_quote(str(main_py))} gui"
+
+    icon_value = str(icon_svg) if icon_svg.is_file() else "volundr"
+
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Version=1.0",
+        "Name=Völundr",
+        "Comment=Automatic ROM Forge",
+        f"Exec={exec_line}",
+        f"Path={root}",
+        f"Icon={icon_value}",
+        "Terminal=false",
+        "Categories=Game;Utility;",
+        "StartupWMClass=volundr",
+        "StartupNotify=true",
+    ]
+    with desktop_path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+    if os.name != "nt":
+        try:
+            os.chmod(desktop_path, 0o755)
+        except OSError:
+            pass
+    return desktop_path
 
 
 def _resolve_special_folder(kind: str) -> Path | None:
@@ -94,23 +186,42 @@ def create_volundr_shortcuts(
     start_menu: bool = True,
     local_folder: bool = False,
 ) -> list[Path]:
-    """Create branded `Volundr.lnk` shortcuts in the requested Windows locations."""
-    if sys.platform != "win32":
-        return []
+    """Create branded Völundr shortcuts (Windows `.lnk` or Linux `.desktop`) in the requested locations."""
+    if sys.platform == "win32":
+        created: list[Path] = []
+        targets: list[Path] = []
+        if desktop:
+            desk = _resolve_special_folder("desktop")
+            if desk is not None:
+                targets.append(desk / "Volundr.lnk")
+        if start_menu:
+            programs = _resolve_special_folder("start_menu")
+            if programs is not None:
+                targets.append(programs / "Volundr.lnk")
+        if local_folder:
+            targets.append(project_root.resolve() / "Volundr.lnk")
 
-    created: list[Path] = []
-    targets: list[Path] = []
-    if desktop:
-        desk = _resolve_special_folder("desktop")
-        if desk is not None:
-            targets.append(desk / "Volundr.lnk")
-    if start_menu:
-        programs = _resolve_special_folder("start_menu")
-        if programs is not None:
-            targets.append(programs / "Volundr.lnk")
-    if local_folder:
-        targets.append(project_root.resolve() / "Volundr.lnk")
+        for lnk in targets:
+            created.append(create_windows_shortcut(project_root, lnk))
+        return created
 
-    for lnk in targets:
-        created.append(create_windows_shortcut(project_root, lnk))
-    return created
+    if sys.platform.startswith("linux"):
+        created = []
+        targets = []
+        if start_menu:
+            xdg_data = Path(
+                os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))
+            )
+            targets.append(xdg_data / "applications" / "volundr.desktop")
+        if desktop:
+            desk = _resolve_linux_desktop_dir()
+            if desk is not None:
+                targets.append(desk / "Volundr.desktop")
+        if local_folder:
+            targets.append(project_root.resolve() / "Volundr.desktop")
+
+        for entry_path in targets:
+            created.append(create_linux_desktop_entry(project_root, entry_path))
+        return created
+
+    return []

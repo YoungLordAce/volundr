@@ -56,10 +56,10 @@ Requires **Python 3.11+** ([python.org](https://www.python.org/downloads/) — o
 ```bash
 git clone https://github.com/YoungLordAce/volundr.git
 cd volundr
-python3 -m venv .venv
-./.venv/bin/pip install -r requirements.txt -r requirements-gui.txt
-./.venv/bin/python main.py gui
+chmod +x start_volundr.sh
+./start_volundr.sh
 ```
+`start_volundr.sh` automatically creates `.venv`, installs dependencies, and launches the Desktop GUI with the built-in **Setup Wizard** (which downloads prebuilt Linux tools from `volundr-tools`, auto-detects native & Flatpak emulator keys, and can create Application Menu & Desktop `.desktop` launchers).
 
 > **Running on a NAS or Headless Server?** The included [`Dockerfile`](Dockerfile) pre-installs almost every CLI tool automatically. See the **[Docker & NAS Guide](https://younglordace.github.io/volundr/docker-nas/)**.
 
@@ -117,11 +117,11 @@ Völundr checks both your system `PATH` and `./tools/` automatically. Cartridge/
 | **chdman** | PS1, PS2, PSP, Saturn, Dreamcast, Sega CD, PCE CD, Neo Geo CD, 3DO, CD-i → `.chd` | [MAME Releases](https://github.com/mamedev/mame/releases) | **Win:** `tools/chdman/chdman.exe`<br>**Linux:** `mame-tools` on `PATH` |
 | **PSXPackager** | PS1 multi-disc → single `.pbp` | [PSXPackager Releases](https://github.com/RupertAvery/PSXPackager/releases) | **Win:** `tools/psxpackager/psxpackager.exe`<br>**Linux:** `tools/psxpackager/psxpackager` |
 | **DolphinTool** | GameCube & Wii → `.rvz` | [Dolphin Downloads](https://dolphin-emu.org/download/) | **Win:** `tools/dolphin/DolphinTool.exe`<br>**Linux:** `dolphin-emu-tool` on `PATH` |
-| **NSC_Builder** / **nsz** | Nintendo Switch → merged `.xci` & `.nsz` | [NSC_BUILDER](https://github.com/julesontheroad/NSC_BUILDER) / [nsz](https://github.com/nicoboss/nsz) | **Win:** `tools/nscb/ztools/squirrel.exe`<br>**Linux:** `tools/nscb/ztools/squirrel.py` or `nsz` |
-| **ZArchive** *(optional)* | Wii U Loadiine → `.wua` | [ZArchive Releases](https://github.com/Exzap/ZArchive/releases) | **Win:** `tools/wiiu/zarchive.exe`<br>**Linux:** `tools/wiiu/zarchive` or `PATH` |
-| **CDecrypt** *(optional)* | Wii U encrypted WUP/NUS | [CDecrypt Releases](https://github.com/VitaSmith/cdecrypt/releases) | **Win:** `tools/wiiu/cdecrypt.exe`<br>**Linux:** `tools/wiiu/cdecrypt` or `PATH` |
-| **pkg2zip** *(optional)* | PS Vita `.pkg` → Vita3K `.zip` | [pkg2zip Releases](https://github.com/lusid1/pkg2zip/releases) | **Win:** `tools/psvita/pkg2zip.exe`<br>**Linux:** `tools/psvita/pkg2zip` or `PATH` |
-| **xdelta3** *(optional)* | ROM Patcher `.xdelta` / `.vcdiff` patches *(IPS/BPS/UPS/PPF built-in)* | [jmacd/xdelta Releases](https://github.com/jmacd/xdelta/releases) | **Win:** `tools/xdelta3/xdelta3.exe`<br>**Linux:** `xdelta` / `xdelta3` on `PATH` |
+| **NSC_Builder** / **nsz** | Nintendo Switch → merged `.xci` & `.nsz` | [NSC_BUILDER](https://github.com/julesontheroad/NSC_BUILDER) / [`volundr-tools`](https://github.com/YoungLordAce/volundr-tools) / [nsz](https://github.com/nicoboss/nsz) | **Win:** `tools/nscb/ztools/squirrel.exe`<br>**Linux:** `tools/nscb/ztools/squirrel` *(auto-installed)*, `squirrel.py`, or `nsz` |
+| **ZArchive** *(optional)* | Wii U Loadiine → `.wua` | [ZArchive Releases](https://github.com/Exzap/ZArchive/releases) / [`volundr-tools`](https://github.com/YoungLordAce/volundr-tools) | **Win:** `tools/wiiu/zarchive.exe`<br>**Linux:** `tools/wiiu/zarchive` *(auto-installed)* or `PATH` |
+| **CDecrypt** *(optional)* | Wii U encrypted WUP/NUS | [CDecrypt Releases](https://github.com/VitaSmith/cdecrypt/releases) / [`volundr-tools`](https://github.com/YoungLordAce/volundr-tools) | **Win:** `tools/wiiu/cdecrypt.exe`<br>**Linux:** `tools/wiiu/cdecrypt` *(auto-installed)* or `PATH` |
+| **pkg2zip** *(optional)* | PS Vita `.pkg` → Vita3K `.zip` | [pkg2zip Releases](https://github.com/lusid1/pkg2zip/releases) / [`volundr-tools`](https://github.com/YoungLordAce/volundr-tools) | **Win:** `tools/psvita/pkg2zip.exe`<br>**Linux:** `tools/psvita/pkg2zip` *(auto-installed)* or `PATH` |
+| **xdelta3** *(optional)* | ROM Patcher `.xdelta` / `.vcdiff` patches *(IPS/BPS/UPS/PPF built-in)* | [jmacd/xdelta Releases](https://github.com/jmacd/xdelta/releases) / [`volundr-tools`](https://github.com/YoungLordAce/volundr-tools) | **Win:** `tools/xdelta3/xdelta3.exe`<br>**Linux:** `tools/xdelta3/xdelta3` *(auto-installed)* or `PATH` |
 
 </details>
 

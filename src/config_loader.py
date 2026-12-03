@@ -18,6 +18,7 @@ from src.constants import (
     DEFAULT_CTR_KEY_RELPATHS,
     DEFAULT_CTR_SEEDDB_RELPATHS,
     DEFAULT_SWITCH_KEY_RELPATHS,
+    DEFAULT_TOOL_RELPATHS,
     DEFAULT_XDELTA3_RELPATHS,
 )
 from src.models import (
@@ -501,27 +502,39 @@ def load_config(
     if not isinstance(plat_bins, dict):
         plat_bins = {}
 
+    plat_default_tools = DEFAULT_TOOL_RELPATHS.get(platform_key, {})
+
+    def _tool_candidates(tool_key: str) -> list[str]:
+        configured = _as_str_list(plat_bins.get(tool_key), f"binaries.{platform_key}.{tool_key}")
+        defaults = list(plat_default_tools.get(tool_key, ()))
+        if tool_key == "xdelta3":
+            for extra in DEFAULT_XDELTA3_RELPATHS:
+                if extra not in defaults:
+                    defaults.append(extra)
+        # On Linux, prioritize standalone `./tools/nscb/ztools/squirrel` ahead of legacy
+        # `./tools/nscb/ztools/squirrel.py` and bare `nsz` in existing user config.toml files.
+        if platform_key == "linux" and tool_key == "squirrel":
+            standalone_sq = "./tools/nscb/ztools/squirrel"
+            if standalone_sq not in configured:
+                py_idx = next(
+                    (i for i, c in enumerate(configured) if c.strip().endswith("ztools/squirrel.py")),
+                    None,
+                )
+                if py_idx is not None:
+                    configured = [*configured[:py_idx], standalone_sq, *configured[py_idx:]]
+                else:
+                    configured = [*configured, standalone_sq]
+        merged = list(configured)
+        for d_cand in defaults:
+            if d_cand not in merged:
+                merged.append(d_cand)
+        return merged
+
     binaries = BinaryPaths(
-        seven_zip=resolve_binary(
-            "seven_zip",
-            _as_str_list(plat_bins.get("seven_zip"), f"binaries.{platform_key}.seven_zip"),
-            project_root,
-        ),
-        chdman=resolve_binary(
-            "chdman",
-            _as_str_list(plat_bins.get("chdman"), f"binaries.{platform_key}.chdman"),
-            project_root,
-        ),
-        dolphin_tool=resolve_binary(
-            "dolphin_tool",
-            _as_str_list(plat_bins.get("dolphin_tool"), f"binaries.{platform_key}.dolphin_tool"),
-            project_root,
-        ),
-        squirrel=resolve_binary(
-            "squirrel",
-            _as_str_list(plat_bins.get("squirrel"), f"binaries.{platform_key}.squirrel"),
-            project_root,
-        ),
+        seven_zip=resolve_binary("seven_zip", _tool_candidates("seven_zip"), project_root),
+        chdman=resolve_binary("chdman", _tool_candidates("chdman"), project_root),
+        dolphin_tool=resolve_binary("dolphin_tool", _tool_candidates("dolphin_tool"), project_root),
+        squirrel=resolve_binary("squirrel", _tool_candidates("squirrel"), project_root),
         squirrel_keys=resolve_optional_file(
             [
                 *_as_str_list(plat_bins.get("squirrel_keys"), f"binaries.{platform_key}.squirrel_keys"),
@@ -529,11 +542,7 @@ def load_config(
             ],
             project_root,
         ),
-        psxpackager=resolve_binary(
-            "psxpackager",
-            _as_str_list(plat_bins.get("psxpackager"), f"binaries.{platform_key}.psxpackager"),
-            project_root,
-        ),
+        psxpackager=resolve_binary("psxpackager", _tool_candidates("psxpackager"), project_root),
         ctr_keys=resolve_optional_file(
             plat_bins.get("ctr_keys") or list(DEFAULT_CTR_KEY_RELPATHS),
             project_root,
@@ -542,29 +551,10 @@ def load_config(
             plat_bins.get("ctr_seeddb") or list(DEFAULT_CTR_SEEDDB_RELPATHS),
             project_root,
         ),
-        zarchive=resolve_binary(
-            "zarchive",
-            _as_str_list(plat_bins.get("zarchive"), f"binaries.{platform_key}.zarchive"),
-            project_root,
-        ),
-        cdecrypt=resolve_binary(
-            "cdecrypt",
-            _as_str_list(plat_bins.get("cdecrypt"), f"binaries.{platform_key}.cdecrypt"),
-            project_root,
-        ),
-        pkg2zip=resolve_binary(
-            "pkg2zip",
-            _as_str_list(plat_bins.get("pkg2zip"), f"binaries.{platform_key}.pkg2zip"),
-            project_root,
-        ),
-        xdelta3=resolve_binary(
-            "xdelta3",
-            [
-                *_as_str_list(plat_bins.get("xdelta3"), f"binaries.{platform_key}.xdelta3"),
-                *DEFAULT_XDELTA3_RELPATHS,
-            ],
-            project_root,
-        ),
+        zarchive=resolve_binary("zarchive", _tool_candidates("zarchive"), project_root),
+        cdecrypt=resolve_binary("cdecrypt", _tool_candidates("cdecrypt"), project_root),
+        pkg2zip=resolve_binary("pkg2zip", _tool_candidates("pkg2zip"), project_root),
+        xdelta3=resolve_binary("xdelta3", _tool_candidates("xdelta3"), project_root),
     )
 
     # 4. [conversion]

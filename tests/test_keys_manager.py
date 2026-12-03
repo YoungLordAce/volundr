@@ -262,6 +262,29 @@ class KeysManagerTests(unittest.TestCase):
             self.assertEqual(slots_ctr["ctr_keys"].state, "partial")
             self.assertEqual(slots_ctr["ctr_keys"].badge_text, "Partial (.3ds only)")
 
+    def test_default_emulator_search_roots_include_linux_flatpak_paths(self) -> None:
+        from src.keys_manager import _default_emulator_search_roots
+
+        roots = _default_emulator_search_roots()
+        by_label = {label: path.as_posix() for label, path in roots}
+        expected_flatpaks = {
+            "Eden (Flatpak)": "/.var/app/dev.eden_emu.eden/data/eden/keys",
+            "Citron (Flatpak)": "/.var/app/org.citron_emu.citron/data/citron/keys",
+            "Sudachi (Flatpak)": "/.var/app/org.sudachi_emu.sudachi/data/sudachi/keys",
+            "Yuzu (Flatpak)": "/.var/app/org.yuzu_emu.yuzu/data/yuzu/keys",
+            "Ryujinx (Flatpak)": "/.var/app/org.ryujinx.Ryujinx/config/Ryujinx/system",
+            "Ryujinx / GreemDev (Flatpak)": "/.var/app/io.github.ryubing.Ryujinx/config/Ryujinx/system",
+            "Azahar (Flatpak)": "/.var/app/org.azahar_emu.Azahar/data/azahar-emu/sysdata",
+            "Citra (Flatpak)": "/.var/app/org.citra_emu.citra/data/citra-emu/sysdata",
+            "Lime3DS (Flatpak)": "/.var/app/io.github.lime3ds.Lime3DS/data/lime3ds-emu/sysdata",
+        }
+        for label, suffix in expected_flatpaks.items():
+            self.assertIn(label, by_label)
+            self.assertTrue(
+                by_label[label].endswith(suffix),
+                f"{label} expected suffix {suffix}, got {by_label[label]}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

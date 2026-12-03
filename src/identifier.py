@@ -3164,6 +3164,57 @@ def _detect_standalone_files(
     return results
 
 
+def find_structured_game_roots(root_dir: Path) -> set[Path]:
+    """
+    Locate unpacked single-game directory roots inside `root_dir` whose internal files
+    (including game assets with archive extensions like PS Vita `data/settings.zip`,
+    Wii U `content/*.gz`, or PS3 `USRDIR/*.zip`) must NEVER be unpacked as nested ROM
+    archives or excluded from the game tree:
+      - PS Vita trees (`<pkg_root>/sce_sys/param.sfo`)
+      - PlayStation 3 JB trees (`<game_root>/PS3_GAME/PARAM.SFO`)
+      - Wii U Loadiine trees (`<game_root>/code/*.rpx`)
+      - Wii U encrypted WUP/NUS trees (`<game_root>/title.tmd` + `title.tik` / `*.app`)
+    """
+    root_resolved = root_dir.resolve()
+    game_roots: set[Path] = set()
+    tmd_dirs: list[Path] = []
+
+    try:
+        entries = list(root_resolved.rglob("*"))
+    except OSError:
+        return game_roots
+
+    for p in entries:
+        if not p.is_file():
+            continue
+        name_low = p.name.lower()
+        parent_low = p.parent.name.lower()
+
+        if name_low == "param.sfo" and parent_low == "sce_sys":
+            game_roots.add(p.parent.parent.resolve())
+        elif name_low == "param.sfo" and parent_low == "ps3_game":
+            ps3_dir = p.parent.resolve()
+            game_roots.add(ps3_dir.parent.resolve() if ps3_dir != root_resolved else ps3_dir)
+        elif p.suffix.lower() == ".rpx" and parent_low == "code":
+            game_roots.add(p.parent.parent.resolve())
+        elif name_low == "title.tmd":
+            tmd_dirs.append(p.parent.resolve())
+
+    for d in tmd_dirs:
+        if d in game_roots:
+            continue
+        try:
+            if any(
+                f.is_file() and (f.name.lower() == "title.tik" or f.suffix.lower() == ".app")
+                for f in d.iterdir()
+            ):
+                game_roots.add(d)
+        except OSError:
+            continue
+
+    return game_roots
+
+
 def identify_directory(
     directory: Path,
     logical_sizes: dict[Path, int] | None = None,
@@ -3180,20 +3231,23 @@ def identify_directory(
       - Pass 3: Standalone ROMs/disc images (skipping harmless sidecar files; `.wbfs` claims `.wbf1`..`.wbf9`).
     """
     sizes = logical_sizes or {}
-    all_files = sorted(
-        (
-            p.resolve()
-            for p in directory.rglob("*")
-            if p.is_file()
-            and not is_archive(p)
-            and not is_secondary_multipart_volume(p)
-            and not is_ignored_metadata_file(p)
-        ),
-        key=lambda p: str(p).lower(),
-    )
+    root_resolved = directory.resolve()
+    structured_roots = find_structured_game_roots(root_resolved)
+
+    def _in_structured_tree(resolved_path: Path) -> bool:
+        return any(resolved_path.is_relative_to(r) for r in structured_roots)
+
+    all_files: list[Path] = []
+    for p in directory.rglob("*"):
+        if not p.is_file() or is_ignored_metadata_file(p):
+            continue
+        rp = p.resolve()
+        if not _in_structured_tree(rp) and (is_archive(p) or is_secondary_multipart_volume(p)):
+            continue
+        all_files.append(rp)
+    all_files.sort(key=lambda p: str(p).lower())
 
     claimed: set[Path] = set()
-    root_resolved = directory.resolve()
     candidate_dirs = sorted(
         {root_resolved, *(p.parent for p in all_files)},
         key=lambda d: (len(d.parts), str(d).lower()),

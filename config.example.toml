@@ -103,10 +103,11 @@ pkg2zip = ["./tools/psvita/pkg2zip.exe"]
 xdelta3 = ["./tools/xdelta3/xdelta3.exe", "xdelta3"]
 
 [binaries.linux]
-# Example package install (Fedora): `sudo dnf install 7zip mame-tools dolphin-emu-tool dotnet-runtime-10.0`
+# Example package install (Fedora): `sudo dnf install 7zip mame-tools dolphin-emu-tool xdelta dotnet-runtime-10.0`
 # Note: Some Linux distro `7z` packages exclude proprietary RAR codecs due to licensing.
-# Placing the official standalone `7zz` binary (https://www.7-zip.org/download.html)
-# in `./tools/7z/7zz` or on PATH enables full `.rar` support.
+# Running `python setup_volundr.py` (or the GUI Setup Wizard) automatically installs
+# standalone Linux binaries (`7zz`, `psxpackager`, `squirrel`, `zarchive`, `cdecrypt`,
+# `pkg2zip`, `xdelta3`) into `./tools/` from upstream & the `volundr-tools` mirror.
 seven_zip = [
     "./tools/7z/7zz",
     "7zz",
@@ -117,9 +118,15 @@ seven_zip = [
     "/usr/bin/7z",
     "/usr/bin/7za",
 ]
-chdman = ["chdman", "/usr/bin/chdman"]
-dolphin_tool = ["dolphin-tool", "DolphinTool", "/usr/bin/dolphin-tool"]
-squirrel = ["./tools/nscb/ztools/squirrel.py", "./tools/nscb/py/ztools/squirrel.py", "./tools/nscb/squirrel.py", "nsz"]
+chdman = ["./tools/chdman/chdman", "chdman", "/usr/bin/chdman"]
+dolphin_tool = ["./tools/dolphin/dolphin-tool", "dolphin-tool", "DolphinTool", "/usr/bin/dolphin-tool"]
+squirrel = [
+    "./tools/nscb/ztools/squirrel",
+    "./tools/nscb/ztools/squirrel.py",
+    "./tools/nscb/py/ztools/squirrel.py",
+    "./tools/nscb/squirrel.py",
+    "nsz",
+]
 squirrel_keys = [
     "./tools/nscb/ztools/keys.txt",
     "./tools/nscb/ztools/prod.keys",

@@ -31,6 +31,7 @@ from src.constants import is_ignored_metadata_file, resolve_platform_hint_for_pa
 from src.converter import ConversionError, describe_planned_action, effective_rom_stem
 from src.identifier import (
     TruncatedPreviewError,
+    find_structured_game_roots,
     identify_directory,
     identify_single_file,
     sanitize_rom_stem,
@@ -369,13 +370,15 @@ def _inspect_single_target(
             staging_root=target,
         ):
             items.append((r, False, ""))
-        # 2. Also inspect any primary archives nested inside the directory
+        # 2. Also inspect any primary archives nested inside the directory (skipping game-internal assets)
+        structured_roots = find_structured_game_roots(target)
         for child_arc in sorted(
             p for p in target.rglob("*")
             if p.is_file()
             and is_archive(p)
             and not is_secondary_multipart_volume(p)
             and not is_ignored_metadata_file(p)
+            and not any(p.resolve().is_relative_to(r) for r in structured_roots)
         ):
             _, sub_items = _inspect_single_target(child_arc, config)
             items.extend(sub_items)

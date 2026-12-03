@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -48,6 +49,10 @@ REQUIREMENTS_FILE = PROJECT_ROOT / "requirements.txt"
 TOOLS_DIR = PROJECT_ROOT / "tools"
 
 USER_AGENT = "Volundr-Setup/1.0 (+https://github.com/YoungLordAce/volundr)"
+TOOLS_MIRROR_MANIFEST_URL = (
+    "https://github.com/YoungLordAce/volundr-tools/releases/latest/download/manifest.json"
+)
+_MIRROR_MANIFEST_CACHE: dict[str, dict | None] = {}
 
 TOOL_GROUPS: tuple[tuple[str, str, str], ...] = (
     ("7z", "7-Zip (7z/7zz)", "Extracting .7z / .rar / .zip archives (recommended for all systems)"),
@@ -342,6 +347,10 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info, "r") as src, target.open("wb") as dst:
                     shutil.copyfileobj(src, dst, length=256 * 1024)
+                if os.name != "nt":
+                    unix_mode = (info.external_attr >> 16) & 0o777
+                    if unix_mode & 0o111:
+                        _make_executable(target)
 
 
 def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> None:
@@ -427,31 +436,220 @@ def _copy_tree_contents(src_dir: Path, dst_dir: Path) -> None:
             shutil.copy2(item, target)
 
 
+def _copy_tree_direct(src_dir: Path, dst_dir: Path) -> None:
+    """Copy all contents of `src_dir` directly into `dst_dir` without unwrapping subdirectories."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for item in src_dir.iterdir():
+        target = dst_dir / item.name
+        if item.is_dir():
+            shutil.copytree(item, target, dirs_exist_ok=True)
+        else:
+            shutil.copy2(item, target)
+
+
+# ------------------------------------------------------------------------------
+# `volundr-tools` Mirror Manifest & SHA-256 Verified Installer
+# ------------------------------------------------------------------------------
+def _resolve_mirror_manifest_url() -> str:
+    return os.environ.get("VOLUNDR_TOOLS_MANIFEST_URL", "").strip() or TOOLS_MIRROR_MANIFEST_URL
+
+
+def clear_mirror_manifest_cache() -> None:
+    """Clear the per-process cached `volundr-tools` mirror manifest (useful in tests)."""
+    _MIRROR_MANIFEST_CACHE.clear()
+
+
+def _load_mirror_manifest(manifest_url: str | None = None, timeout: float = 20.0) -> dict | None:
+    """
+    Fetch and cache `manifest.json` from `YoungLordAce/volundr-tools` (direct release URL,
+    zero `api.github.com` calls). Returns `None` gracefully if offline or unavailable.
+    """
+    url = (manifest_url or _resolve_mirror_manifest_url()).strip()
+    if url in _MIRROR_MANIFEST_CACHE:
+        return _MIRROR_MANIFEST_CACHE[url]
+
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("platforms"), dict):
+            _MIRROR_MANIFEST_CACHE[url] = data
+            return data
+    except Exception:
+        pass
+
+    _MIRROR_MANIFEST_CACHE[url] = None
+    return None
+
+
+def _lookup_mirror_entry(
+    manifest: dict | None,
+    platform_key: str,
+    arch: str,
+    tool_key: str,
+) -> dict | None:
+    if not isinstance(manifest, dict):
+        return None
+    platforms = manifest.get("platforms")
+    if not isinstance(platforms, dict):
+        return None
+    plat_block = platforms.get(platform_key)
+    if not isinstance(plat_block, dict):
+        return None
+    arch_block = plat_block.get(arch)
+    if not isinstance(arch_block, dict):
+        return None
+    entry = arch_block.get(tool_key)
+    return entry if isinstance(entry, dict) else None
+
+
+def _verify_sha256(path: Path, expected_hex: str) -> bool:
+    """Stream `path` and verify its SHA-256 hex digest matches `expected_hex` (case-insensitive)."""
+    expected = expected_hex.strip().lower()
+    if not expected or not path.is_file():
+        return False
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(256 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest().lower() == expected
+
+
+def _install_tool_from_mirror(
+    *,
+    tool_id: str,
+    manifest_tool_key: str,
+    project_root: Path,
+    platform_key: str,
+    arch: str,
+    dry_run: bool,
+    post_note: str = "",
+    fallback_reason: str = "",
+) -> ToolStepResult | None:
+    """
+    Install a SHA-256 verified tool archive from the `volundr-tools` mirror.
+    Returns `None` if the mirror manifest is unreachable or lacks an entry for `(platform, arch, tool)`.
+    """
+    manifest = _load_mirror_manifest()
+    entry = _lookup_mirror_entry(manifest, platform_key, arch, manifest_tool_key)
+    if entry is None:
+        return None
+
+    url = str(entry.get("url") or "").strip()
+    filename = str(entry.get("filename") or f"{manifest_tool_key}-{platform_key}-{arch}.zip").strip()
+    expected_sha = str(entry.get("sha256") or "").strip()
+    layout = str(entry.get("layout") or "single_binary").strip().lower()
+    binary_rel = str(entry.get("binary") or "").strip()
+    dest_subdir = str(entry.get("dest_subdir") or manifest_tool_key).strip()
+    version = str(entry.get("version") or "latest").strip()
+    if not url or not binary_rel:
+        return None
+
+    dest_dir = project_root / "tools" / dest_subdir
+    dest_exe = dest_dir / Path(*PurePosixPath(binary_rel).parts)
+
+    if dry_run:
+        return ToolStepResult(
+            tool_id,
+            "dry-run",
+            f"Would fetch `{filename}` ({version}) from volundr-tools mirror -> {dest_exe}",
+        )
+
+    if fallback_reason:
+        print(f"    Upstream unavailable ({fallback_reason}) — falling back to volundr-tools mirror...")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        dl = _download_file(url, tmp_path / filename, f"{filename} (volundr-tools mirror)")
+        if expected_sha and not _verify_sha256(dl, expected_sha):
+            return ToolStepResult(
+                tool_id,
+                "failed",
+                f"SHA-256 verification failed for `{filename}` from volundr-tools mirror (corrupted download)",
+            )
+        ext_dir = tmp_path / "ext"
+        ext_dir.mkdir()
+        _safe_extract_zip(dl, ext_dir)
+
+        if layout == "single_binary":
+            if not _copy_single_binary_from_tree(ext_dir, (Path(binary_rel).name,), dest_exe):
+                return ToolStepResult(
+                    tool_id,
+                    "failed",
+                    f"`{binary_rel}` not found inside mirror archive `{filename}`",
+                )
+        else:
+            _copy_tree_direct(ext_dir, dest_dir)
+            _make_executable(dest_exe)
+
+    if not dest_exe.is_file():
+        return ToolStepResult(
+            tool_id,
+            "failed",
+            f"Extracted mirror archive `{filename}`, but `{dest_exe}` was not found",
+        )
+    _make_executable(dest_exe)
+    return ToolStepResult(
+        tool_id,
+        "installed",
+        f"Installed `{dest_exe}` from volundr-tools mirror ({version}){post_note}",
+    )
+
+
 def _detect_linux_pkg_manager() -> tuple[str, list[str]] | None:
     if shutil.which("dnf"):
-        return "dnf", ["sudo", "dnf", "install", "-y", "7zip", "mame-tools", "dolphin-emu-tool", "dotnet-runtime-10.0"]
+        return "dnf", ["sudo", "dnf", "install", "-y", "7zip", "mame-tools", "dolphin-emu-tool", "xdelta", "dotnet-runtime-10.0"]
     if shutil.which("apt-get"):
-        return "apt", ["sudo", "apt-get", "install", "-y", "7zip", "mame-tools", "dolphin-emu"]
+        return "apt", ["sudo", "apt-get", "install", "-y", "7zip", "mame-tools", "dolphin-emu", "xdelta3"]
     if shutil.which("pacman"):
-        return "pacman", ["sudo", "pacman", "-S", "--needed", "7zip", "mame-tools", "dolphin-emu"]
+        return "pacman", ["sudo", "pacman", "-S", "--needed", "7zip", "mame-tools", "dolphin-emu", "xdelta3"]
     return None
 
 
 # ------------------------------------------------------------------------------
 # Per-Tool Installers
 # ------------------------------------------------------------------------------
-def _install_7z(project_root: Path, platform_key: str, arch: str, force: bool, dry_run: bool) -> ToolStepResult:
+def _format_upstream_exc(exc: Exception) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP {exc.code}: {exc.reason}"
+    return str(exc)
+
+
+def _install_7z(
+    project_root: Path,
+    platform_key: str,
+    arch: str,
+    force: bool,
+    dry_run: bool,
+    *,
+    prefer_mirror: bool = False,
+) -> ToolStepResult:
     existing = _find_installed_7z(project_root, platform_key)
     if existing is not None and not force:
         if platform_key == "windows" or existing.name.lower() == "7zz":
             return ToolStepResult("7z", "skipped", f"Already installed: {existing}")
+
+    if prefer_mirror:
+        mir = _install_tool_from_mirror(
+            tool_id="7z",
+            manifest_tool_key="7z",
+            project_root=project_root,
+            platform_key=platform_key,
+            arch=arch,
+            dry_run=dry_run,
+        )
+        if mir is not None:
+            return mir
 
     if platform_key == "windows":
         if dry_run:
             return ToolStepResult(
                 "7z",
                 "dry-run",
-                "Would install 7-Zip via `winget install -e --id 7zip.7zip` (or guide manual install)",
+                "Would install 7-Zip via `winget install -e --id 7zip.7zip` (with volundr-tools mirror fallback)",
             )
         winget = shutil.which("winget")
         if winget:
@@ -463,37 +661,79 @@ def _install_7z(project_root: Path, platform_key: str, arch: str, force: bool, d
             if proc.returncode == 0:
                 found = _find_installed_7z(project_root, platform_key)
                 return ToolStepResult("7z", "installed", f"Installed via winget ({found or '7z.exe'})")
+        mir = _install_tool_from_mirror(
+            tool_id="7z",
+            manifest_tool_key="7z",
+            project_root=project_root,
+            platform_key=platform_key,
+            arch=arch,
+            dry_run=dry_run,
+            fallback_reason="winget unavailable or failed",
+        )
+        if mir is not None:
+            return mir
         return ToolStepResult(
             "7z",
             "manual",
             "Install 7-Zip from https://www.7-zip.org/download.html (default install path is auto-detected)",
         )
 
-    # Linux: download official standalone `7zz` (includes full RAR/RAR5 codecs)
-    if arch != "x64":
+    # Linux: download official standalone `7zz` (includes full RAR/RAR5 codecs) for x64 & arm64
+    if arch not in ("x64", "arm64"):
         return ToolStepResult(
             "7z",
             "manual",
             f"Unsupported auto-fetch arch `{arch}` — download `7zz` from https://github.com/ip7z/7zip/releases into tools/7z/7zz",
         )
     dest = project_root / "tools" / "7z" / "7zz"
+    asset_pat = rf"7z.*linux-{arch}\.tar\.xz$"
     if dry_run:
-        return ToolStepResult("7z", "dry-run", f"Would fetch latest `7z*-linux-x64.tar.xz` from ip7z/7zip -> {dest}")
+        return ToolStepResult("7z", "dry-run", f"Would fetch latest `7z*-linux-{arch}.tar.xz` from ip7z/7zip -> {dest}")
 
-    asset = fetch_latest_github_asset("ip7z/7zip", (r"7z.*linux-x64\.tar\.xz$",))
-    if asset is None:
-        return ToolStepResult("7z", "manual", "Could not find linux-x64 release at https://github.com/ip7z/7zip/releases")
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        arc = _download_file(asset.url, tmp_path / asset.name, asset.name)
-        ext_dir = tmp_path / "ext"
-        _safe_extract_tar(arc, ext_dir)
-        if not _copy_single_binary_from_tree(ext_dir, ("7zz",), dest):
-            return ToolStepResult("7z", "failed", f"`7zz` binary not found inside `{asset.name}`")
-    return ToolStepResult("7z", "installed", f"Installed `{dest}`")
+    upstream_err: str | None = None
+    try:
+        asset = fetch_latest_github_asset("ip7z/7zip", (asset_pat,))
+        if asset is None:
+            upstream_err = f"no linux-{arch} release asset matched"
+        else:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                arc = _download_file(asset.url, tmp_path / asset.name, asset.name)
+                ext_dir = tmp_path / "ext"
+                _safe_extract_tar(arc, ext_dir)
+                if _copy_single_binary_from_tree(ext_dir, ("7zz",), dest):
+                    return ToolStepResult("7z", "installed", f"Installed `{dest}`")
+                upstream_err = f"`7zz` binary not found inside `{asset.name}`"
+    except Exception as exc:
+        upstream_err = _format_upstream_exc(exc)
+
+    mir = _install_tool_from_mirror(
+        tool_id="7z",
+        manifest_tool_key="7z",
+        project_root=project_root,
+        platform_key=platform_key,
+        arch=arch,
+        dry_run=dry_run,
+        fallback_reason=upstream_err or "upstream failed",
+    )
+    if mir is not None:
+        return mir
+    return ToolStepResult(
+        "7z",
+        "manual",
+        f"Could not fetch `7zz` ({upstream_err}) — download manually from https://github.com/ip7z/7zip/releases",
+    )
 
 
-def _install_chdman(project_root: Path, platform_key: str, arch: str, force: bool, dry_run: bool) -> ToolStepResult:
+def _install_chdman(
+    project_root: Path,
+    platform_key: str,
+    arch: str,
+    force: bool,
+    dry_run: bool,
+    *,
+    prefer_mirror: bool = False,
+) -> ToolStepResult:
     dest = project_root / "tools" / "chdman" / ("chdman.exe" if platform_key == "windows" else "chdman")
     existing = dest if dest.is_file() else (Path(w) if (w := shutil.which("chdman")) else None)
     if existing is not None and not force:
@@ -504,6 +744,18 @@ def _install_chdman(project_root: Path, platform_key: str, arch: str, force: boo
         hint = " ".join(pkg_info[1]) if pkg_info else "install `mame-tools` via your package manager"
         return ToolStepResult("chdman", "manual", f"On Linux, install via package manager: `{hint}`")
 
+    if prefer_mirror:
+        mir = _install_tool_from_mirror(
+            tool_id="chdman",
+            manifest_tool_key="chdman",
+            project_root=project_root,
+            platform_key=platform_key,
+            arch=arch,
+            dry_run=dry_run,
+        )
+        if mir is not None:
+            return mir
+
     if dry_run:
         return ToolStepResult(
             "chdman",
@@ -512,44 +764,84 @@ def _install_chdman(project_root: Path, platform_key: str, arch: str, force: boo
         )
 
     seven_zip = _find_installed_7z(project_root, platform_key)
+    upstream_err: str | None = None
+    if seven_zip is None:
+        upstream_err = "7-Zip not installed to extract MAME SFX"
+    else:
+        try:
+            asset = fetch_latest_github_asset("mamedev/mame", (r"mame\d+b_x64\.exe$", r"mame\d+b_64bit\.exe$"))
+            if asset is None:
+                upstream_err = "no matching MAME x64 asset found"
+            else:
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    sfx = _download_file(asset.url, tmp_path / asset.name, asset.name)
+                    ext_dir = tmp_path / "ext"
+                    ext_dir.mkdir()
+                    proc = subprocess.run(
+                        [str(seven_zip), "e", "-y", f"-o{ext_dir}", str(sfx), "chdman.exe"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if proc.returncode == 0 and _copy_single_binary_from_tree(ext_dir, ("chdman.exe",), dest):
+                        return ToolStepResult("chdman", "installed", f"Extracted `{dest}` from {asset.name}")
+                    upstream_err = f"failed extracting `chdman.exe` from `{asset.name}`"
+        except Exception as exc:
+            upstream_err = _format_upstream_exc(exc)
+
+    mir = _install_tool_from_mirror(
+        tool_id="chdman",
+        manifest_tool_key="chdman",
+        project_root=project_root,
+        platform_key=platform_key,
+        arch=arch,
+        dry_run=dry_run,
+        fallback_reason=upstream_err or "upstream failed",
+    )
+    if mir is not None:
+        return mir
+
     if seven_zip is None:
         return ToolStepResult(
             "chdman",
             "manual",
             "Requires 7-Zip first to extract `chdman.exe` from MAME's release archive (https://github.com/mamedev/mame/releases)",
         )
-
-    asset = fetch_latest_github_asset("mamedev/mame", (r"mame\d+b_x64\.exe$", r"mame\d+b_64bit\.exe$"))
-    if asset is None:
-        return ToolStepResult("chdman", "manual", "Download MAME x64 from https://github.com/mamedev/mame/releases and copy `chdman.exe` to tools/chdman/")
-
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        sfx = _download_file(asset.url, tmp_path / asset.name, asset.name)
-        ext_dir = tmp_path / "ext"
-        ext_dir.mkdir()
-        proc = subprocess.run(
-            [str(seven_zip), "e", "-y", f"-o{ext_dir}", str(sfx), "chdman.exe"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0 or not _copy_single_binary_from_tree(ext_dir, ("chdman.exe",), dest):
-            return ToolStepResult(
-                "chdman",
-                "failed",
-                f"Failed extracting `chdman.exe` from `{asset.name}` — download manually from {asset.release_page}",
-            )
-    return ToolStepResult("chdman", "installed", f"Extracted `{dest}` from {asset.name}")
+    return ToolStepResult(
+        "chdman",
+        "failed",
+        f"Could not install `chdman.exe` ({upstream_err}) — download manually from https://github.com/mamedev/mame/releases",
+    )
 
 
-def _install_psxpackager(project_root: Path, platform_key: str, arch: str, force: bool, dry_run: bool) -> ToolStepResult:
+def _install_psxpackager(
+    project_root: Path,
+    platform_key: str,
+    arch: str,
+    force: bool,
+    dry_run: bool,
+    *,
+    prefer_mirror: bool = False,
+) -> ToolStepResult:
     exe_name = "psxpackager.exe" if platform_key == "windows" else "psxpackager"
     dest_dir = project_root / "tools" / "psxpackager"
     dest_exe = dest_dir / exe_name
     existing = dest_exe if dest_exe.is_file() else (Path(w) if (w := shutil.which("psxpackager")) else None)
     if existing is not None and not force:
         return ToolStepResult("psxpackager", "skipped", f"Already installed: {existing}")
+
+    if prefer_mirror:
+        mir = _install_tool_from_mirror(
+            tool_id="psxpackager",
+            manifest_tool_key="psxpackager",
+            project_root=project_root,
+            platform_key=platform_key,
+            arch=arch,
+            dry_run=dry_run,
+        )
+        if mir is not None:
+            return mir
 
     if arch != "x64":
         return ToolStepResult(
@@ -570,33 +862,49 @@ def _install_psxpackager(project_root: Path, platform_key: str, arch: str, force
             f"Would fetch latest {platform_key}-x64 CLI from RupertAvery/PSXPackager -> {dest_dir}",
         )
 
-    asset = fetch_latest_github_asset(
-        "RupertAvery/PSXPackager",
-        patterns,
-        exclude_patterns=(r"gui",),
-    )
-    if asset is None:
-        return ToolStepResult(
-            "psxpackager",
-            "manual",
-            "Download CLI release manually from https://github.com/RupertAvery/PSXPackager/releases -> tools/psxpackager/",
+    upstream_err: str | None = None
+    try:
+        asset = fetch_latest_github_asset(
+            "RupertAvery/PSXPackager",
+            patterns,
+            exclude_patterns=(r"gui",),
         )
-
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        arc = _download_file(asset.url, tmp_path / asset.name, asset.name)
-        ext_dir = tmp_path / "ext"
-        ext_dir.mkdir()
-        if arc.name.lower().endswith(".zip"):
-            _safe_extract_zip(arc, ext_dir)
+        if asset is None:
+            upstream_err = "no matching CLI release asset found"
         else:
-            _safe_extract_tar(arc, ext_dir)
-        _copy_tree_contents(ext_dir, dest_dir)
-        _make_executable(dest_exe)
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                arc = _download_file(asset.url, tmp_path / asset.name, asset.name)
+                ext_dir = tmp_path / "ext"
+                ext_dir.mkdir()
+                if arc.name.lower().endswith(".zip"):
+                    _safe_extract_zip(arc, ext_dir)
+                else:
+                    _safe_extract_tar(arc, ext_dir)
+                _copy_tree_contents(ext_dir, dest_dir)
+                _make_executable(dest_exe)
+            if dest_exe.is_file():
+                return ToolStepResult("psxpackager", "installed", f"Installed `{dest_exe}`")
+            upstream_err = f"extracted `{asset.name}`, but `{dest_exe}` was not found"
+    except Exception as exc:
+        upstream_err = _format_upstream_exc(exc)
 
-    if not dest_exe.is_file():
-        return ToolStepResult("psxpackager", "failed", f"Extracted `{asset.name}`, but `{dest_exe}` was not found")
-    return ToolStepResult("psxpackager", "installed", f"Installed `{dest_exe}`")
+    mir = _install_tool_from_mirror(
+        tool_id="psxpackager",
+        manifest_tool_key="psxpackager",
+        project_root=project_root,
+        platform_key=platform_key,
+        arch=arch,
+        dry_run=dry_run,
+        fallback_reason=upstream_err or "upstream failed",
+    )
+    if mir is not None:
+        return mir
+    return ToolStepResult(
+        "psxpackager",
+        "manual",
+        f"Download CLI release manually from https://github.com/RupertAvery/PSXPackager/releases -> tools/psxpackager/ ({upstream_err})",
+    )
 
 
 def _find_latest_dolphin_win_url() -> str | None:
@@ -621,7 +929,15 @@ def _find_latest_dolphin_win_url() -> str | None:
         return None
 
 
-def _install_dolphin(project_root: Path, platform_key: str, arch: str, force: bool, dry_run: bool) -> ToolStepResult:
+def _install_dolphin(
+    project_root: Path,
+    platform_key: str,
+    arch: str,
+    force: bool,
+    dry_run: bool,
+    *,
+    prefer_mirror: bool = False,
+) -> ToolStepResult:
     if platform_key == "windows":
         candidates = [
             project_root / "tools" / "dolphin" / "DolphinTool.exe",
@@ -631,7 +947,13 @@ def _install_dolphin(project_root: Path, platform_key: str, arch: str, force: bo
             Path(w) if (w := shutil.which("DolphinTool")) else None
         )
     else:
-        existing = Path(w) if (w := shutil.which("dolphin-tool") or shutil.which("DolphinTool")) else None
+        candidates = [
+            project_root / "tools" / "dolphin" / "dolphin-tool",
+            project_root / "tools" / "dolphin" / "DolphinTool",
+        ]
+        existing = next((c for c in candidates if c.is_file()), None) or (
+            Path(w) if (w := shutil.which("dolphin-tool") or shutil.which("DolphinTool")) else None
+        )
 
     if existing is not None and not force:
         return ToolStepResult("dolphin", "skipped", f"Already installed: {existing}")
@@ -640,6 +962,18 @@ def _install_dolphin(project_root: Path, platform_key: str, arch: str, force: bo
         pkg_info = _detect_linux_pkg_manager()
         hint = " ".join(pkg_info[1]) if pkg_info else "install `dolphin-emu-tool` via your package manager"
         return ToolStepResult("dolphin", "manual", f"On Linux, install via package manager: `{hint}`")
+
+    if prefer_mirror:
+        mir = _install_tool_from_mirror(
+            tool_id="dolphin",
+            manifest_tool_key="dolphin",
+            project_root=project_root,
+            platform_key=platform_key,
+            arch=arch,
+            dry_run=dry_run,
+        )
+        if mir is not None:
+            return mir
 
     dest_dir = project_root / "tools" / "dolphin"
     dest_exe = dest_dir / "DolphinTool.exe"
@@ -651,66 +985,128 @@ def _install_dolphin(project_root: Path, platform_key: str, arch: str, force: bo
         )
 
     seven_zip = _find_installed_7z(project_root, platform_key)
+    upstream_err: str | None = None
+    if seven_zip is None:
+        upstream_err = "7-Zip not installed to extract Dolphin `.7z`"
+    else:
+        url = _find_latest_dolphin_win_url()
+        if not url:
+            upstream_err = "could not resolve latest Dolphin download URL"
+        else:
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    arc = _download_file(url, tmp_path / Path(url).name, Path(url).name)
+                    ext_dir = tmp_path / "ext"
+                    ext_dir.mkdir()
+                    proc = subprocess.run(
+                        [str(seven_zip), "x", "-y", f"-o{ext_dir}", str(arc)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if proc.returncode != 0:
+                        upstream_err = f"7z failed extracting `{arc.name}`"
+                    else:
+                        _copy_tree_contents(ext_dir, dest_dir)
+                        if dest_exe.is_file():
+                            return ToolStepResult("dolphin", "installed", f"Installed `{dest_exe}`")
+                        upstream_err = f"extracted Dolphin, but `{dest_exe}` was not found"
+            except Exception as exc:
+                upstream_err = _format_upstream_exc(exc)
+
+    mir = _install_tool_from_mirror(
+        tool_id="dolphin",
+        manifest_tool_key="dolphin",
+        project_root=project_root,
+        platform_key=platform_key,
+        arch=arch,
+        dry_run=dry_run,
+        fallback_reason=upstream_err or "upstream failed",
+    )
+    if mir is not None:
+        return mir
+
     if seven_zip is None:
         return ToolStepResult(
             "dolphin",
             "manual",
             "Requires 7-Zip first to extract Dolphin `.7z` — or download manually from https://dolphin-emu.org/download/ -> tools/dolphin/",
         )
-
-    url = _find_latest_dolphin_win_url()
-    if not url:
-        return ToolStepResult(
-            "dolphin",
-            "manual",
-            "Download Dolphin Windows x64 from https://dolphin-emu.org/download/ and extract into tools/dolphin/",
-        )
-
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        arc = _download_file(url, tmp_path / Path(url).name, Path(url).name)
-        ext_dir = tmp_path / "ext"
-        ext_dir.mkdir()
-        proc = subprocess.run(
-            [str(seven_zip), "x", "-y", f"-o{ext_dir}", str(arc)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            return ToolStepResult("dolphin", "failed", f"7z failed extracting `{arc.name}`")
-        _copy_tree_contents(ext_dir, dest_dir)
-
-    if not dest_exe.is_file():
-        return ToolStepResult("dolphin", "failed", f"Extracted Dolphin, but `{dest_exe}` was not found")
-    return ToolStepResult("dolphin", "installed", f"Installed `{dest_exe}`")
+    return ToolStepResult(
+        "dolphin",
+        "manual",
+        f"Download Dolphin Windows x64 from https://dolphin-emu.org/download/ into tools/dolphin/ ({upstream_err})",
+    )
 
 
-def _install_simple_github_win_tool(
+def _install_simple_cli_tool(
     *,
     tool_id: str,
+    manifest_tool_key: str,
     repo: str,
-    exe_name: str,
-    dest_file: Path,
+    bin_stem: str,
+    dest_dir: Path,
     asset_patterns: tuple[str, ...],
+    project_root: Path,
     platform_key: str,
+    arch: str,
     force: bool,
     dry_run: bool,
     exclude_patterns: tuple[str, ...] = (),
+    prefer_mirror: bool = False,
+    linux_manual_hint: str | None = None,
 ) -> ToolStepResult:
-    """Install a single-binary Windows CLI tool from GitHub Releases (skipping if present)."""
+    """
+    Install a single-binary CLI tool across Windows and Linux:
+      - Linux: resolves extensionless binary (`tools/<dir>/<bin_stem>` or `PATH`), installs
+        prebuilt static musl binary from `volundr-tools` mirror first, falling back to manual hint.
+      - Windows: resolves `<bin_stem>.exe`, installs upstream-first (unless `prefer_mirror=True`)
+        with automatic SHA-256 verified fallback to `volundr-tools` mirror on HTTP 403/429 or failure.
+    """
+    exe_name = f"{bin_stem}.exe" if platform_key == "windows" else bin_stem
+    dest_file = dest_dir / exe_name
     existing = dest_file if dest_file.is_file() else (
-        Path(w) if (w := shutil.which(dest_file.stem)) else None
+        Path(w) if (w := shutil.which(bin_stem)) else None
     )
     if existing is not None and not force:
         return ToolStepResult(tool_id, "skipped", f"Already installed: {existing}")
 
     if platform_key != "windows":
+        mir = _install_tool_from_mirror(
+            tool_id=tool_id,
+            manifest_tool_key=manifest_tool_key,
+            project_root=project_root,
+            platform_key=platform_key,
+            arch=arch,
+            dry_run=dry_run,
+        )
+        if mir is not None:
+            return mir
+        if dry_run:
+            return ToolStepResult(
+                tool_id,
+                "dry-run",
+                f"Would fetch prebuilt Linux `{bin_stem}` from volundr-tools mirror -> {dest_file}",
+            )
         return ToolStepResult(
             tool_id,
             "manual",
-            f"On Linux, build from https://github.com/{repo} (or use the included Dockerfile, which compiles it automatically)",
+            linux_manual_hint
+            or f"On Linux, build from https://github.com/{repo} (or use the included Dockerfile, which compiles it automatically)",
         )
+
+    if prefer_mirror:
+        mir = _install_tool_from_mirror(
+            tool_id=tool_id,
+            manifest_tool_key=manifest_tool_key,
+            project_root=project_root,
+            platform_key=platform_key,
+            arch=arch,
+            dry_run=dry_run,
+        )
+        if mir is not None:
+            return mir
 
     if dry_run:
         return ToolStepResult(
@@ -719,71 +1115,108 @@ def _install_simple_github_win_tool(
             f"Would fetch latest `{exe_name}` from {repo} -> {dest_file}",
         )
 
-    asset = fetch_latest_github_asset(repo, asset_patterns, exclude_patterns=exclude_patterns)
-    if asset is None:
-        return ToolStepResult(
-            tool_id,
-            "manual",
-            f"Download `{exe_name}` manually from https://github.com/{repo}/releases -> {dest_file.parent}",
-        )
-
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        dl = _download_file(asset.url, tmp_path / asset.name, asset.name)
-        if dl.suffix.lower() == ".exe":
-            dest_file.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(dl, dest_file)
-        elif dl.suffix.lower() == ".zip":
-            ext_dir = tmp_path / "ext"
-            ext_dir.mkdir()
-            _safe_extract_zip(dl, ext_dir)
-            if not _copy_single_binary_from_tree(ext_dir, (exe_name,), dest_file):
-                return ToolStepResult(
-                    tool_id,
-                    "failed",
-                    f"`{exe_name}` not found inside `{asset.name}` — check {asset.release_page}",
-                )
+    upstream_err: str | None = None
+    try:
+        asset = fetch_latest_github_asset(repo, asset_patterns, exclude_patterns=exclude_patterns)
+        if asset is None:
+            upstream_err = "no matching Windows release asset found"
         else:
-            return ToolStepResult(
-                tool_id,
-                "manual",
-                f"Unsupported archive format `{asset.name}` — download manually from {asset.release_page}",
-            )
-    return ToolStepResult(tool_id, "installed", f"Installed `{dest_file}`")
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                dl = _download_file(asset.url, tmp_path / asset.name, asset.name)
+                if dl.suffix.lower() == ".exe":
+                    dest_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(dl, dest_file)
+                    return ToolStepResult(tool_id, "installed", f"Installed `{dest_file}`")
+                if dl.suffix.lower() == ".zip":
+                    ext_dir = tmp_path / "ext"
+                    ext_dir.mkdir()
+                    _safe_extract_zip(dl, ext_dir)
+                    if _copy_single_binary_from_tree(ext_dir, (exe_name,), dest_file):
+                        return ToolStepResult(tool_id, "installed", f"Installed `{dest_file}`")
+                    upstream_err = f"`{exe_name}` not found inside `{asset.name}`"
+                else:
+                    upstream_err = f"unsupported archive format `{asset.name}`"
+    except Exception as exc:
+        upstream_err = _format_upstream_exc(exc)
 
-
-def _install_wiiu(project_root: Path, platform_key: str, arch: str, force: bool, dry_run: bool) -> list[ToolStepResult]:
-    _ = arch
-    z_res = _install_simple_github_win_tool(
-        tool_id="wiiu/zarchive",
-        repo="Exzap/ZArchive",
-        exe_name="zarchive.exe",
-        dest_file=project_root / "tools" / "wiiu" / "zarchive.exe",
-        asset_patterns=(r"zarchive.*win.*\.zip$", r"zarchive.*\.exe$", r"\.zip$"),
+    mir = _install_tool_from_mirror(
+        tool_id=tool_id,
+        manifest_tool_key=manifest_tool_key,
+        project_root=project_root,
         platform_key=platform_key,
-        force=force,
+        arch=arch,
         dry_run=dry_run,
+        fallback_reason=upstream_err or "upstream failed",
     )
-    c_res = _install_simple_github_win_tool(
-        tool_id="wiiu/cdecrypt",
-        repo="VitaSmith/cdecrypt",
-        exe_name="cdecrypt.exe",
-        dest_file=project_root / "tools" / "wiiu" / "cdecrypt.exe",
-        asset_patterns=(r"cdecrypt.*win.*\.zip$", r"cdecrypt.*\.exe$", r"\.zip$"),
+    if mir is not None:
+        return mir
+
+    return ToolStepResult(
+        tool_id,
+        "manual",
+        f"Download `{exe_name}` manually from https://github.com/{repo}/releases -> {dest_file.parent} ({upstream_err})",
+    )
+
+
+def _install_wiiu(
+    project_root: Path,
+    platform_key: str,
+    arch: str,
+    force: bool,
+    dry_run: bool,
+    *,
+    prefer_mirror: bool = False,
+) -> list[ToolStepResult]:
+    wiiu_dir = project_root / "tools" / "wiiu"
+    z_res = _install_simple_cli_tool(
+        tool_id="wiiu/zarchive",
+        manifest_tool_key="zarchive",
+        repo="Exzap/ZArchive",
+        bin_stem="zarchive",
+        dest_dir=wiiu_dir,
+        asset_patterns=(r"zarchive.*win.*\.zip$", r"zarchive.*\.exe$", r"\.zip$"),
+        exclude_patterns=(r"linux", r"mac", r"source"),
+        project_root=project_root,
         platform_key=platform_key,
+        arch=arch,
         force=force,
         dry_run=dry_run,
+        prefer_mirror=prefer_mirror,
+    )
+    c_res = _install_simple_cli_tool(
+        tool_id="wiiu/cdecrypt",
+        manifest_tool_key="cdecrypt",
+        repo="VitaSmith/cdecrypt",
+        bin_stem="cdecrypt",
+        dest_dir=wiiu_dir,
+        asset_patterns=(r"cdecrypt.*win.*\.zip$", r"cdecrypt.*\.exe$", r"\.zip$"),
+        exclude_patterns=(r"linux", r"mac", r"source"),
+        project_root=project_root,
+        platform_key=platform_key,
+        arch=arch,
+        force=force,
+        dry_run=dry_run,
+        prefer_mirror=prefer_mirror,
     )
     return [z_res, c_res]
 
 
-def _install_psvita(project_root: Path, platform_key: str, arch: str, force: bool, dry_run: bool) -> ToolStepResult:
-    _ = arch
-    return _install_simple_github_win_tool(
+def _install_psvita(
+    project_root: Path,
+    platform_key: str,
+    arch: str,
+    force: bool,
+    dry_run: bool,
+    *,
+    prefer_mirror: bool = False,
+) -> ToolStepResult:
+    return _install_simple_cli_tool(
         tool_id="psvita/pkg2zip",
+        manifest_tool_key="pkg2zip",
         repo="lusid1/pkg2zip",
-        exe_name="pkg2zip.exe",
-        dest_file=project_root / "tools" / "psvita" / "pkg2zip.exe",
+        bin_stem="pkg2zip",
+        dest_dir=project_root / "tools" / "psvita",
         asset_patterns=(
             r"pkg2zip.*win64.*\.zip$",
             r"pkg2zip.*x64.*\.zip$",
@@ -792,116 +1225,194 @@ def _install_psvita(project_root: Path, platform_key: str, arch: str, force: boo
             r"pkg2zip.*\.zip$",
         ),
         exclude_patterns=(r"linux", r"mac", r"darwin", r"arm", r"source"),
+        project_root=project_root,
         platform_key=platform_key,
+        arch=arch,
         force=force,
         dry_run=dry_run,
+        prefer_mirror=prefer_mirror,
     )
 
 
-def _install_xdelta(project_root: Path, platform_key: str, arch: str, force: bool, dry_run: bool) -> ToolStepResult:
-    if platform_key != "windows":
-        existing = (project_root / "tools" / "xdelta3" / "xdelta3") if (project_root / "tools" / "xdelta3" / "xdelta3").is_file() else (
-            Path(w) if (w := shutil.which("xdelta3")) else None
-        )
-        if existing is not None and not force:
-            return ToolStepResult("xdelta", "skipped", f"Already installed: {existing}")
-        pkg_info = _detect_linux_pkg_manager()
-        pkg_name = "xdelta" if (pkg_info and pkg_info[0] == "dnf") else "xdelta3"
-        return ToolStepResult("xdelta", "manual", f"On Linux, install `{pkg_name}` via your package manager")
+def _install_xdelta(
+    project_root: Path,
+    platform_key: str,
+    arch: str,
+    force: bool,
+    dry_run: bool,
+    *,
+    prefer_mirror: bool = False,
+) -> ToolStepResult:
+    pkg_info = _detect_linux_pkg_manager()
+    pkg_name = "xdelta" if (pkg_info and pkg_info[0] == "dnf") else "xdelta3"
+    linux_hint = f"On Linux, install `{pkg_name}` via your package manager"
 
     if arch == "arm64":
-        patterns = (r"xdelta3.*win.*arm64.*\.zip$", r"xdelta3.*win.*x86_64.*\.zip$", r"xdelta3.*win.*\.exe$")
+        patterns = (r"xdelta3.*win.*arm64.*\.zip$", r"xdelta3.*x86_64.*\.zip$", r"xdelta3.*win.*\.exe$")
     else:
-        patterns = (r"xdelta3.*win.*x86_64.*\.zip$", r"xdelta3.*win.*64.*\.zip$", r"xdelta3.*win.*\.zip$", r"xdelta3.*64.*\.exe$")
+        patterns = (r"xdelta3.*x86_64.*\.zip$", r"xdelta3.*win.*64.*\.zip$", r"xdelta3.*win.*\.zip$", r"xdelta3.*64.*\.exe$")
 
-    return _install_simple_github_win_tool(
+    return _install_simple_cli_tool(
         tool_id="xdelta",
-        repo="jmacd/xdelta",
-        exe_name="xdelta3.exe",
-        dest_file=project_root / "tools" / "xdelta3" / "xdelta3.exe",
+        manifest_tool_key="xdelta3",
+        repo="jmacd/xdelta-gpl",
+        bin_stem="xdelta3",
+        dest_dir=project_root / "tools" / "xdelta3",
         asset_patterns=patterns,
-        exclude_patterns=(r"linux", r"mac", r"darwin", r"source"),
+        exclude_patterns=(r"linux", r"mac", r"darwin", r"i686", r"source"),
+        project_root=project_root,
         platform_key=platform_key,
+        arch=arch,
         force=force,
         dry_run=dry_run,
+        prefer_mirror=prefer_mirror,
+        linux_manual_hint=linux_hint,
     )
 
 
-def _install_switch(project_root: Path, platform_key: str, arch: str, force: bool, dry_run: bool) -> ToolStepResult:
-    _ = arch
+def _install_switch(
+    project_root: Path,
+    platform_key: str,
+    arch: str,
+    force: bool,
+    dry_run: bool,
+    *,
+    prefer_mirror: bool = False,
+) -> ToolStepResult:
+    keys_note = " (drop your `prod.keys` or `keys.txt` in `tools/nscb/ztools/` or `~/.switch/prod.keys`)"
+    dest_dir = project_root / "tools" / "nscb"
+
     if platform_key == "windows":
-        dest_dir = project_root / "tools" / "nscb"
         dest_exe = dest_dir / "ztools" / "squirrel.exe"
         if dest_exe.is_file() and not force:
             return ToolStepResult("switch", "skipped", f"Already installed: {dest_exe}")
+
+        if prefer_mirror:
+            mir = _install_tool_from_mirror(
+                tool_id="switch",
+                manifest_tool_key="squirrel",
+                project_root=project_root,
+                platform_key=platform_key,
+                arch=arch,
+                dry_run=dry_run,
+                post_note=keys_note,
+            )
+            if mir is not None:
+                return mir
+
         if dry_run:
             return ToolStepResult(
                 "switch",
                 "dry-run",
                 f"Would fetch latest NSC_Builder Windows archive from julesontheroad/NSC_BUILDER -> {dest_dir}",
             )
-        asset = fetch_latest_github_asset(
-            "julesontheroad/NSC_BUILDER",
-            (r"NSCB.*x64.*\.zip$", r"NSCB.*\.zip$", r"NSCB.*x64.*\.7z$", r"NSCB.*\.7z$"),
-        )
-        if asset is None:
-            return ToolStepResult(
-                "switch",
-                "manual",
-                "Download NSC_Builder manually from https://github.com/julesontheroad/NSC_BUILDER/releases -> tools/nscb/",
+
+        upstream_err: str | None = None
+        try:
+            asset = fetch_latest_github_asset(
+                "julesontheroad/NSC_BUILDER",
+                (r"NSCB.*x64.*\.zip$", r"NSCB.*\.zip$", r"NSCB.*x64.*\.7z$", r"NSCB.*\.7z$"),
             )
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            arc = _download_file(asset.url, tmp_path / asset.name, asset.name)
-            ext_dir = tmp_path / "ext"
-            ext_dir.mkdir()
-            if arc.suffix.lower() == ".zip":
-                _safe_extract_zip(arc, ext_dir)
+            if asset is None:
+                upstream_err = "no matching NSC_Builder archive found"
             else:
-                seven_zip = _find_installed_7z(project_root, platform_key)
-                if seven_zip is None:
-                    return ToolStepResult(
-                        "switch",
-                        "manual",
-                        f"Requires 7-Zip to extract `{asset.name}` — download from {asset.release_page}",
-                    )
-                proc = subprocess.run(
-                    [str(seven_zip), "x", "-y", f"-o{ext_dir}", str(arc)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if proc.returncode != 0:
-                    return ToolStepResult("switch", "failed", f"7z failed extracting `{asset.name}`")
-            _copy_tree_contents(ext_dir, dest_dir)
-        if not dest_exe.is_file():
-            return ToolStepResult(
-                "switch",
-                "manual",
-                f"Extracted `{asset.name}` into `{dest_dir}`, but `ztools/squirrel.exe` was not found at expected path",
-            )
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    arc = _download_file(asset.url, tmp_path / asset.name, asset.name)
+                    ext_dir = tmp_path / "ext"
+                    ext_dir.mkdir()
+                    if arc.suffix.lower() == ".zip":
+                        _safe_extract_zip(arc, ext_dir)
+                    else:
+                        seven_zip = _find_installed_7z(project_root, platform_key)
+                        if seven_zip is None:
+                            upstream_err = f"requires 7-Zip to extract `{asset.name}`"
+                        else:
+                            proc = subprocess.run(
+                                [str(seven_zip), "x", "-y", f"-o{ext_dir}", str(arc)],
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                            )
+                            if proc.returncode != 0:
+                                upstream_err = f"7z failed extracting `{asset.name}`"
+                    if upstream_err is None:
+                        _copy_tree_contents(ext_dir, dest_dir)
+                if upstream_err is None:
+                    if dest_exe.is_file():
+                        return ToolStepResult("switch", "installed", f"Installed `{dest_exe}`{keys_note}")
+                    upstream_err = f"extracted `{asset.name}`, but `ztools/squirrel.exe` was not found"
+        except Exception as exc:
+            upstream_err = _format_upstream_exc(exc)
+
+        mir = _install_tool_from_mirror(
+            tool_id="switch",
+            manifest_tool_key="squirrel",
+            project_root=project_root,
+            platform_key=platform_key,
+            arch=arch,
+            dry_run=dry_run,
+            post_note=keys_note,
+            fallback_reason=upstream_err or "upstream failed",
+        )
+        if mir is not None:
+            return mir
         return ToolStepResult(
             "switch",
-            "installed",
-            f"Installed `{dest_exe}` (drop your `prod.keys` or `keys.txt` in `tools/nscb/ztools/` or `~/.switch/prod.keys`)",
+            "manual",
+            f"Download NSC_Builder manually from https://github.com/julesontheroad/NSC_BUILDER/releases -> tools/nscb/ ({upstream_err})",
         )
 
-    # Linux: install `nsz` inside `.venv` for `.nsz`/`.xcz` decompression
+    # Linux: prefer standalone prebuilt `tools/nscb/ztools/squirrel` (full `.xci` merging + `.nsz`
+    # decompression with zero host Python / compiler dependencies) from `volundr-tools` mirror.
+    squirrel_candidates = (
+        dest_dir / "ztools" / "squirrel",
+        dest_dir / "ztools" / "squirrel.py",
+        dest_dir / "py" / "ztools" / "squirrel.py",
+    )
+    existing_sq = next((c for c in squirrel_candidates if c.is_file()), None) or (
+        Path(w) if (w := shutil.which("squirrel")) else None
+    )
+    if existing_sq is not None and not force:
+        return ToolStepResult("switch", "skipped", f"Already installed: {existing_sq}")
+
+    mir = _install_tool_from_mirror(
+        tool_id="switch",
+        manifest_tool_key="squirrel",
+        project_root=project_root,
+        platform_key=platform_key,
+        arch=arch,
+        dry_run=dry_run,
+        post_note=keys_note,
+    )
+    if mir is not None:
+        return mir
+
+    # Fallback when mirror is unreachable or arch has no prebuilt `squirrel`: check/install `nsz`
     venv_py = _venv_python_path(project_root, platform_key)
     nsz_bin = venv_py.parent / "nsz"
-    if (nsz_bin.is_file() or shutil.which("nsz")) and not force:
-        return ToolStepResult("switch", "skipped", f"Already installed: {nsz_bin if nsz_bin.is_file() else shutil.which('nsz')}")
+    existing_nsz = nsz_bin if nsz_bin.is_file() else (Path(w) if (w := shutil.which("nsz")) else None)
+    if existing_nsz is not None and not force:
+        return ToolStepResult(
+            "switch",
+            "skipped",
+            f"Already installed (nsz only — no .xci merge): {existing_nsz}",
+        )
     if dry_run:
-        return ToolStepResult("switch", "dry-run", "Would install `nsz` via pip inside `.venv`")
+        return ToolStepResult(
+            "switch",
+            "dry-run",
+            f"Would fetch standalone Linux `squirrel` from volundr-tools mirror -> {dest_dir / 'ztools' / 'squirrel'}",
+        )
     if not venv_py.is_file():
-        return ToolStepResult("switch", "manual", "Create `.venv` first, then run `./.venv/bin/pip install nsz`")
+        return ToolStepResult("switch", "manual", "Create `.venv` first, or check internet access to volundr-tools mirror")
     proc = subprocess.run([str(venv_py), "-m", "pip", "install", "nsz"], check=False)
     if proc.returncode != 0:
-        return ToolStepResult("switch", "failed", "Failed installing `nsz` via pip")
+        return ToolStepResult("switch", "failed", "Mirror unavailable and `pip install nsz` failed")
     return ToolStepResult(
         "switch",
         "installed",
-        "Installed `nsz` in `.venv` (for full multi-file `.xci` merging on Linux, see DOCUMENTATION.md / Dockerfile)",
+        "Installed `nsz` in `.venv` (for full multi-file `.xci` merging on Linux, connect to volundr-tools mirror or see docs/tools-and-keys.md)",
     )
 
 
@@ -913,12 +1424,13 @@ def install_selected_tools(
     arch: str,
     force: bool = False,
     dry_run: bool = False,
+    prefer_mirror: bool = False,
 ) -> list[ToolStepResult]:
     """Install the requested tool IDs in dependency order (7z always first)."""
     ordered = [tid for tid in ALL_TOOL_IDS if tid in selected_tools]
     results: list[ToolStepResult] = []
 
-    handlers: dict[str, Callable[[Path, str, str, bool, bool], ToolStepResult | list[ToolStepResult]]] = {
+    handlers: dict[str, Callable[..., ToolStepResult | list[ToolStepResult]]] = {
         "7z": _install_7z,
         "chdman": _install_chdman,
         "psxpackager": _install_psxpackager,
@@ -932,11 +1444,18 @@ def install_selected_tools(
     for tid in ordered:
         print(f"\n  [{tid}] Checking / installing...")
         try:
-            outcome = handlers[tid](project_root, platform_key, arch, force, dry_run)
+            outcome = handlers[tid](
+                project_root,
+                platform_key,
+                arch,
+                force,
+                dry_run,
+                prefer_mirror=prefer_mirror,
+            )
         except urllib.error.HTTPError as exc:
             err_url = str(getattr(exc, "url", "") or getattr(exc, "filename", "") or "").lower()
             if exc.code in (403, 429) and "github.com" in err_url:
-                note = "GitHub API rate limit hit (HTTP 403) — try again later or download from README.md"
+                note = "GitHub API rate limit hit (HTTP 403) — try again with `--prefer-mirror` or download from README.md"
             else:
                 note = f"HTTP error {exc.code}: {exc.reason}"
             outcome = ToolStepResult(tid, "failed", note)
@@ -1021,6 +1540,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Re-download selected tools even if already present (never overwrites config.toml)",
     )
+    parser.add_argument(
+        "--prefer-mirror",
+        action="store_true",
+        help="Download SHA-256 verified tool archives from the volundr-tools mirror first (avoids GitHub API rate limits)",
+    )
     return parser
 
 
@@ -1099,6 +1623,7 @@ def main(argv: list[str] | None = None) -> int:
                 arch=arch,
                 force=args.force,
                 dry_run=args.dry_run,
+                prefer_mirror=args.prefer_mirror,
             )
         else:
             print("  [SKIP] External tool downloads skipped.")

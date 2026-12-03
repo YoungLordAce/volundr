@@ -581,10 +581,12 @@ class VolundrMainWindow(QMainWindow):
         btn_open_cfg.clicked.connect(self._open_config_file)
         maint_row.addWidget(btn_open_cfg)
 
-        if sys.platform == "win32":
+        if sys.platform == "win32" or sys.platform.startswith("linux"):
             self._btn_create_shortcut = QPushButton("Create Desktop Shortcut")
             self._btn_create_shortcut.setToolTip(
                 "Create branded Völundr shortcuts on your Desktop and Start Menu using docs/assets/volundr.ico"
+                if sys.platform == "win32"
+                else "Create branded Völundr Application Menu and Desktop (.desktop) launchers using docs/assets/logo.svg"
             )
             self._btn_create_shortcut.clicked.connect(self._create_desktop_shortcuts)
             maint_row.addWidget(self._btn_create_shortcut)
@@ -1185,9 +1187,24 @@ class VolundrMainWindow(QMainWindow):
             self._chk_auto_watch.setChecked(
                 self._read_bool_setting(self._ui_settings, "ui/auto_watch_on_launch", False)
             )
-            self._chk_min_to_tray.setChecked(
-                self._read_bool_setting(self._ui_settings, "ui/minimize_to_tray", True)
-            )
+            if self._tray is not None:
+                self._chk_min_to_tray.setText("Hide to system tray when closing the window")
+                self._chk_min_to_tray.setToolTip("")
+                self._chk_min_to_tray.setEnabled(True)
+                self._chk_min_to_tray.setChecked(
+                    self._read_bool_setting(self._ui_settings, "ui/minimize_to_tray", True)
+                )
+            else:
+                self._chk_min_to_tray.setText(
+                    "Hide to system tray when closing the window (unavailable on this desktop — closing exits cleanly)"
+                )
+                self._chk_min_to_tray.setToolTip(
+                    "No system tray was detected on this desktop environment "
+                    "(for example, GNOME without an AppIndicator extension). "
+                    "Closing the window will exit Völundr cleanly."
+                )
+                self._chk_min_to_tray.setChecked(False)
+                self._chk_min_to_tray.setEnabled(False)
             self._chk_notifications.setChecked(
                 self._read_bool_setting(self._ui_settings, "ui/notifications", True)
             )
@@ -1202,7 +1219,8 @@ class VolundrMainWindow(QMainWindow):
 
     def _save_ui_preferences(self) -> None:
         self._ui_settings.setValue("ui/auto_watch_on_launch", self._chk_auto_watch.isChecked())
-        self._ui_settings.setValue("ui/minimize_to_tray", self._chk_min_to_tray.isChecked())
+        if self._tray is not None and self._chk_min_to_tray.isEnabled():
+            self._ui_settings.setValue("ui/minimize_to_tray", self._chk_min_to_tray.isChecked())
         self._ui_settings.setValue("ui/notifications", self._chk_notifications.isChecked())
         self._ui_settings.setValue(
             "ui/check_updates_on_start", self._chk_auto_update_check.isChecked()
@@ -1393,11 +1411,12 @@ class VolundrMainWindow(QMainWindow):
                 self.config.paths.project_root,
                 desktop=True,
                 start_menu=True,
-                local_folder=True,
+                local_folder=(sys.platform == "win32"),
             )
             self._lbl_settings_status.setText(f"Created {len(created)} Völundr shortcut(s) ✓")
             self._lbl_settings_status.setStyleSheet("color: #4ade80;")
-            self._append_log("✔ Created branded Windows shortcuts: " + ", ".join(str(p) for p in created))
+            if created:
+                self._append_log("✔ Created branded desktop shortcut(s): " + ", ".join(str(p) for p in created))
         except Exception as exc:
             QMessageBox.warning(self, "Shortcut Creation Failed", str(exc))
 
@@ -1560,6 +1579,8 @@ def run_gui_app(
         app = QApplication(sys.argv[:1])
     app.setApplicationName("Völundr")
     app.setApplicationVersion(__version__)
+    if sys.platform.startswith("linux"):
+        app.setDesktopFileName("volundr")
     app.setWindowIcon(build_app_icon(watching=None))
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(DARK_STYLESHEET)

@@ -48,6 +48,7 @@ from src.identifier import (
     _sanitize_wiiu_title,
     extract_folder_disc_number,
     find_cue_sidecar_companions,
+    find_structured_game_roots,
     find_wbfs_split_companions,
     identify_directory,
     identify_single_file,
@@ -1351,15 +1352,17 @@ def _unpack_nested_archives_in_staging(
     preserved_paths: set[Path] = set()
 
     for _depth in range(max_depth):
+        structured_roots = find_structured_game_roots(root_dir)
         nested_arcs = sorted(
             (
-                p.resolve()
+                rp
                 for p in root_dir.rglob("*")
                 if p.is_file()
                 and is_archive(p)
                 and not is_secondary_multipart_volume(p)
                 and not is_ignored_metadata_file(p)
-                and p.resolve() not in preserved_paths
+                and (rp := p.resolve()) not in preserved_paths
+                and not any(rp.is_relative_to(r) for r in structured_roots)
             ),
             key=lambda p: (len(p.parts), str(p).lower()),
         )
@@ -2329,12 +2332,14 @@ def _ingest_directory_source(
         src,
         staging_root=src,
     )
+    structured_roots = find_structured_game_roots(src)
     nested_archives = sorted(
         p for p in src.rglob("*")
         if p.is_file()
         and is_archive(p)
         and not is_secondary_multipart_volume(p)
         and not is_ignored_metadata_file(p)
+        and not any(p.resolve().is_relative_to(r) for r in structured_roots)
     )
     isolate_errors = (len(loose_items) + len(nested_archives)) > 1
 
