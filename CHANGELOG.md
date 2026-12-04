@@ -3,7 +3,7 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
-## [Unreleased]
+## [0.7.2] - 2026-12-04
 
 ### Fixed
 - **Switch Empty 62 KB `UNKNOWN.xci` Root Cause & Data-Safety Guards (`volundr-tools`, `src/converter.py`, `src/runner.py`):**
