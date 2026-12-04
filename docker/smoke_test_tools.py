@@ -24,7 +24,7 @@ sys.path.insert(0, "/app")
 import main as volundr_main
 from src.config_loader import load_config
 from src.converter import _merge_switch_bundle, ensure_squirrel_keys_txt
-from src.models import IdentificationResult
+from src.models import DetectionMethod, IdentificationResult
 
 
 def _run(cmd: list[str], *, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -230,10 +230,11 @@ def main() -> int:
         assert "PSXPackager" in psx_out or "Usage" in psx_out or psx_proc.returncode in (0, 1), psx_out
         print("[OK] 3/10 psxpackager (.NET 10 + libicu runtime execution)")
 
-        # 4. dolphin-tool: ldd check + convert synthetic GameCube ISO -> RVZ (zstd)
+        # 4. dolphin-tool: optional ldd check + convert synthetic GameCube ISO -> RVZ (zstd)
         dolphin = str(cfg.binaries.dolphin_tool)
-        ldd_out = _run(["ldd", dolphin])
-        assert "not found" not in ldd_out.stdout, ldd_out.stdout
+        if shutil.which("ldd"):
+            ldd_out = _run(["ldd", dolphin])
+            assert "not found" not in ldd_out.stdout, ldd_out.stdout
         gc_iso = work / "gc_test.iso"
         gc_hdr = bytearray(2 * 1024 * 1024)
         gc_hdr[0x00:0x06] = b"GALE01"
@@ -270,11 +271,12 @@ def main() -> int:
             _build_synthetic_switch_nsp(nsp_path, keys_map, title_id_hex=test_tid)
             in_sz = nsp_path.stat().st_size
             item = IdentificationResult(
-                source_path=nsp_path,
-                primary_file=nsp_path,
                 system_id="switch",
-                is_multifile_switch=True,
+                method=DetectionMethod.BINARY_MAGIC,
+                confidence="high",
                 reason="smoke-test",
+                primary_file=nsp_path,
+                is_multifile_switch=True,
             )
             sw_job = work / "switch_job"
             sw_job.mkdir()
