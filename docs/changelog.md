@@ -12,6 +12,9 @@ Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATC
   - Added `VOLUNDR_CONFIG` default config path support in `main.py` and full `VOLUNDR_*` environment variable override support across `[general]`, `[paths]`, and `[conversion]` in `src/config_loader.py` (with active override reporting in `volundr doctor`).
   - Added `.github/workflows/docker.yml` to automatically build, smoke-test all 9 tools, and publish images to **Docker Hub** (`revenance/volundr`) and **GHCR** (`ghcr.io/younglordace/volundr`) on release tags (`v*.*.*`) and manual dispatch.
   - Added `docker/docker-compose.example.yml`, a Docker Quick Start in `README.md`, and an **Interactive Compose Builder** in `docs/docker-nas.md` generating tailored `docker-compose.yml`, `docker run`, and Unraid container mappings.
+- **Native Browser Web UI on Port `8080` (`src/web/`, `requirements-web.txt`, `main.py`, `Dockerfile`, `docker/entrypoint.sh`):**
+  - Added an isolated, zero-build-step FastAPI + SSE **Web UI** (`python main.py web`, enabled by default in Docker on port `8080` with `VOLUNDR_WEB_ENABLED=false` opt-out for pure headless CLI mode) mirroring all 5 Desktop GUI tabs: **Forge & Activity** (live status pill, Auto Forge / Pause / Forge Now, browser drag-and-drop ROM uploads, Recent Activity, and live color-coded SSE event log), **ROM Patcher** (with sandboxed `/library` browser modal), **Mod Sync**, **Tools & Keys** (with browser drag-and-drop key/`.tsv`/`.zip` uploader into `/config/tools/`), and **Settings** (showing `[ENV: VOLUNDR_*]` lock badges on env-overridden fields).
+  - Added optional HTTP Basic Auth (`VOLUNDR_WEB_USER` + `VOLUNDR_WEB_PASS`), Docker `HEALTHCHECK` against `/api/health`, and Web UI options in the Interactive Compose Builder.
 
 ## [0.6.0] - 2026-12-04
 

@@ -64,7 +64,7 @@ chmod +x start_volundr.sh
 
 ### Docker / NAS (Unraid, Synology, TrueNAS, Portainer)
 
-Pre-built images with **all 9 external CLI tools** already bundled and SHA-256 verified are published to **Docker Hub** (`revenance/volundr:latest`) and **GHCR** (`ghcr.io/younglordace/volundr:latest`) — no Git clone or local build required.
+Pre-built images with **all 9 external CLI tools** and a **built-in Web UI on port `8080`** are published to **Docker Hub** (`revenance/volundr:latest`) and **GHCR** (`ghcr.io/younglordace/volundr:latest`) — no Git clone or local build required. *(Prefer headless CLI-only mode? Set `VOLUNDR_WEB_ENABLED=false`.)*
 
 Save as `docker-compose.yml` (or copy [`docker/docker-compose.example.yml`](docker/docker-compose.example.yml)) and replace the host paths on the left side of each `:`:
 
@@ -74,6 +74,8 @@ services:
     image: revenance/volundr:latest
     container_name: volundr
     restart: unless-stopped
+    ports:
+      - "8080:8080"      # Web UI — open http://<server-ip>:8080
     environment:
       - PUID=1000        # Unraid: 99 | Linux: run `id`
       - PGID=1000        # Unraid: 100
@@ -130,6 +132,7 @@ python setup_volundr.py          # Interactive setup (add --dry-run to preview)
 | Command | What It Does |
 | :--- | :--- |
 | `python main.py gui [--minimized]` | Launch the Desktop GUI (`--autowatch` / `--no-autowatch` overrides startup mode) |
+| `python main.py web [--port 8080]` | Launch the browser Web UI (`requires requirements-web.txt`; supports `--autowatch` / `--no-autowatch`) |
 | `python main.py watch` | Continuously monitor `./drop` and ingest dropped ROMs automatically |
 | `python main.py scan [--dry-run]` | One-shot pass over everything currently in `./drop` |
 | `python main.py patch <rom> <patch> [--output <dir>]` | Apply a ROM patch (`.ips`/`.bps`/`.ups`/`.ppf`/`.xdelta`) and forge to library (or save to folder) |

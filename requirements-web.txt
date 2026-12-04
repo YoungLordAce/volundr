@@ -1,0 +1,5 @@
+# Optional Web UI dependencies (used by `python main.py web` and Docker container).
+# Kept isolated from `requirements.txt` and `requirements-gui.txt` so pure CLI installs stay lean.
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+python-multipart>=0.0.12

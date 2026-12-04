@@ -11,6 +11,7 @@ on:
       - "docker/**"
       - "config.docker.example.toml"
       - "requirements.txt"
+      - "requirements-web.txt"
       - "main.py"
       - "src/**"
       - ".github/workflows/docker.yml"
@@ -113,6 +114,36 @@ jobs:
           assert "VOLUNDR_* Env Overrides" in rows
           print("All 9 tools, PUID/PGID, /config seeding, and VOLUNDR_* env overrides verified!")
           '
+
+          # Verify Web UI boots cleanly on port 8080 and serves /api/health + /
+          CID="$(docker run -d --rm \
+            -p 18080:8080 \
+            -e PUID=99 \
+            -e PGID=100 \
+            -v "$TMP_DIR/config:/config" \
+            -v "$TMP_DIR/drop:/drop" \
+            -v "$TMP_DIR/library:/library" \
+            -v "$TMP_DIR/processed:/processed" \
+            -v "$TMP_DIR/quarantine:/quarantine" \
+            volundr:smoke)"
+          trap 'docker stop "$CID" >/dev/null 2>&1 || true; rm -rf "$TMP_DIR"' EXIT
+          READY="false"
+          for _i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18080/api/health | grep -q '"ok":true'; then
+              READY="true"
+              break
+            fi
+            sleep 1
+          done
+          if [ "$READY" != "true" ]; then
+            docker logs "$CID" || true
+            echo "ERROR: Web UI failed to become healthy on port 8080" >&2
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:18080/ | grep -q "Völundr"
+          echo "Web UI healthcheck & HTML shell verified!"
+          docker stop "$CID" >/dev/null 2>&1 || true
+          trap - EXIT
           rm -rf "$TMP_DIR"
 
       - name: Determine whether to publish
@@ -200,10 +231,11 @@ jobs:
 
       - name: Sync Docker Hub repository description
         if: steps.publish_gate.outputs.should_push == 'true' && steps.publish_gate.outputs.has_dockerhub == 'true'
+        continue-on-error: true
         uses: peter-evans/dockerhub-description@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.DOCKERHUB_REPO_NAME }}
-          short-description: "Automatic ROM Forge — binary-first ROM ingestion, compression, and Syncthing-safe NAS routing across 49 consoles."
+          short-description: "Automatic ROM Forge — drop raw ROM archives in, forge emulator-ready games automatically."
           readme-filepath: ./docker/DOCKERHUB.md

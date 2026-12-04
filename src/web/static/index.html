@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Völundr — Automatic ROM Forge</title>
+  <link rel="icon" type="image/svg+xml" href="/static/logo.svg">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="header-bar">
+    <div class="header-brand">
+      <img src="/static/logo.svg" alt="Völundr" class="brand-logo">
+      <div>
+        <div class="brand-row">
+          <h1 class="app-title">Völundr</h1>
+          <span id="app-version" class="app-version">v…</span>
+        </div>
+        <div class="app-subtitle">Automatic ROM Forge</div>
+      </div>
+    </div>
+
+    <div class="header-controls">
+      <div id="status-pill" class="status-pill status-paused">
+        <span class="status-dot"></span>
+        <span id="status-text">Connecting…</span>
+      </div>
+      <button id="btn-header-toggle" class="btn btn-primary" type="button">Auto Forge</button>
+    </div>
+  </header>
+
+  <nav class="tab-bar" role="tablist">
+    <button class="tab-btn active" data-tab="forge" role="tab">Forge &amp; Activity</button>
+    <button class="tab-btn" data-tab="patcher" role="tab">ROM Patcher</button>
+    <button class="tab-btn" data-tab="mods" role="tab">Mod Sync</button>
+    <button class="tab-btn" data-tab="doctor" role="tab">Tools &amp; Keys</button>
+    <button class="tab-btn" data-tab="settings" role="tab">Settings</button>
+  </nav>
+
+  <main class="container">
+    <!-- ==================== TAB 1: FORGE & ACTIVITY ==================== -->
+    <section id="tab-forge" class="tab-panel active">
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <button id="btn-watch-toggle" class="btn btn-primary" type="button">Start Auto Forge</button>
+          <button id="btn-forge-now" class="btn" type="button">Forge Now</button>
+          <button id="btn-dry-scan" class="btn" type="button">Dry-Run Scan</button>
+        </div>
+        <div id="path-strip" class="info-strip">Drop: <code id="lbl-watch-dir">—</code> &nbsp;|&nbsp; Library: <code id="lbl-lib-dir">—</code></div>
+      </div>
+
+      <div id="rom-dropzone" class="dropzone" tabindex="0">
+        <input id="rom-file-input" type="file" multiple hidden>
+        <div class="dropzone-title">Drop ROMs, Archives, Multi-Disc Sets, or Console Keys Here</div>
+        <div class="dropzone-sub">or <span class="link-like">click to browse files</span> — streams atomically into your drop folder</div>
+        <div id="upload-progress-wrap" class="progress-wrap hidden">
+          <div id="upload-progress-bar" class="progress-bar"></div>
+          <span id="upload-progress-text" class="progress-text">0%</span>
+        </div>
+      </div>
+
+      <div class="split-grid">
+        <div class="card">
+          <div class="card-header">
+            <h2>Recent Activity</h2>
+            <span id="active-job-label" class="muted"></span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th style="width:76px">Time</th>
+                  <th>Source</th>
+                  <th style="width:128px">Status</th>
+                  <th>Details</th>
+                </tr>
+              </thead>
+              <tbody id="activity-tbody">
+                <tr><td colspan="4" class="empty-cell">No activity yet — drop a ROM or click Forge Now.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Live Event Log</h2>
+            <div class="btn-row">
+              <button id="btn-copy-log" class="btn btn-sm" type="button">Copy Log</button>
+              <button id="btn-clear-log" class="btn btn-sm" type="button">Clear</button>
+            </div>
+          </div>
+          <div id="live-log" class="console-log"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: ROM PATCHER ==================== -->
+    <section id="tab-patcher" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2>ROM Patcher</h2>
+          <span class="muted">IPS / IPS32 / BPS / UPS / PPF / xdelta3 — non-destructive, forges directly into your library</span>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="field-box">
+            <label class="field-label">1. Base ROM (Upload or Pick from Library)</label>
+            <div class="btn-row" style="margin-bottom:0.5rem">
+              <button id="btn-pick-lib-rom" class="btn" type="button">Browse Library…</button>
+              <button id="btn-clear-lib-rom" class="btn btn-sm hidden" type="button">Clear Selection</button>
+            </div>
+            <div id="selected-lib-rom" class="selected-pill hidden"></div>
+            <input id="patch-rom-input" type="file" class="file-input">
+            <div class="field-hint">Accepts raw ROMs, archives (.zip/.7z/.rar), or forged library .chd / .rvz files.</div>
+          </div>
+
+          <div class="field-box">
+            <label class="field-label">2. Patch File (.ips / .bps / .ups / .ppf / .xdelta / archive)</label>
+            <input id="patch-file-input" type="file" class="file-input">
+            <div id="patch-inspect-box" class="info-strip hidden" style="margin-top:0.55rem"></div>
+            <div id="patch-entry-wrap" class="hidden" style="margin-top:0.55rem">
+              <label class="field-label" for="patch-inner-entry">Patch Inside Archive</label>
+              <select id="patch-inner-entry" class="input"></select>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-grid-3" style="margin-top:0.9rem">
+          <div class="field">
+            <label for="patch-output-name">Output Name (optional)</label>
+            <input id="patch-output-name" class="input" type="text" placeholder="Leave blank to keep base ROM name">
+          </div>
+          <div class="field checkbox-col">
+            <label class="check-label"><input id="patch-append-tag" type="checkbox"> Append <code>(Patched)</code> to filename</label>
+            <label class="check-label"><input id="patch-ignore-crc" type="checkbox"> Ignore CRC32 checksum mismatch</label>
+          </div>
+          <div class="field" style="justify-content:flex-end">
+            <button id="btn-apply-patch" class="btn btn-primary" type="button">Patch &amp; Forge to Library</button>
+          </div>
+        </div>
+
+        <div id="patch-log" class="console-log" style="margin-top:0.9rem;min-height:140px;max-height:260px"></div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: MOD SYNC ==================== -->
+    <section id="tab-mods" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2>Multi-System Community Mod Sync</h2>
+          <span class="muted">Scans owned Switch &amp; 3DS Title IDs in your library and syncs matching GitHub mod packs</span>
+        </div>
+
+        <div class="form-grid-3">
+          <div class="field">
+            <label for="mod-system">System</label>
+            <select id="mod-system" class="input">
+              <option value="switch">Nintendo Switch</option>
+              <option value="3ds">Nintendo 3DS</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="mod-preset">Curated GitHub Repository</label>
+            <select id="mod-preset" class="input"></select>
+          </div>
+          <div class="field">
+            <label for="mod-custom-repo">Custom Repo Override (optional)</label>
+            <input id="mod-custom-repo" class="input" type="text" placeholder="owner/repo or GitHub URL">
+          </div>
+        </div>
+
+        <div class="form-grid-3" style="margin-top:0.7rem">
+          <div class="field">
+            <label for="mod-layout">Folder Layout</label>
+            <select id="mod-layout" class="input">
+              <option value="readable">Readable (&lt;Game&gt; [&lt;TitleID&gt;]/&lt;Mod&gt;/)</option>
+              <option value="titleid">Direct (&lt;TitleID&gt;/&lt;Mod&gt;/)</option>
+            </select>
+          </div>
+          <div class="field checkbox-col">
+            <label class="check-label"><input id="mod-skip-uw" type="checkbox"> Skip ultrawide-only mods (21:9 / 32:9)</label>
+            <label class="check-label"><input id="mod-force" type="checkbox"> Force re-download Up to Date mods</label>
+          </div>
+          <div class="field btn-row" style="align-items:flex-end;justify-content:flex-end">
+            <button id="btn-mod-scan" class="btn" type="button">Scan Owned Games</button>
+            <button id="btn-mod-sync" class="btn btn-primary" type="button" disabled>Sync Selected</button>
+          </div>
+        </div>
+
+        <div id="mod-summary" class="info-strip hidden" style="margin-top:0.8rem"></div>
+
+        <div class="table-wrap" style="margin-top:0.8rem">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:36px"><input id="mod-select-all" type="checkbox" checked></th>
+                <th>Game</th>
+                <th style="width:165px">Title ID</th>
+                <th style="width:130px">Status</th>
+                <th>Available Mods</th>
+              </tr>
+            </thead>
+            <tbody id="mod-tbody">
+              <tr><td colspan="5" class="empty-cell">Click "Scan Owned Games" to match your library against GitHub mod packs.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: TOOLS & KEYS ==================== -->
+    <section id="tab-doctor" class="tab-panel">
+      <div class="card" style="margin-bottom:1rem">
+        <div class="card-header">
+          <h2>Console Keys &amp; License Databases</h2>
+          <button id="btn-refresh-doctor" class="btn btn-sm" type="button">Refresh Status</button>
+        </div>
+        <div id="key-slots-grid" class="key-grid"></div>
+        <div id="key-dropzone" class="dropzone dropzone-compact" tabindex="0">
+          <input id="key-file-input" type="file" multiple hidden>
+          <div class="dropzone-title">Drop <code>prod.keys</code>, <code>boot9.bin</code>, <code>aes_keys.txt</code>, <code>seeddb.bin</code>, <code>PSV_*.tsv</code>, or a <code>.zip</code> bundle here</div>
+          <div class="dropzone-sub">or <span class="link-like">click to upload keys</span> — saved persistently into <code>/config/tools/</code></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Environment &amp; External CLI Tools (Doctor)</h2>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:120px">Category</th>
+                <th style="width:220px">Check</th>
+                <th style="width:88px">Status</th>
+                <th>Details</th>
+              </tr>
+            </thead>
+            <tbody id="doctor-tbody">
+              <tr><td colspan="4" class="empty-cell">Loading diagnostics…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 5: SETTINGS ==================== -->
+    <section id="tab-settings" class="tab-panel">
+      <div id="env-lock-banner" class="info-strip warn-strip hidden" style="margin-bottom:1rem"></div>
+
+      <div class="card" style="margin-bottom:1rem">
+        <div class="card-header">
+          <h2>Core Paths &amp; Behavior</h2>
+          <button id="btn-save-basic" class="btn btn-primary btn-sm" type="button">Save Core Settings</button>
+        </div>
+        <div class="form-grid-3">
+          <div class="field">
+            <label for="set-watch-dir">Watch / Drop Directory <span class="env-badge" data-env-key="paths.watch_dir"></span></label>
+            <input id="set-watch-dir" class="input" type="text">
+          </div>
+          <div class="field">
+            <label for="set-library-root">Library Root <span class="env-badge" data-env-key="paths.library_root"></span></label>
+            <input id="set-library-root" class="input" type="text">
+          </div>
+          <div class="field">
+            <label for="set-post-action">Post-Process Action <span class="env-badge" data-env-key="general.post_process_action"></span></label>
+            <select id="set-post-action" class="input">
+              <option value="move">move (archive originals to /processed)</option>
+              <option value="delete">delete (remove originals after verified arrival)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Advanced Settings ([general] &amp; [conversion])</h2>
+          <button id="btn-save-adv" class="btn btn-primary btn-sm" type="button">Save Advanced Settings</button>
+        </div>
+
+        <h3 class="section-title">Watcher &amp; Staging</h3>
+        <div class="form-grid-3">
+          <div class="field">
+            <label for="adv-poll-sec">Stability Poll Interval (s) <span class="env-badge" data-env-key="general.stability_poll_seconds"></span></label>
+            <input id="adv-poll-sec" class="input" type="number" step="0.5" min="0.2">
+          </div>
+          <div class="field">
+            <label for="adv-checks">Stability Checks Required <span class="env-badge" data-env-key="general.stability_checks_required"></span></label>
+            <input id="adv-checks" class="input" type="number" min="1" max="20">
+          </div>
+          <div class="field">
+            <label for="adv-min-gb">Min Free Staging Space (GiB) <span class="env-badge" data-env-key="general.min_free_staging_gb"></span></label>
+            <input id="adv-min-gb" class="input" type="number" step="1" min="0">
+          </div>
+        </div>
+        <div class="check-grid">
+          <label class="check-label"><input id="adv-auto-builtin" type="checkbox"> Auto-register all 49 built-in consoles <span class="env-badge" data-env-key="general.auto_register_builtin_systems"></span></label>
+        </div>
+
+        <h3 class="section-title">PlayStation, Optical &amp; Multi-Disc</h3>
+        <div class="check-grid">
+          <label class="check-label"><input id="adv-psx-pbp" type="checkbox"> Merge multi-disc PS1 sets into single .pbp <span class="env-badge" data-env-key="conversion.psx_multidisc_pbp"></span></label>
+          <label class="check-label"><input id="adv-psp-chd" type="checkbox"> Compress PSP .iso/.cso to .chd <span class="env-badge" data-env-key="conversion.psp_to_chd"></span></label>
+          <label class="check-label"><input id="adv-gen-m3u" type="checkbox"> Generate .m3u playlists for non-PS1 multi-disc games <span class="env-badge" data-env-key="conversion.generate_m3u"></span></label>
+        </div>
+        <div class="form-grid-3">
+          <div class="field">
+            <label for="adv-pbp-lvl">PS1 .pbp Compression (0–9) <span class="env-badge" data-env-key="conversion.psx_pbp_compression_level"></span></label>
+            <input id="adv-pbp-lvl" class="input" type="number" min="0" max="9">
+          </div>
+          <div class="field">
+            <label for="adv-multidisc-dir">Multi-Disc Subfolder <span class="env-badge" data-env-key="conversion.multidisc_subdir"></span></label>
+            <input id="adv-multidisc-dir" class="input" type="text">
+          </div>
+        </div>
+
+        <h3 class="section-title">Nintendo Systems (GC / Wii / Switch / 3DS / Wii U)</h3>
+        <div class="form-grid-3">
+          <div class="field">
+            <label for="adv-rvz-comp">GC / Wii .rvz Codec <span class="env-badge" data-env-key="conversion.rvz_compression"></span></label>
+            <select id="adv-rvz-comp" class="input">
+              <option value="zstd">zstd</option>
+              <option value="lzma2">lzma2</option>
+              <option value="lzma">lzma</option>
+              <option value="bzip2">bzip2</option>
+              <option value="none">none</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="adv-rvz-lvl">GC / Wii .rvz Level (1–22) <span class="env-badge" data-env-key="conversion.rvz_compression_level"></span></label>
+            <input id="adv-rvz-lvl" class="input" type="number" min="1" max="22">
+          </div>
+          <div class="field">
+            <label for="adv-switch-fmt">Switch Merge Format <span class="env-badge" data-env-key="conversion.switch_merge_format"></span></label>
+            <select id="adv-switch-fmt" class="input">
+              <option value="xci">xci (recommended)</option>
+              <option value="nsp">nsp</option>
+            </select>
+          </div>
+        </div>
+        <div class="check-grid">
+          <label class="check-label"><input id="adv-decomp-nsz" type="checkbox"> Decompress .nsz / .xcz <span class="env-badge" data-env-key="conversion.decompress_nsz"></span></label>
+          <label class="check-label"><input id="adv-3ds-cci" type="checkbox"> Rename decrypted .3ds to .cci <span class="env-badge" data-env-key="conversion.rename_3ds_to_cci"></span></label>
+          <label class="check-label"><input id="adv-cia-cci" type="checkbox"> Convert 3DS base .cia to .cci <span class="env-badge" data-env-key="conversion.cia_games_to_cci"></span></label>
+          <label class="check-label"><input id="adv-wiiu-wua" type="checkbox"> Pack Wii U Loadiine to .wua <span class="env-badge" data-env-key="conversion.wiiu_to_wua"></span></label>
+        </div>
+        <div class="form-grid-3">
+          <div class="field">
+            <label for="adv-cia-dir">3DS .cia Add-ons Subfolder <span class="env-badge" data-env-key="conversion.cia_subdir"></span></label>
+            <input id="adv-cia-dir" class="input" type="text">
+          </div>
+        </div>
+
+        <h3 class="section-title">PS Vita &amp; Classic Cartridges</h3>
+        <div class="check-grid">
+          <label class="check-label"><input id="adv-vita-zip" type="checkbox"> Repack Vita dumps &amp; .pkg to Vita3K .zip <span class="env-badge" data-env-key="conversion.vita_repack_zip"></span></label>
+          <label class="check-label"><input id="adv-deinterleave-smd" type="checkbox"> Auto-deinterleave Genesis .smd → .md <span class="env-badge" data-env-key="conversion.deinterleave_smd"></span></label>
+          <label class="check-label"><input id="adv-strip-pce" type="checkbox"> Strip 512-byte PC Engine copier headers <span class="env-badge" data-env-key="conversion.strip_pce_header"></span></label>
+        </div>
+        <div class="form-grid-3">
+          <div class="field">
+            <label for="adv-vita-addons">PS Vita Updates/DLC Subfolder <span class="env-badge" data-env-key="conversion.vita_addons_subdir"></span></label>
+            <input id="adv-vita-addons" class="input" type="text">
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Library File Picker Modal (for ROM Patcher) -->
+  <div id="lib-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="card-header">
+        <h2>Select Base ROM from Library</h2>
+        <button id="btn-close-modal" class="btn btn-sm" type="button">Close</button>
+      </div>
+      <div class="toolbar" style="margin-bottom:0.6rem">
+        <button id="btn-lib-up" class="btn btn-sm" type="button" disabled>↑ Up</button>
+        <code id="lib-modal-path" class="muted">/</code>
+      </div>
+      <div id="lib-modal-list" class="lib-list"></div>
+    </div>
+  </div>
+
+  <div id="toast-root" class="toast-root"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,6 +1,6 @@
 # Docker, NAS, Unraid, Syncthing & ROMarr
 
-Völundr ships a ready-to-run Docker image (`linux/amd64`) published automatically to **Docker Hub** (`revenance/volundr:latest`) and **GitHub Container Registry** (`ghcr.io/younglordace/volundr:latest`) — **zero `git clone`, zero compiling, and all 9 external CLI tools pre-installed and SHA-256 verified**.
+Völundr ships a ready-to-run Docker image (`linux/amd64`) published automatically to **Docker Hub** (`revenance/volundr:latest`) and **GitHub Container Registry** (`ghcr.io/younglordace/volundr:latest`) — **zero `git clone`, zero compiling, a built-in Web UI on port `8080`, and all 9 external CLI tools pre-installed and SHA-256 verified**. *(Prefer pure headless CLI mode? Set `VOLUNDR_WEB_ENABLED=false`.)*
 
 ---
 
@@ -161,6 +161,14 @@ Pick your NAS/host platform, enter your folders, and copy or download a tailored
         <option value="delete">delete (remove originals after verified arrival)</option>
       </select>
     </div>
+    <div class="vcb-field">
+      <label for="vcb-port">Host Web UI Port → <code>:8080</code></label>
+      <input id="vcb-port" type="number" value="8080" min="1" max="65535">
+    </div>
+    <div class="vcb-field">
+      <label for="vcb-web-user">Optional Web UI Auth User</label>
+      <input id="vcb-web-user" type="text" value="" placeholder="Leave blank for open LAN access">
+    </div>
   </div>
 
   <div class="vcb-grid">
@@ -191,6 +199,7 @@ Pick your NAS/host platform, enter your folders, and copy or download a tailored
   </div>
 
   <div class="vcb-checks">
+    <label><input id="vcb-web-enabled" type="checkbox" checked> Enable Web UI (port <code>8080</code>)</label>
     <label><input id="vcb-use-staging" type="checkbox" checked> Mount dedicated SSD/cache <code>/staging</code></label>
     <label><input id="vcb-psx-pbp" type="checkbox" checked> PS1 Multi-Disc → <code>.pbp</code></label>
     <label><input id="vcb-psp-chd" type="checkbox" checked> PSP → <code>.chd</code></label>
@@ -294,6 +303,9 @@ Pick your NAS/host platform, enter your folders, and copy or download a tailored
       processed: val("vcb-processed", "/path/to/games/processed"),
       quarantine: val("vcb-quarantine", "/path/to/games/quarantine"),
       staging: val("vcb-staging", "/path/to/cache/volundr-staging"),
+      webEnabled: el("vcb-web-enabled").checked,
+      webPort: val("vcb-port", "8080"),
+      webUser: (el("vcb-web-user").value || "").trim(),
       useStaging: el("vcb-use-staging").checked,
       psxPbp: el("vcb-psx-pbp").checked,
       pspChd: el("vcb-psp-chd").checked,
@@ -310,6 +322,12 @@ Pick your NAS/host platform, enter your folders, and copy or download a tailored
       ["UMASK", "002"],
       ["TZ", s.tz]
     ];
+    if (!s.webEnabled) {
+      env.push(["VOLUNDR_WEB_ENABLED", "false"]);
+    } else if (s.webUser) {
+      env.push(["VOLUNDR_WEB_USER", s.webUser]);
+      env.push(["VOLUNDR_WEB_PASS", "CHANGE_ME_STRONG_PASSWORD"]);
+    }
     if (s.post !== "move") env.push(["VOLUNDR_POST_PROCESS_ACTION", s.post]);
     if (s.switchFmt !== "xci") env.push(["VOLUNDR_SWITCH_MERGE_FORMAT", s.switchFmt]);
     if (!s.psxPbp) env.push(["VOLUNDR_PSX_MULTIDISC_PBP", "false"]);
@@ -339,9 +357,13 @@ Pick your NAS/host platform, enter your folders, and copy or download a tailored
       "  volundr:",
       "    image: " + s.image,
       "    container_name: " + s.name,
-      "    restart: unless-stopped",
-      "    environment:"
+      "    restart: unless-stopped"
     ];
+    if (s.webEnabled) {
+      lines.push("    ports:");
+      lines.push("      - \"" + s.webPort + ":8080\"");
+    }
+    lines.push("    environment:");
     env.forEach(function (kv) { lines.push("      - " + kv[0] + "=" + kv[1]); });
     lines.push("    volumes:");
     vols.forEach(function (vp) { lines.push("      - " + vp[0] + ":" + vp[1]); });
@@ -356,6 +378,9 @@ Pick your NAS/host platform, enter your folders, and copy or download a tailored
       "  --name " + s.name + " \\",
       "  --restart unless-stopped \\"
     ];
+    if (s.webEnabled) {
+      lines.push("  -p " + s.webPort + ":8080 \\");
+    }
     env.forEach(function (kv) { lines.push("  -e " + kv[0] + "=" + kv[1] + " \\"); });
     vols.forEach(function (vp) { lines.push("  -v \"" + vp[0] + ":" + vp[1] + "\" \\"); });
     lines.push("  " + s.image);
@@ -370,11 +395,18 @@ Pick your NAS/host platform, enter your folders, and copy or download a tailored
       "==========================================",
       "Name:         " + s.name,
       "Repository:   " + s.image,
-      "Network Type: bridge",
-      "",
-      "Path Mappings (Add another Path, Port, Variable -> Config Type: Path):",
-      "------------------------------------------"
+      "Network Type: bridge"
     ];
+    if (s.webEnabled) {
+      lines.push("WebUI:        http://[IP]:[PORT:8080]/");
+      lines.push("");
+      lines.push("Port Mapping (Add another Path, Port, Variable -> Config Type: Port):");
+      lines.push("------------------------------------------");
+      lines.push("  Container Port: 8080          | Host Port: " + s.webPort + " (TCP)");
+    }
+    lines.push("");
+    lines.push("Path Mappings (Config Type: Path):");
+    lines.push("------------------------------------------");
     vols.forEach(function (vp) {
       lines.push("  Container Path: " + vp[1].padEnd(13) + " | Host Path: " + vp[0]);
     });
@@ -385,7 +417,7 @@ Pick your NAS/host platform, enter your folders, and copy or download a tailored
       lines.push("  Key: " + kv[0].padEnd(30) + " | Value: " + kv[1]);
     });
     lines.push("");
-    lines.push("After clicking Apply, open the Unraid Console or run:");
+    lines.push("After clicking Apply, open WebUI (if enabled) or run:");
     lines.push("  docker exec " + s.name + " volundr doctor");
     return lines.join("\n") + "\n";
   }
@@ -394,6 +426,10 @@ Pick your NAS/host platform, enter your folders, and copy or download a tailored
     var s = state();
     el("vcb-staging").disabled = !s.useStaging;
     el("vcb-staging").style.opacity = s.useStaging ? "1" : "0.45";
+    el("vcb-port").disabled = !s.webEnabled;
+    el("vcb-port").style.opacity = s.webEnabled ? "1" : "0.45";
+    el("vcb-web-user").disabled = !s.webEnabled;
+    el("vcb-web-user").style.opacity = s.webEnabled ? "1" : "0.45";
     var text = activeTab === "compose" ? renderCompose(s)
              : activeTab === "run" ? renderRun(s)
              : renderUnraid(s);
@@ -460,6 +496,22 @@ Pick your NAS/host platform, enter your folders, and copy or download a tailored
 
 ---
 
+## Built-In Web UI (Port `8080`)
+
+By default, the Docker container launches Völundr's built-in **Web UI** on port `8080` alongside Auto Forge, giving you browser access to all 5 desktop tabs from any PC, phone, or tablet on your LAN:
+
+- **Forge & Activity:** Live status pill, Auto Forge / Pause / Forge Now controls, **browser drag-and-drop ROM uploads** (streaming atomically into `/drop`), Recent Activity table, and real-time color-coded SSE event log.
+- **ROM Patcher:** Upload a base ROM or pick directly from your mounted `/library`, upload `.ips`/`.bps`/`.ups`/`.ppf`/`.xdelta` (or `.zip`/`.7z`/`.rar`) patches with live CRC32 inspection, and forge straight to your library.
+- **Mod Sync:** Scan owned Switch & 3DS games and sync curated GitHub mod packs into `<library_root>/<system>/_mods/`.
+- **Tools & Keys:** Live 4-console key checklist, drag-and-drop browser upload for `prod.keys`, `boot9.bin`, `aes_keys.txt`, `seeddb.bin`, and `PSV_*.tsv` (saved persistently to `/config/tools/`), plus the full Doctor diagnostics table.
+- **Settings:** Edit core paths and all Advanced Settings cleanly in `/config/config.toml` — any option controlled by a `VOLUNDR_*` environment variable is clearly badged as `[ENV: ...]` so there are no surprises.
+
+> **Security Note:** By default the Web UI opens without a login prompt for trusted home LANs. Set **both** `VOLUNDR_WEB_USER` and `VOLUNDR_WEB_PASS` to enable HTTP Basic Auth, and avoid exposing port `8080` directly to the public internet without a reverse proxy + authentication.
+>
+> **Prefer pure headless CLI mode?** Set `VOLUNDR_WEB_ENABLED=false` (and omit the port mapping) to run only `volundr watch` with zero web server running.
+
+---
+
 ## Container Volume Mounts
 
 On first startup, Völundr automatically creates `/config/config.toml` from `config.docker.example.toml` if none exists yet, and creates `/config/tools/` subfolders for optional user-supplied console keys.
@@ -519,6 +571,11 @@ You can configure Völundr by editing `/config/config.toml` **or** declaratively
 | `UMASK` | `002` | File creation mask (keeps group-writable SMB/Syncthing permissions) |
 | `TZ` | `UTC` | Timezone for log timestamps (e.g. `America/New_York`, `Europe/London`) |
 | `VOLUNDR_CONFIG` | `/config/config.toml` | Path to the active TOML configuration file |
+| `VOLUNDR_WEB_ENABLED` | `true` | Serve the built-in Web UI (`false` runs pure headless CLI `watch` mode) |
+| `VOLUNDR_PORT` | `8080` | Internal HTTP port for the Web UI |
+| `VOLUNDR_AUTO_WATCH` | `true` | Automatically start Auto Forge when the Web UI boots |
+| `VOLUNDR_WEB_USER` | *(unset)* | Optional HTTP Basic Auth username (requires `VOLUNDR_WEB_PASS`) |
+| `VOLUNDR_WEB_PASS` | *(unset)* | Optional HTTP Basic Auth password (requires `VOLUNDR_WEB_USER`) |
 
 ### Pipeline & Conversion Overrides
 

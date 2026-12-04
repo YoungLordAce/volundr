@@ -393,7 +393,10 @@ def resolve_optional_file(raw: str | list[str] | None, base_dir: Path) -> Path |
         cleaned = str(cand).strip()
         if not cleaned:
             continue
-        path = resolve_local_path(cleaned, base_dir)
+        try:
+            path = resolve_local_path(cleaned, base_dir)
+        except RuntimeError:
+            continue
         if path.is_file():
             return path
     return None

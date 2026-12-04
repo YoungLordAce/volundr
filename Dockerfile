@@ -4,11 +4,13 @@
 # Uses pinned Fedora 42 for native headless `dolphin-emu-tool`, `mame-tools`,
 # and `dotnet-runtime-10.0`, paired with SHA-256 verified prebuilt Linux x64
 # binaries from `YoungLordAce/volundr-tools` (zero local C++ compile stage).
+# Includes the native Web UI on port 8080 (set VOLUNDR_WEB_ENABLED=false for
+# pure headless CLI watch mode).
 # ==============================================================================
 FROM fedora:42
 
 LABEL org.opencontainers.image.title="Völundr" \
-      org.opencontainers.image.description="Automatic ROM Forge — binary-first ROM ingestion, compression, and Syncthing-safe NAS routing across 49 consoles." \
+      org.opencontainers.image.description="Automatic ROM Forge — drop raw ROM archives in, forge emulator-ready games automatically." \
       org.opencontainers.image.source="https://github.com/YoungLordAce/volundr" \
       org.opencontainers.image.url="https://younglordace.github.io/volundr/" \
       org.opencontainers.image.licenses="GPL-3.0-only"
@@ -21,12 +23,15 @@ ENV PYTHONUNBUFFERED=1 \
     DOTNET_BUNDLE_EXTRACT_BASE_DIR=/tmp/dotnet_bundle \
     HOME=/tmp \
     VOLUNDR_CONFIG=/config/config.toml \
+    VOLUNDR_WEB_ENABLED=true \
+    VOLUNDR_PORT=8080 \
+    VOLUNDR_AUTO_WATCH=true \
     PUID=1000 \
     PGID=1000 \
     UMASK=002
 
 # 1. Lean runtime packages (weak deps disabled to keep image small):
-#    - python3 + python3-pip (Völundr runtime)
+#    - python3 + python3-pip (Völundr runtime + Web UI)
 #    - mame-tools (chdman) & dolphin-emu-tool (headless dolphin-tool)
 #    - dotnet-runtime-10.0 (for prebuilt PSXPackager)
 #    - tzdata (TZ env support) & util-linux (setpriv for PUID/PGID privilege drop)
@@ -57,11 +62,11 @@ RUN ARCH_KEY="x64"; \
     && chmod -R a+rX /opt/volundr-tools \
     && chmod -R a+rwX /opt/volundr-tools/nscb/ztools
 
-# 3. Install lean Völundr Python dependencies into isolated venv
-COPY requirements.txt /app/requirements.txt
+# 3. Install lean Völundr Python + Web UI dependencies into isolated venv
+COPY requirements.txt requirements-web.txt /app/
 RUN python3 -m venv /app/.venv \
     && /app/.venv/bin/pip install --no-cache-dir --upgrade pip \
-    && /app/.venv/bin/pip install --no-cache-dir -r /app/requirements.txt
+    && /app/.venv/bin/pip install --no-cache-dir -r /app/requirements.txt -r /app/requirements-web.txt
 
 # 4. Copy application source, default configs, and Docker entrypoint
 COPY main.py config.example.toml config.docker.example.toml /app/
@@ -76,7 +81,13 @@ RUN sed -i 's/\r$//' /app/docker/entrypoint.sh \
     && mkdir -p /config /drop /staging /processed /quarantine /library /tmp/dotnet_bundle \
     && chmod 777 /tmp/dotnet_bundle
 
+EXPOSE 8080
 VOLUME ["/config", "/drop", "/library", "/processed", "/quarantine"]
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD /app/.venv/bin/python -c "import os, sys, urllib.request; \
+        (sys.exit(0) if os.environ.get('VOLUNDR_WEB_ENABLED','true').strip().lower() in ('0','false','no','off') \
+        else urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"VOLUNDR_PORT\",\"8080\")}/api/health', timeout=4))"
+
 ENTRYPOINT ["/app/docker/entrypoint.sh"]
-CMD ["watch"]
+CMD ["start"]

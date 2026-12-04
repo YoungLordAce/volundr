@@ -942,6 +942,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Open the window in Paused state (overrides the saved GUI setting)",
     )
 
+    # Web UI (optional FastAPI + Uvicorn — default in Docker)
+    web_parser = subparsers.add_parser(
+        "web",
+        help="Launch the Völundr Web UI server (requires requirements-web.txt)",
+    )
+    web_parser.add_argument(
+        "--host",
+        default=os.environ.get("VOLUNDR_HOST", "0.0.0.0"),
+        help="Bind host interface (default: 0.0.0.0)",
+    )
+    web_parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.environ.get("VOLUNDR_PORT", "8080") or "8080"),
+        help="HTTP port to serve the Web UI on (default: 8080 or VOLUNDR_PORT)",
+    )
+    web_watch_grp = web_parser.add_mutually_exclusive_group()
+    web_watch_grp.add_argument(
+        "--autowatch",
+        action="store_true",
+        help="Start Auto Forge immediately when the Web UI launches",
+    )
+    web_watch_grp.add_argument(
+        "--no-autowatch",
+        action="store_true",
+        help="Start the Web UI in Paused state (overrides VOLUNDR_AUTO_WATCH)",
+    )
+
     return parser
 
 
@@ -1086,6 +1114,38 @@ def run_gui(
     )
 
 
+def run_web(
+    config_path: Path,
+    *,
+    host: str = "0.0.0.0",
+    port: int = 8080,
+    auto_watch: bool | None = None,
+) -> int:
+    """Lazy-import FastAPI/Uvicorn and launch the Völundr Web UI."""
+    if not (_has_module("fastapi") and _has_module("uvicorn")):
+        print(
+            "[WEB ERROR] FastAPI / Uvicorn are not installed in this Python environment.\n"
+            "Install optional Web UI dependencies with:\n"
+            "  Windows: .\\.venv\\Scripts\\python.exe -m pip install -r requirements-web.txt\n"
+            "  Linux:   ./.venv/bin/pip install -r requirements-web.txt",
+            file=sys.stderr,
+        )
+        return 1
+
+    if auto_watch is None:
+        env_aw = os.environ.get("VOLUNDR_AUTO_WATCH", "").strip().lower()
+        auto_watch = env_aw in ("1", "true", "yes", "on")
+
+    from src.web import launch_web
+
+    return launch_web(
+        config_path,
+        host=host,
+        port=port,
+        auto_watch=auto_watch,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     # Ensure clean UTF-8 output on Windows consoles
     if hasattr(sys.stdout, "reconfigure"):
@@ -1109,6 +1169,19 @@ def main(argv: list[str] | None = None) -> int:
             args.config,
             start_minimized=args.minimized,
             auto_watch=auto_watch_override,
+        )
+
+    if command == "web":
+        web_auto_watch: bool | None = None
+        if args.autowatch:
+            web_auto_watch = True
+        elif args.no_autowatch:
+            web_auto_watch = False
+        return run_web(
+            args.config,
+            host=args.host,
+            port=args.port,
+            auto_watch=web_auto_watch,
         )
 
     try:

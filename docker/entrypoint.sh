@@ -3,7 +3,8 @@
 # Völundr Docker Entrypoint
 #   - Auto-seeds /config/config.toml on first boot
 #   - Applies PUID / PGID / UMASK for Unraid, Synology, TrueNAS & Linux NAS hosts
-#   - Preserves full CLI functionality (`volundr doctor`, `scan`, `watch`, etc.)
+#   - Launches Web UI on VOLUNDR_PORT (default 8080) or headless `watch` when
+#     VOLUNDR_WEB_ENABLED=false, while preserving all CLI subcommands
 # ==============================================================================
 set -eu
 
@@ -11,7 +12,9 @@ PUID="${PUID:-1000}"
 PGID="${PGID:-1000}"
 UMASK_VAL="${UMASK:-002}"
 VOLUNDR_CONFIG="${VOLUNDR_CONFIG:-/config/config.toml}"
-export VOLUNDR_CONFIG
+VOLUNDR_WEB_ENABLED="${VOLUNDR_WEB_ENABLED:-true}"
+VOLUNDR_PORT="${VOLUNDR_PORT:-8080}"
+export VOLUNDR_CONFIG VOLUNDR_WEB_ENABLED VOLUNDR_PORT
 
 umask "$UMASK_VAL"
 
@@ -34,18 +37,24 @@ if [ ! -f "$VOLUNDR_CONFIG" ] && [ -f /app/config.docker.example.toml ]; then
 fi
 
 # 2. Resolve command arguments
-#    - Default CMD `watch` (or empty) runs `volundr watch`
-#    - Passing a known Völundr subcommand (doctor, scan, watch, inspect, process, patch, sync-mods, web)
-#      invokes `/usr/local/bin/volundr <subcommand ...>`
-if [ "$#" -eq 0 ]; then
-    set -- watch
+#    - Default CMD `start` (or empty) launches Web UI unless VOLUNDR_WEB_ENABLED=false
+#    - Any Völundr CLI subcommand invokes `/usr/local/bin/volundr <subcommand ...>`
+if [ "$#" -eq 0 ] || [ "$1" = "start" ]; then
+    case "$(printf '%s' "$VOLUNDR_WEB_ENABLED" | tr '[:upper:]' '[:lower:]')" in
+        0|false|no|off)
+            set -- /usr/local/bin/volundr watch
+            ;;
+        *)
+            set -- /usr/local/bin/volundr web --host 0.0.0.0 --port "$VOLUNDR_PORT"
+            ;;
+    esac
+else
+    case "$1" in
+        doctor|inspect|process|scan|watch|patch|sync-mods|web|--help|-h|--version)
+            set -- /usr/local/bin/volundr "$@"
+            ;;
+    esac
 fi
-
-case "$1" in
-    doctor|inspect|process|scan|watch|patch|sync-mods|web|--help|-h|--version)
-        set -- /usr/local/bin/volundr "$@"
-        ;;
-esac
 
 # 3. Drop privileges to PUID:PGID when started as root (skip if container already runs non-root)
 if [ "$(id -u)" -eq 0 ]; then

@@ -8,7 +8,8 @@
 #   3. Run:
 #        docker compose up -d
 #        docker exec volundr volundr doctor
-#        docker logs -f volundr
+#   4. Open the Web UI at http://<your-server-ip>:8080
+#      (Or set VOLUNDR_WEB_ENABLED=false for pure headless CLI watch mode.)
 #
 # Need a tailored file for Unraid, Synology, or TrueNAS?
 # Use the Interactive Compose Builder:
@@ -22,6 +23,10 @@ services:
     container_name: volundr
     restart: unless-stopped
 
+    ports:
+      # Web UI (comment out and set VOLUNDR_WEB_ENABLED=false for headless CLI-only mode)
+      - "8080:8080"
+
     environment:
       # Match your NAS/host file owner so Samba & Syncthing permissions stay clean
       # (Unraid: PUID=99, PGID=100 | Standard Linux: 1000 / 1000)
@@ -30,7 +35,13 @@ services:
       - UMASK=002
       - TZ=UTC
 
-      # Optional VOLUNDR_* overrides (leave commented to manage via /config/config.toml)
+      # Web UI & watcher startup options
+      # - VOLUNDR_WEB_ENABLED=true             # set false for pure headless CLI watch mode
+      # - VOLUNDR_AUTO_WATCH=true              # start Auto Forge automatically on boot
+      # - VOLUNDR_WEB_USER=admin               # optional HTTP Basic Auth (requires both USER & PASS)
+      # - VOLUNDR_WEB_PASS=change-me
+
+      # Optional VOLUNDR_* overrides (leave commented to manage via Web UI or /config/config.toml)
       # - VOLUNDR_POST_PROCESS_ACTION=move     # "move" or "delete"
       # - VOLUNDR_SWITCH_MERGE_FORMAT=xci      # "xci" or "nsp"
       # - VOLUNDR_PSX_MULTIDISC_PBP=true
