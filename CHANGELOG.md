@@ -3,7 +3,7 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-04
 
 ### Added
 - **`volundr-tools` Mirror & Linux Prebuilt Tool Support (`setup_volundr.py`, `src/constants.py`, `src/config_loader.py`, `src/gui/setup_wizard.py`, `config.example.toml`):** Integrated SHA-256 verified downloads from `YoungLordAce/volundr-tools` (`--prefer-mirror` CLI flag & `VOLUNDR_TOOLS_MANIFEST_URL` override) — enabling zero-compiler Linux installation of standalone `squirrel` (full `.xci` merging with zero host Python dependency), `zarchive`, `cdecrypt`, `pkg2zip`, and `xdelta3`, adding Linux `arm64` `7zz` support and automatic mirror fallback on Windows whenever upstream GitHub API rate-limits (HTTP 403/429) or fails, adding built-in default relative tool fallbacks (`DEFAULT_TOOL_RELPATHS`) so existing `config.toml` files automatically discover `./tools/` binaries (prioritizing standalone `./tools/nscb/ztools/squirrel` ahead of `squirrel.py` and `nsz`), and adding Linux `./tools/` detection, `nsz`-only `partial` status, and a one-click copyable distro package command banner in **Setup Wizard Step 2**.
