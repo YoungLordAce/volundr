@@ -6,229 +6,317 @@ Völundr ships a ready-to-run Docker image (`linux/amd64`) published automatical
 
 ## Interactive Compose Builder
 
-Pick your NAS/host platform, enter your folders, and copy or download a tailored `docker-compose.yml`, `docker run` command, or Unraid container cheat sheet.
+Pick your host platform and enter your folders — everything else (console formats, keys, compression) can be adjusted right inside the Web UI.
 
-<div id="volundr-compose-builder" class="vcb-wrap">
+<div id="volundr-compose-builder" class="vcb-card">
   <style>
-    .vcb-wrap {
-      border: 1px solid var(--md-default-fg-color--lightest, rgba(128,128,128,.25));
+    .vcb-card {
+      border: 1px solid var(--md-default-fg-color--lightest, rgba(128,128,128,.22));
       border-radius: 10px;
-      padding: 1.1rem 1.2rem;
-      margin: 1rem 0 1.5rem 0;
-      background: var(--md-code-bg-color, rgba(128,128,128,.06));
+      margin: 0.9rem 0 1.4rem 0;
+      background: var(--md-code-bg-color, rgba(128,128,128,.05));
+      overflow: hidden;
     }
-    .vcb-presets {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.45rem;
-      margin-bottom: 1rem;
-      align-items: center;
-    }
-    .vcb-presets-label {
-      font-weight: 600;
-      font-size: 0.8rem;
-      margin-right: 0.25rem;
-      opacity: 0.85;
-    }
-    .vcb-btn {
-      cursor: pointer;
-      border: 1px solid var(--md-default-fg-color--lighter, rgba(128,128,128,.35));
-      background: var(--md-default-bg-color, transparent);
-      color: var(--md-default-fg-color, inherit);
-      border-radius: 6px;
-      padding: 0.32rem 0.72rem;
-      font-size: 0.78rem;
-      font-weight: 600;
-      transition: background 0.15s, border-color 0.15s, color 0.15s;
-    }
-    .vcb-btn:hover {
-      border-color: var(--md-accent-fg-color, #3b82f6);
-    }
-    .vcb-btn.active {
-      background: var(--md-accent-fg-color, #3b82f6);
-      border-color: var(--md-accent-fg-color, #3b82f6);
-      color: #ffffff;
-    }
-    .vcb-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-      gap: 0.75rem 1rem;
-      margin-bottom: 0.9rem;
-    }
-    .vcb-field {
-      display: flex;
-      flex-direction: column;
-      gap: 0.22rem;
-    }
-    .vcb-field label {
-      font-size: 0.74rem;
-      font-weight: 600;
-      opacity: 0.9;
-    }
-    .vcb-field input[type="text"],
-    .vcb-field input[type="number"],
-    .vcb-field select {
-      padding: 0.42rem 0.58rem;
-      border-radius: 6px;
-      border: 1px solid var(--md-default-fg-color--lightest, rgba(128,128,128,.35));
-      background: var(--md-default-bg-color, #1e222a);
-      color: var(--md-default-fg-color, inherit);
-      font-size: 0.8rem;
-      font-family: var(--md-code-font-family, monospace);
-    }
-    .vcb-checks {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.65rem 1.2rem;
-      margin: 0.5rem 0 1rem 0;
-      font-size: 0.78rem;
-    }
-    .vcb-checks label {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.35rem;
-      cursor: pointer;
-    }
-    .vcb-tabs {
+    .vcb-head {
       display: flex;
       flex-wrap: wrap;
       justify-content: space-between;
       align-items: center;
       gap: 0.5rem;
-      margin-bottom: 0.5rem;
+      padding: 0.65rem 0.9rem;
+      border-bottom: 1px solid var(--md-default-fg-color--lightest, rgba(128,128,128,.18));
     }
-    .vcb-tab-group, .vcb-actions {
+    .vcb-seg {
+      display: inline-flex;
+      background: var(--md-default-bg-color, rgba(0,0,0,.2));
+      border: 1px solid var(--md-default-fg-color--lightest, rgba(128,128,128,.25));
+      border-radius: 7px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .vcb-seg button {
+      cursor: pointer;
+      border: none;
+      background: transparent;
+      color: var(--md-default-fg-color--light, inherit);
+      border-radius: 5px;
+      padding: 0.28rem 0.62rem;
+      font-size: 0.74rem;
+      font-weight: 600;
+      transition: background 0.14s, color 0.14s;
+      white-space: nowrap;
+    }
+    .vcb-seg button:hover {
+      color: var(--md-default-fg-color, inherit);
+    }
+    .vcb-seg button.active {
+      background: var(--md-accent-fg-color, #3b82f6);
+      color: #ffffff;
+    }
+    .vcb-url-pill {
+      font-family: var(--md-code-font-family, monospace);
+      font-size: 0.72rem;
+      padding: 0.22rem 0.55rem;
+      border-radius: 999px;
+      border: 1px solid var(--md-default-fg-color--lightest, rgba(128,128,128,.25));
+      opacity: 0.85;
+    }
+    .vcb-body {
+      padding: 0.8rem 0.9rem 0.75rem 0.9rem;
+    }
+    .vcb-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.6rem 0.85rem;
+    }
+    .vcb-grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.55rem 0.75rem;
+    }
+    @media (max-width: 620px) {
+      .vcb-grid, .vcb-grid-3 { grid-template-columns: 1fr; }
+    }
+    .vcb-field {
       display: flex;
-      flex-wrap: wrap;
+      flex-direction: column;
+      gap: 0.2rem;
+      min-width: 0;
+    }
+    .vcb-field label {
+      font-size: 0.72rem;
+      font-weight: 600;
+      opacity: 0.88;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
       gap: 0.4rem;
     }
-    .vcb-output {
-      margin: 0;
-      padding: 0.85rem 1rem;
-      border-radius: 8px;
-      border: 1px solid var(--md-default-fg-color--lightest, rgba(128,128,128,.25));
-      background: var(--md-default-bg-color, #11151d);
-      color: var(--md-default-fg-color, inherit);
+    .vcb-mount {
       font-family: var(--md-code-font-family, monospace);
-      font-size: 0.76rem;
-      line-height: 1.48;
+      font-size: 0.68rem;
+      opacity: 0.65;
+      font-weight: 500;
+    }
+    .vcb-field input,
+    .vcb-field select {
+      width: 100%;
+      padding: 0.38rem 0.55rem;
+      border-radius: 6px;
+      border: 1px solid var(--md-default-fg-color--lightest, rgba(128,128,128,.3));
+      background: var(--md-default-bg-color, #181c24);
+      color: var(--md-default-fg-color, inherit);
+      font-size: 0.78rem;
+      font-family: var(--md-code-font-family, monospace);
+      outline: none;
+      box-sizing: border-box;
+    }
+    .vcb-field input:focus,
+    .vcb-field select:focus {
+      border-color: var(--md-accent-fg-color, #3b82f6);
+    }
+    .vcb-adv {
+      margin-top: 0.7rem;
+      border-top: 1px dashed var(--md-default-fg-color--lightest, rgba(128,128,128,.22));
+      padding-top: 0.55rem;
+    }
+    .vcb-adv > summary {
+      cursor: pointer;
+      font-size: 0.74rem;
+      font-weight: 600;
+      opacity: 0.8;
+      user-select: none;
+      list-style: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+    }
+    .vcb-adv > summary::-webkit-details-marker { display: none; }
+    .vcb-adv > summary::before {
+      content: "▸";
+      display: inline-block;
+      transition: transform 0.15s;
+    }
+    .vcb-adv[open] > summary::before { transform: rotate(90deg); }
+    .vcb-adv-inner {
+      margin-top: 0.65rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.6rem;
+    }
+    .vcb-code-wrap {
+      border-top: 1px solid var(--md-default-fg-color--lightest, rgba(128,128,128,.2));
+      background: var(--md-default-bg-color, #11151d);
+    }
+    .vcb-code-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.42rem 0.75rem;
+      border-bottom: 1px solid var(--md-default-fg-color--lightest, rgba(128,128,128,.16));
+      background: var(--md-code-bg-color, rgba(128,128,128,.04));
+    }
+    .vcb-code-tabs {
+      display: inline-flex;
+      gap: 0.25rem;
+    }
+    .vcb-tab-btn {
+      cursor: pointer;
+      border: none;
+      background: transparent;
+      color: var(--md-default-fg-color--light, inherit);
+      padding: 0.24rem 0.55rem;
+      border-radius: 5px;
+      font-size: 0.73rem;
+      font-weight: 600;
+    }
+    .vcb-tab-btn.active {
+      background: var(--md-accent-fg-color, #3b82f6);
+      color: #ffffff;
+    }
+    .vcb-code-actions {
+      display: inline-flex;
+      gap: 0.35rem;
+    }
+    .vcb-act-btn {
+      cursor: pointer;
+      border: 1px solid var(--md-default-fg-color--lightest, rgba(128,128,128,.3));
+      background: var(--md-default-bg-color, transparent);
+      color: var(--md-default-fg-color, inherit);
+      border-radius: 5px;
+      padding: 0.22rem 0.55rem;
+      font-size: 0.72rem;
+      font-weight: 600;
+    }
+    .vcb-act-btn:hover {
+      border-color: var(--md-accent-fg-color, #3b82f6);
+    }
+    .vcb-output {
+      margin: 0 !important;
+      padding: 0.75rem 0.9rem !important;
+      background: transparent !important;
+      border: none !important;
+      font-family: var(--md-code-font-family, monospace);
+      font-size: 0.75rem;
+      line-height: 1.46;
       overflow-x: auto;
       white-space: pre;
     }
-    .vcb-hint {
-      font-size: 0.73rem;
-      opacity: 0.8;
-      margin-top: 0.55rem;
-    }
   </style>
 
-  <div class="vcb-presets">
-    <span class="vcb-presets-label">Host Preset:</span>
-    <button type="button" class="vcb-btn active" data-preset="unraid">Unraid</button>
-    <button type="button" class="vcb-btn" data-preset="linux">Linux / Portainer</button>
-    <button type="button" class="vcb-btn" data-preset="synology">Synology DSM</button>
-    <button type="button" class="vcb-btn" data-preset="truenas">TrueNAS Scale</button>
+  <div class="vcb-head">
+    <div class="vcb-seg" role="group" aria-label="Host Preset">
+      <button type="button" class="active" data-preset="docker">Docker</button>
+      <button type="button" data-preset="unraid">Unraid</button>
+      <button type="button" data-preset="synology">Synology</button>
+      <button type="button" data-preset="truenas">TrueNAS</button>
+    </div>
+    <span id="vcb-url-pill" class="vcb-url-pill">Web UI → http://&lt;host&gt;:8080</span>
   </div>
 
-  <div class="vcb-grid">
-    <div class="vcb-field">
-      <label for="vcb-registry">Image Registry</label>
-      <select id="vcb-registry">
-        <option value="revenance/volundr:latest" selected>Docker Hub (revenance/volundr:latest)</option>
-        <option value="ghcr.io/younglordace/volundr:latest">GHCR (ghcr.io/younglordace/volundr:latest)</option>
-      </select>
+  <div class="vcb-body">
+    <div class="vcb-grid">
+      <div class="vcb-field">
+        <label for="vcb-config">Config / Appdata <span class="vcb-mount">→ /config</span></label>
+        <input id="vcb-config" type="text" value="./volundr/config">
+      </div>
+      <div class="vcb-field">
+        <label for="vcb-drop">Drop / Intake Folder <span class="vcb-mount">→ /drop</span></label>
+        <input id="vcb-drop" type="text" value="./games/drop">
+      </div>
+      <div class="vcb-field">
+        <label for="vcb-library">ROM Library <span class="vcb-mount">→ /library</span></label>
+        <input id="vcb-library" type="text" value="./games/roms">
+      </div>
+      <div class="vcb-field">
+        <label for="vcb-port">Web UI Port <span class="vcb-mount">→ :8080</span></label>
+        <input id="vcb-port" type="number" value="8080" min="1" max="65535">
+      </div>
     </div>
-    <div class="vcb-field">
-      <label for="vcb-name">Container Name</label>
-      <input id="vcb-name" type="text" value="volundr">
-    </div>
-    <div class="vcb-field">
-      <label for="vcb-tz">Timezone (TZ)</label>
-      <input id="vcb-tz" type="text" value="UTC" placeholder="e.g. America/New_York">
-    </div>
-    <div class="vcb-field">
-      <label for="vcb-puid">PUID</label>
-      <input id="vcb-puid" type="number" value="99" min="0">
-    </div>
-    <div class="vcb-field">
-      <label for="vcb-pgid">PGID</label>
-      <input id="vcb-pgid" type="number" value="100" min="0">
-    </div>
-    <div class="vcb-field">
-      <label for="vcb-post">Post-Process Action</label>
-      <select id="vcb-post">
-        <option value="move" selected>move (keep originals in /processed)</option>
-        <option value="delete">delete (remove originals after verified arrival)</option>
-      </select>
-    </div>
-    <div class="vcb-field">
-      <label for="vcb-port">Host Web UI Port → <code>:8080</code></label>
-      <input id="vcb-port" type="number" value="8080" min="1" max="65535">
-    </div>
-    <div class="vcb-field">
-      <label for="vcb-web-user">Optional Web UI Auth User</label>
-      <input id="vcb-web-user" type="text" value="" placeholder="Leave blank for open LAN access">
-    </div>
+
+    <details class="vcb-adv">
+      <summary>Advanced options (PUID/PGID, TZ, Auth, SSD Staging, Registry, Headless CLI)</summary>
+      <div class="vcb-adv-inner">
+        <div class="vcb-grid-3">
+          <div class="vcb-field">
+            <label for="vcb-puid">PUID</label>
+            <input id="vcb-puid" type="number" value="1000" min="0">
+          </div>
+          <div class="vcb-field">
+            <label for="vcb-pgid">PGID</label>
+            <input id="vcb-pgid" type="number" value="1000" min="0">
+          </div>
+          <div class="vcb-field">
+            <label for="vcb-tz">Timezone (TZ)</label>
+            <input id="vcb-tz" type="text" value="UTC">
+          </div>
+        </div>
+        <div class="vcb-grid-3">
+          <div class="vcb-field">
+            <label for="vcb-mode">Interface Mode</label>
+            <select id="vcb-mode">
+              <option value="web" selected>Web UI + Auto Forge</option>
+              <option value="headless">Headless CLI Only</option>
+            </select>
+          </div>
+          <div class="vcb-field">
+            <label for="vcb-post">Originals After Forge</label>
+            <select id="vcb-post">
+              <option value="move" selected>Move → /processed</option>
+              <option value="delete">Delete</option>
+            </select>
+          </div>
+          <div class="vcb-field">
+            <label for="vcb-registry">Image Registry</label>
+            <select id="vcb-registry">
+              <option value="revenance/volundr:latest" selected>Docker Hub</option>
+              <option value="ghcr.io/younglordace/volundr:latest">GHCR</option>
+            </select>
+          </div>
+        </div>
+        <div class="vcb-grid-3">
+          <div class="vcb-field">
+            <label for="vcb-web-user">Basic Auth User (optional)</label>
+            <input id="vcb-web-user" type="text" value="" placeholder="blank = open LAN">
+          </div>
+          <div class="vcb-field">
+            <label for="vcb-staging">SSD Staging (optional) <span class="vcb-mount">→ /staging</span></label>
+            <input id="vcb-staging" type="text" value="" placeholder="blank = container disk">
+          </div>
+          <div class="vcb-field">
+            <label for="vcb-name">Container Name</label>
+            <input id="vcb-name" type="text" value="volundr">
+          </div>
+        </div>
+        <div class="vcb-grid">
+          <div class="vcb-field">
+            <label for="vcb-processed">Custom Processed Path <span class="vcb-mount">→ /processed</span></label>
+            <input id="vcb-processed" type="text" value="" placeholder="auto: sibling of Drop folder">
+          </div>
+          <div class="vcb-field">
+            <label for="vcb-quarantine">Custom Quarantine Path <span class="vcb-mount">→ /quarantine</span></label>
+            <input id="vcb-quarantine" type="text" value="" placeholder="auto: sibling of Drop folder">
+          </div>
+        </div>
+      </div>
+    </details>
   </div>
 
-  <div class="vcb-grid">
-    <div class="vcb-field">
-      <label for="vcb-config">Host Config Path → <code>/config</code></label>
-      <input id="vcb-config" type="text" value="/mnt/user/appdata/volundr">
+  <div class="vcb-code-wrap">
+    <div class="vcb-code-bar">
+      <div class="vcb-code-tabs">
+        <button type="button" class="vcb-tab-btn active" data-tab="compose">docker-compose.yml</button>
+        <button type="button" class="vcb-tab-btn" data-tab="run">docker run</button>
+        <button type="button" class="vcb-tab-btn" data-tab="unraid">Unraid</button>
+      </div>
+      <div class="vcb-code-actions">
+        <button type="button" class="vcb-act-btn" id="vcb-copy">Copy</button>
+        <button type="button" class="vcb-act-btn" id="vcb-download">Download .yml</button>
+      </div>
     </div>
-    <div class="vcb-field">
-      <label for="vcb-drop">Host Drop Path → <code>/drop</code></label>
-      <input id="vcb-drop" type="text" value="/mnt/user/games/drop">
-    </div>
-    <div class="vcb-field">
-      <label for="vcb-library">Host ROM Library Path → <code>/library</code></label>
-      <input id="vcb-library" type="text" value="/mnt/user/games/library/roms">
-    </div>
-    <div class="vcb-field">
-      <label for="vcb-processed">Host Processed Path → <code>/processed</code></label>
-      <input id="vcb-processed" type="text" value="/mnt/user/games/processed">
-    </div>
-    <div class="vcb-field">
-      <label for="vcb-quarantine">Host Quarantine Path → <code>/quarantine</code></label>
-      <input id="vcb-quarantine" type="text" value="/mnt/user/games/quarantine">
-    </div>
-    <div class="vcb-field">
-      <label for="vcb-staging">Optional Fast SSD Staging → <code>/staging</code></label>
-      <input id="vcb-staging" type="text" value="/mnt/cache/volundr-staging">
-    </div>
-  </div>
-
-  <div class="vcb-checks">
-    <label><input id="vcb-web-enabled" type="checkbox" checked> Enable Web UI (port <code>8080</code>)</label>
-    <label><input id="vcb-use-staging" type="checkbox" checked> Mount dedicated SSD/cache <code>/staging</code></label>
-    <label><input id="vcb-psx-pbp" type="checkbox" checked> PS1 Multi-Disc → <code>.pbp</code></label>
-    <label><input id="vcb-psp-chd" type="checkbox" checked> PSP → <code>.chd</code></label>
-    <label><input id="vcb-cia-cci" type="checkbox" checked> 3DS Base <code>.cia</code> → <code>.cci</code></label>
-    <label><input id="vcb-wiiu-wua" type="checkbox" checked> Wii U → <code>.wua</code></label>
-    <label>
-      Switch Merge:
-      <select id="vcb-switch-fmt" style="padding:0.18rem 0.4rem;border-radius:4px;font-size:0.75rem;">
-        <option value="xci" selected>xci</option>
-        <option value="nsp">nsp</option>
-      </select>
-    </label>
-  </div>
-
-  <div class="vcb-tabs">
-    <div class="vcb-tab-group">
-      <button type="button" class="vcb-btn active" data-tab="compose">docker-compose.yml</button>
-      <button type="button" class="vcb-btn" data-tab="run">docker run</button>
-      <button type="button" class="vcb-btn" data-tab="unraid">Unraid Form Guide</button>
-    </div>
-    <div class="vcb-actions">
-      <button type="button" class="vcb-btn" id="vcb-copy">Copy Output</button>
-      <button type="button" class="vcb-btn" id="vcb-download">Download docker-compose.yml</button>
-    </div>
-  </div>
-
-  <pre id="vcb-output" class="vcb-output"></pre>
-  <div class="vcb-hint">
-    Everything updates live in your browser (nothing is sent to a server). After starting, run <code>docker exec volundr volundr doctor</code> to verify all 9 tools and folder permissions.
+    <pre id="vcb-output" class="vcb-output"></pre>
   </div>
 </div>
 
@@ -239,57 +327,59 @@ Pick your NAS/host platform, enter your folders, and copy or download a tailored
   root.dataset.vcbInit = "1";
 
   var PRESETS = {
+    docker: {
+      puid: "1000", pgid: "1000",
+      config: "./volundr/config",
+      drop: "./games/drop",
+      library: "./games/roms",
+      staging: ""
+    },
     unraid: {
       puid: "99", pgid: "100",
       config: "/mnt/user/appdata/volundr",
       drop: "/mnt/user/games/drop",
-      library: "/mnt/user/games/library/roms",
-      processed: "/mnt/user/games/processed",
-      quarantine: "/mnt/user/games/quarantine",
-      staging: "/mnt/cache/volundr-staging",
-      useStaging: true
-    },
-    linux: {
-      puid: "1000", pgid: "1000",
-      config: "/srv/volundr/config",
-      drop: "/srv/volundr/drop",
-      library: "/mnt/nas/games/library/roms",
-      processed: "/srv/volundr/processed",
-      quarantine: "/srv/volundr/quarantine",
-      staging: "/srv/volundr/staging",
-      useStaging: false
+      library: "/mnt/user/games/roms",
+      staging: "/mnt/cache/volundr-staging"
     },
     synology: {
       puid: "1026", pgid: "100",
       config: "/volume1/docker/volundr/config",
       drop: "/volume1/games/drop",
-      library: "/volume1/games/library/roms",
-      processed: "/volume1/games/processed",
-      quarantine: "/volume1/games/quarantine",
-      staging: "/volume1/docker/volundr/staging",
-      useStaging: false
+      library: "/volume1/games/roms",
+      staging: ""
     },
     truenas: {
       puid: "568", pgid: "568",
       config: "/mnt/tank/apps/volundr/config",
       drop: "/mnt/tank/games/drop",
-      library: "/mnt/tank/games/library/roms",
-      processed: "/mnt/tank/games/processed",
-      quarantine: "/mnt/tank/games/quarantine",
-      staging: "/mnt/tank/apps/volundr/staging",
-      useStaging: false
+      library: "/mnt/tank/games/roms",
+      staging: ""
     }
   };
 
   var activeTab = "compose";
   var el = function (id) { return document.getElementById(id); };
 
+  try {
+    var detectedTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (detectedTz) el("vcb-tz").value = detectedTz;
+  } catch (_) {}
+
   function val(id, fallback) {
     var v = (el(id).value || "").trim();
     return v || fallback;
   }
 
+  function siblingPath(dropPath, leaf) {
+    var clean = dropPath.replace(/[\\/]+$/, "");
+    var idx = clean.lastIndexOf("/");
+    if (idx <= 0) return "./" + leaf;
+    return clean.slice(0, idx) + "/" + leaf;
+  }
+
   function state() {
+    var drop = val("vcb-drop", "./games/drop");
+    var webEnabled = el("vcb-mode").value !== "headless";
     return {
       image: val("vcb-registry", "revenance/volundr:latest"),
       name: val("vcb-name", "volundr"),
@@ -297,21 +387,15 @@ Pick your NAS/host platform, enter your folders, and copy or download a tailored
       puid: val("vcb-puid", "1000"),
       pgid: val("vcb-pgid", "1000"),
       post: val("vcb-post", "move"),
-      config: val("vcb-config", "/path/to/appdata/volundr"),
-      drop: val("vcb-drop", "/path/to/games/drop"),
-      library: val("vcb-library", "/path/to/games/library/roms"),
-      processed: val("vcb-processed", "/path/to/games/processed"),
-      quarantine: val("vcb-quarantine", "/path/to/games/quarantine"),
-      staging: val("vcb-staging", "/path/to/cache/volundr-staging"),
-      webEnabled: el("vcb-web-enabled").checked,
+      config: val("vcb-config", "./volundr/config"),
+      drop: drop,
+      library: val("vcb-library", "./games/roms"),
+      processed: (el("vcb-processed").value || "").trim() || siblingPath(drop, "processed"),
+      quarantine: (el("vcb-quarantine").value || "").trim() || siblingPath(drop, "quarantine"),
+      staging: (el("vcb-staging").value || "").trim(),
+      webEnabled: webEnabled,
       webPort: val("vcb-port", "8080"),
-      webUser: (el("vcb-web-user").value || "").trim(),
-      useStaging: el("vcb-use-staging").checked,
-      psxPbp: el("vcb-psx-pbp").checked,
-      pspChd: el("vcb-psp-chd").checked,
-      ciaCci: el("vcb-cia-cci").checked,
-      wiiuWua: el("vcb-wiiu-wua").checked,
-      switchFmt: val("vcb-switch-fmt", "xci")
+      webUser: (el("vcb-web-user").value || "").trim()
     };
   }
 
@@ -319,21 +403,15 @@ Pick your NAS/host platform, enter your folders, and copy or download a tailored
     var env = [
       ["PUID", s.puid],
       ["PGID", s.pgid],
-      ["UMASK", "002"],
       ["TZ", s.tz]
     ];
     if (!s.webEnabled) {
       env.push(["VOLUNDR_WEB_ENABLED", "false"]);
     } else if (s.webUser) {
       env.push(["VOLUNDR_WEB_USER", s.webUser]);
-      env.push(["VOLUNDR_WEB_PASS", "CHANGE_ME_STRONG_PASSWORD"]);
+      env.push(["VOLUNDR_WEB_PASS", "CHANGE_ME"]);
     }
     if (s.post !== "move") env.push(["VOLUNDR_POST_PROCESS_ACTION", s.post]);
-    if (s.switchFmt !== "xci") env.push(["VOLUNDR_SWITCH_MERGE_FORMAT", s.switchFmt]);
-    if (!s.psxPbp) env.push(["VOLUNDR_PSX_MULTIDISC_PBP", "false"]);
-    if (!s.pspChd) env.push(["VOLUNDR_PSP_TO_CHD", "false"]);
-    if (!s.ciaCci) env.push(["VOLUNDR_CIA_GAMES_TO_CCI", "false"]);
-    if (!s.wiiuWua) env.push(["VOLUNDR_WIIU_TO_WUA", "false"]);
     return env;
   }
 
@@ -345,7 +423,7 @@ Pick your NAS/host platform, enter your folders, and copy or download a tailored
       [s.processed, "/processed"],
       [s.quarantine, "/quarantine"]
     ];
-    if (s.useStaging) vols.push([s.staging, "/staging"]);
+    if (s.staging) vols.push([s.staging, "/staging"]);
     return vols;
   }
 
@@ -378,9 +456,7 @@ Pick your NAS/host platform, enter your folders, and copy or download a tailored
       "  --name " + s.name + " \\",
       "  --restart unless-stopped \\"
     ];
-    if (s.webEnabled) {
-      lines.push("  -p " + s.webPort + ":8080 \\");
-    }
+    if (s.webEnabled) lines.push("  -p " + s.webPort + ":8080 \\");
     env.forEach(function (kv) { lines.push("  -e " + kv[0] + "=" + kv[1] + " \\"); });
     vols.forEach(function (vp) { lines.push("  -v \"" + vp[0] + ":" + vp[1] + "\" \\"); });
     lines.push("  " + s.image);
@@ -392,44 +468,34 @@ Pick your NAS/host platform, enter your folders, and copy or download a tailored
     var vols = buildVolumes(s);
     var lines = [
       "Unraid -> Docker -> Add Container",
-      "==========================================",
-      "Name:         " + s.name,
-      "Repository:   " + s.image,
-      "Network Type: bridge"
+      "Repository: " + s.image,
+      "Name:       " + s.name
     ];
     if (s.webEnabled) {
-      lines.push("WebUI:        http://[IP]:[PORT:8080]/");
-      lines.push("");
-      lines.push("Port Mapping (Add another Path, Port, Variable -> Config Type: Port):");
-      lines.push("------------------------------------------");
-      lines.push("  Container Port: 8080          | Host Port: " + s.webPort + " (TCP)");
+      lines.push("WebUI:      http://[IP]:[PORT:8080]/");
+      lines.push("Port:       8080 -> " + s.webPort + " (TCP)");
     }
     lines.push("");
-    lines.push("Path Mappings (Config Type: Path):");
-    lines.push("------------------------------------------");
+    lines.push("Paths:");
     vols.forEach(function (vp) {
-      lines.push("  Container Path: " + vp[1].padEnd(13) + " | Host Path: " + vp[0]);
+      lines.push("  " + vp[1].padEnd(12) + " <- " + vp[0]);
     });
     lines.push("");
-    lines.push("Environment Variables (Config Type: Variable):");
-    lines.push("------------------------------------------");
+    lines.push("Variables:");
     env.forEach(function (kv) {
-      lines.push("  Key: " + kv[0].padEnd(30) + " | Value: " + kv[1]);
+      lines.push("  " + kv[0] + "=" + kv[1]);
     });
-    lines.push("");
-    lines.push("After clicking Apply, open WebUI (if enabled) or run:");
-    lines.push("  docker exec " + s.name + " volundr doctor");
     return lines.join("\n") + "\n";
   }
 
   function render() {
     var s = state();
-    el("vcb-staging").disabled = !s.useStaging;
-    el("vcb-staging").style.opacity = s.useStaging ? "1" : "0.45";
     el("vcb-port").disabled = !s.webEnabled;
     el("vcb-port").style.opacity = s.webEnabled ? "1" : "0.45";
     el("vcb-web-user").disabled = !s.webEnabled;
-    el("vcb-web-user").style.opacity = s.webEnabled ? "1" : "0.45";
+    el("vcb-url-pill").textContent = s.webEnabled
+      ? "Web UI → http://<host>:" + s.webPort
+      : "Mode → Headless CLI";
     var text = activeTab === "compose" ? renderCompose(s)
              : activeTab === "run" ? renderRun(s)
              : renderUnraid(s);
@@ -447,10 +513,15 @@ Pick your NAS/host platform, enter your folders, and copy or download a tailored
       el("vcb-config").value = p.config;
       el("vcb-drop").value = p.drop;
       el("vcb-library").value = p.library;
-      el("vcb-processed").value = p.processed;
-      el("vcb-quarantine").value = p.quarantine;
       el("vcb-staging").value = p.staging;
-      el("vcb-use-staging").checked = p.useStaging;
+      el("vcb-processed").value = "";
+      el("vcb-quarantine").value = "";
+      if (btn.dataset.preset === "unraid") {
+        activeTab = "unraid";
+        root.querySelectorAll("[data-tab]").forEach(function (b) {
+          b.classList.toggle("active", b.dataset.tab === "unraid");
+        });
+      }
       render();
     });
   });
@@ -474,7 +545,7 @@ Pick your NAS/host platform, enter your folders, and copy or download a tailored
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(txt).then(function () {
         el("vcb-copy").textContent = "Copied!";
-        setTimeout(function () { el("vcb-copy").textContent = "Copy Output"; }, 1600);
+        setTimeout(function () { el("vcb-copy").textContent = "Copy"; }, 1500);
       });
     }
   });

@@ -200,7 +200,11 @@
       if (xhr.status >= 200 && xhr.status < 300) {
         const data = JSON.parse(xhr.responseText || "{}");
         const count = (data.uploaded || []).length;
-        toast(`Uploaded ${count} file(s) to drop folder.`);
+        toast(
+          data.forging_started
+            ? `Uploaded ${count} file(s) — forging started!`
+            : `Uploaded ${count} file(s) to drop folder.`
+        );
       } else {
         let msg = `Upload failed (HTTP ${xhr.status})`;
         try { msg = JSON.parse(xhr.responseText).detail || msg; } catch (_) {}
@@ -673,6 +677,154 @@
   });
 
   // ------------------------------------------------------------------
+  // Lightweight 3-Step Web Quick Setup Modal
+  // ------------------------------------------------------------------
+  let wizStep = 1;
+
+  function renderWizardStep() {
+    [1, 2, 3].forEach((n) => {
+      $(`wiz-pane-${n}`).classList.toggle("hidden", n !== wizStep);
+      const pill = document.querySelector(`[data-wiz-step="${n}"]`);
+      if (pill) pill.classList.toggle("active", n === wizStep);
+    });
+    $("btn-wiz-back").classList.toggle("hidden", wizStep === 1);
+    $("btn-wiz-next").classList.toggle("hidden", wizStep === 3);
+    $("btn-wiz-finish-paused").classList.toggle("hidden", wizStep !== 3);
+    $("btn-wiz-finish-watch").classList.toggle("hidden", wizStep !== 3);
+  }
+
+  async function openWizard() {
+    wizStep = 1;
+    renderWizardStep();
+    $("wizard-modal").classList.remove("hidden");
+    try {
+      const [doc, st] = await Promise.all([apiJson("/api/doctor"), apiJson("/api/settings")]);
+      const checks = doc.checks || [];
+      const libRow = checks.find((c) => c.category === "NAS Target" && c.item.startsWith("library_root"));
+      const watchRow = checks.find((c) => c.category === "Local Paths" && c.item === "watch_dir");
+      const toolRows = checks.filter(
+        (c) => c.category === "Binaries" && !/keys|seeddb|TSV/i.test(c.item)
+      );
+      const okTools = toolRows.filter((c) => c.status === "OK").length;
+
+      const summaryCards = [
+        {
+          title: "Drop / Intake Folder",
+          status: watchRow ? watchRow.status : "WARN",
+          detail: watchRow ? watchRow.detail : "Not verified",
+        },
+        {
+          title: "ROM Library Destination",
+          status: libRow ? libRow.status : "WARN",
+          detail: libRow
+            ? libRow.status === "OK"
+              ? libRow.detail
+              : `${libRow.detail} — Check your volume mount and PUID/PGID permissions.`
+            : "Not configured",
+        },
+        {
+          title: `External CLI Tools (${okTools}/${toolRows.length} Ready)`,
+          status: okTools === toolRows.length ? "OK" : "WARN",
+          detail:
+            okTools === toolRows.length
+              ? "All 9 console compression & patching tools are installed and ready."
+              : `Missing: ${toolRows.filter((c) => c.status !== "OK").map((c) => c.item).join(", ")}`,
+        },
+      ];
+
+      $("wiz-checks-list").innerHTML = summaryCards
+        .map(
+          (item) =>
+            `<div class="wiz-check-row">` +
+            `<div><div class="key-card-title">${esc(item.title)}</div>` +
+            `<div class="key-card-detail">${esc(item.detail)}</div></div>` +
+            `<span class="badge ${statusBadgeClass(item.status)}">${esc(item.status)}</span>` +
+            `</div>`
+        )
+        .join("");
+
+      $("wiz-keys-grid").innerHTML = (doc.key_slots || [])
+        .map((s) => {
+          const cls = s.state === "ready" ? "badge-ok"
+                    : s.state === "partial" ? "badge-warn"
+                    : s.state === "missing" ? "badge-err"
+                    : "badge-muted";
+          return (
+            `<div class="key-card">` +
+            `<div class="key-card-head"><span class="key-card-title">${esc(s.console)}</span>` +
+            `<span class="badge ${cls}">${esc(s.badge_text)}</span></div>` +
+            `<div class="key-card-detail">${esc(s.detail)}</div></div>`
+          );
+        })
+        .join("");
+
+      $("wiz-post-action").value = st.basic.post_process_action;
+      $("wiz-switch-fmt").value = st.conversion.switch_merge_format;
+      const locked = st.env_locked || {};
+      $("wiz-post-action").disabled = Boolean(locked["general.post_process_action"]);
+      $("wiz-switch-fmt").disabled = Boolean(locked["conversion.switch_merge_format"]);
+    } catch (err) {
+      $("wiz-checks-list").textContent = `Could not run checks: ${err.message}`;
+    }
+  }
+
+  function closeWizard() {
+    try { localStorage.setItem("volundr_web_setup_done", "1"); } catch (_) {}
+    $("wizard-modal").classList.add("hidden");
+  }
+
+  async function finishWizard(startWatching) {
+    try {
+      if (!$("wiz-post-action").disabled) {
+        await apiJson("/api/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ post_process_action: $("wiz-post-action").value }),
+        });
+      }
+      if (!$("wiz-switch-fmt").disabled) {
+        await apiJson("/api/settings/advanced", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ conversion: { switch_merge_format: $("wiz-switch-fmt").value } }),
+        });
+      }
+      if (startWatching && !currentWatching) {
+        await apiJson("/api/watch/start", { method: "POST" });
+      }
+      closeWizard();
+      toast(startWatching ? "Setup complete — Auto Forge started!" : "Setup preferences saved.");
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
+  $("btn-open-wizard").addEventListener("click", openWizard);
+  $("btn-wizard-skip").addEventListener("click", closeWizard);
+  $("btn-wiz-back").addEventListener("click", () => { if (wizStep > 1) { wizStep--; renderWizardStep(); } });
+  $("btn-wiz-next").addEventListener("click", () => { if (wizStep < 3) { wizStep++; renderWizardStep(); } });
+  $("btn-wiz-finish-paused").addEventListener("click", () => finishWizard(false));
+  $("btn-wiz-finish-watch").addEventListener("click", () => finishWizard(true));
+
+  wireDropzone($("wiz-key-dropzone"), $("wiz-key-input"), async (files) => {
+    const fd = new FormData();
+    for (const f of files) fd.append("files", f, f.name);
+    try {
+      const data = await apiJson("/api/keys/upload", { method: "POST", body: fd });
+      if (data.imported && data.imported.length) {
+        toast(`Imported ${data.imported.length} key/TSV file(s)!`);
+        openWizard();
+        wizStep = 2;
+        renderWizardStep();
+      } else if (data.skipped && data.skipped.length) {
+        toast(`Skipped: ${data.skipped[0].reason}`, "err");
+      }
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  // ------------------------------------------------------------------
   // Bootstrap & SSE Connection
   // ------------------------------------------------------------------
   function connectSSE() {
@@ -709,6 +861,11 @@
       (snap.logs || []).forEach(appendLog);
       renderStatus(snap);
       connectSSE();
+      try {
+        if (!localStorage.getItem("volundr_web_setup_done")) {
+          openWizard();
+        }
+      } catch (_) {}
     } catch (err) {
       toast(`Failed to load status: ${err.message}`, "err");
     }

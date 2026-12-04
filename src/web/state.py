@@ -15,7 +15,9 @@ from src.config_loader import (
     ensure_local_directories,
     load_config,
 )
+from src.keys_manager import is_recognized_key_or_tsv_drop
 from src.models import PipelineConfig, RoutingOutcome
+from src.router import execute_ingestion_batch, group_ingestion_batches
 from src.watcher import PipelineWatcher, scan_watch_dir_once
 
 MAX_LOG_ENTRIES = 2000
@@ -403,6 +405,68 @@ class WebForgeRuntime:
                 self._broadcast_state()
 
         t = threading.Thread(target=_worker, name="volundr-web-scan", daemon=True)
+        t.start()
+        return True
+
+    def forge_uploaded_files_async(self, paths: list[Path]) -> bool:
+        """
+        Immediately forge freshly uploaded files when Auto Forge is paused (mirrors
+        Desktop GUI drag-and-drop). When Auto Forge is already running, `PipelineWatcher`
+        picks up the atomically-renamed files in `watch_dir` automatically.
+        """
+        if not paths:
+            return False
+        with self._lock:
+            if self._watching:
+                return True
+            if self._scan_in_progress:
+                return False
+            self._scan_in_progress = True
+            cfg = self._config
+        self._broadcast_state()
+
+        def _worker() -> None:
+            active_cfg = cfg
+            try:
+                key_files = [p for p in paths if p.is_file() and is_recognized_key_or_tsv_drop(p)]
+                rom_files = [p for p in paths if p not in key_files and p.exists()]
+                batches: list[tuple[str, list[Path]]] = [("single", [kp]) for kp in key_files]
+                batches.extend(group_ingestion_batches(rom_files, active_cfg))
+                total = len(batches)
+                for idx, (b_kind, batch) in enumerate(batches, start=1):
+                    src_label = (
+                        f"{batch[0].name} (+{len(batch) - 1})"
+                        if len(batch) > 1
+                        else batch[0].name
+                    )
+                    detail = (
+                        f"({idx}/{total}) Forging uploaded file..."
+                        if total > 1
+                        else "Forging uploaded file..."
+                    )
+                    self._on_job_start(src_label, detail)
+                    try:
+                        outcome = execute_ingestion_batch(b_kind, batch, active_cfg, dry_run=False)
+                        if outcome.keys_installed:
+                            try:
+                                active_cfg = load_config(
+                                    active_cfg.config_path,
+                                    platform_override=active_cfg.platform_key,
+                                )
+                            except ConfigError:
+                                pass
+                        self._on_outcome(outcome)
+                    except Exception as exc:
+                        self._on_error(batch[0], exc)
+            except Exception as exc:
+                self._set_error(f"Upload forge failed: {exc}")
+            finally:
+                with self._lock:
+                    self._scan_in_progress = False
+                    self._busy_job = None
+                self._broadcast_state()
+
+        t = threading.Thread(target=_worker, name="volundr-web-upload-forge", daemon=True)
         t.start()
         return True
 

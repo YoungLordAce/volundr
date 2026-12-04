@@ -51,8 +51,8 @@
 
       <div id="rom-dropzone" class="dropzone" tabindex="0">
         <input id="rom-file-input" type="file" multiple hidden>
-        <div class="dropzone-title">Drop ROMs, Archives, Multi-Disc Sets, or Console Keys Here</div>
-        <div class="dropzone-sub">or <span class="link-like">click to browse files</span> — streams atomically into your drop folder</div>
+      <div class="dropzone-title">Drop ROMs, Archives, Multi-Disc Sets, or Console Keys Here</div>
+      <div class="dropzone-sub">or <span class="link-like">click to browse files</span> — uploads atomically &amp; forges immediately</div>
         <div id="upload-progress-wrap" class="progress-wrap hidden">
           <div id="upload-progress-bar" class="progress-bar"></div>
           <span id="upload-progress-text" class="progress-text">0%</span>
@@ -253,7 +253,10 @@
       <div class="card" style="margin-bottom:1rem">
         <div class="card-header">
           <h2>Core Paths &amp; Behavior</h2>
-          <button id="btn-save-basic" class="btn btn-primary btn-sm" type="button">Save Core Settings</button>
+          <div class="btn-row">
+            <button id="btn-open-wizard" class="btn btn-sm" type="button">Run Quick Setup…</button>
+            <button id="btn-save-basic" class="btn btn-primary btn-sm" type="button">Save Core Settings</button>
+          </div>
         </div>
         <div class="form-grid-3">
           <div class="field">
@@ -368,6 +371,72 @@
       </div>
     </section>
   </main>
+
+  <!-- Lightweight 3-Step Web Quick Setup Modal -->
+  <div id="wizard-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card wizard-card">
+      <div class="card-header">
+        <div>
+          <h2>Völundr Quick Setup</h2>
+          <div class="muted">Verify volumes &amp; tools, optionally import console keys, and start forging.</div>
+        </div>
+        <button id="btn-wizard-skip" class="btn btn-sm" type="button">Skip</button>
+      </div>
+
+      <div class="wizard-steps">
+        <span class="wiz-pill active" data-wiz-step="1">1. Volumes &amp; Tools</span>
+        <span class="wiz-pill" data-wiz-step="2">2. Console Keys</span>
+        <span class="wiz-pill" data-wiz-step="3">3. Preferences</span>
+      </div>
+
+      <!-- Step 1 -->
+      <div id="wiz-pane-1" class="wiz-pane">
+        <div id="wiz-checks-list" class="wiz-checks">Checking container paths and tools…</div>
+      </div>
+
+      <!-- Step 2 -->
+      <div id="wiz-pane-2" class="wiz-pane hidden">
+        <div id="wiz-keys-grid" class="key-grid" style="margin-bottom:10px"></div>
+        <div id="wiz-key-dropzone" class="dropzone dropzone-compact" tabindex="0">
+          <input id="wiz-key-input" type="file" multiple hidden>
+          <div class="dropzone-title">Drop <code>prod.keys</code>, <code>boot9.bin</code>, <code>seeddb.bin</code>, <code>PSV_*.tsv</code>, or a <code>.zip</code></div>
+          <div class="dropzone-sub">or <span class="link-like">click to import</span> — totally optional if you don't play Switch / encrypted 3DS / PS Vita</div>
+        </div>
+      </div>
+
+      <!-- Step 3 -->
+      <div id="wiz-pane-3" class="wiz-pane hidden">
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="wiz-post-action">After Forging Originals</label>
+            <select id="wiz-post-action" class="input">
+              <option value="move">Move originals to /processed (safe default)</option>
+              <option value="delete">Delete originals after verified arrival</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="wiz-switch-fmt">Switch Merge Format</label>
+            <select id="wiz-switch-fmt" class="input">
+              <option value="xci">xci (recommended single-file cartridge)</option>
+              <option value="nsp">nsp</option>
+            </select>
+          </div>
+        </div>
+        <div class="info-strip" style="margin-top:12px">
+          All other console &amp; compression options are pre-configured with optimal defaults and can be customized anytime under <strong>Settings</strong>.
+        </div>
+      </div>
+
+      <div class="wizard-footer">
+        <button id="btn-wiz-back" class="btn btn-sm hidden" type="button">← Back</button>
+        <div class="btn-row" style="margin-left:auto">
+          <button id="btn-wiz-next" class="btn btn-primary btn-sm" type="button">Next →</button>
+          <button id="btn-wiz-finish-paused" class="btn btn-sm hidden" type="button">Finish</button>
+          <button id="btn-wiz-finish-watch" class="btn btn-primary btn-sm hidden" type="button">Finish &amp; Start Auto Forge</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- Library File Picker Modal (for ROM Patcher) -->
   <div id="lib-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">

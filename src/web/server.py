@@ -212,10 +212,13 @@ def create_app(config_path: str | Path, *, auto_watch: bool = False) -> FastAPI:
         return {"cleared": True}
 
     # ------------------------------------------------------------------
-    # Drag-and-Drop ROM Upload -> watch_dir (atomic write)
+    # Drag-and-Drop ROM Upload -> watch_dir (atomic write + immediate forge)
     # ------------------------------------------------------------------
     @app.post("/api/upload", dependencies=auth_dep)
-    async def upload_roms(files: list[UploadFile] = File(...)):
+    async def upload_roms(
+        files: list[UploadFile] = File(...),
+        auto_forge: bool = Query(default=True),
+    ):
         if not files:
             raise HTTPException(status_code=400, detail="No files provided.")
         cfg = runtime.config
@@ -223,6 +226,7 @@ def create_app(config_path: str | Path, *, auto_watch: bool = False) -> FastAPI:
         watch_dir.mkdir(parents=True, exist_ok=True)
 
         saved: list[dict[str, Any]] = []
+        saved_paths: list[Path] = []
         for uf in files:
             safe_name = _sanitize_upload_filename(uf.filename)
             dest = watch_dir / safe_name
@@ -249,9 +253,14 @@ def create_app(config_path: str | Path, *, auto_watch: bool = False) -> FastAPI:
                 await uf.close()
 
             saved.append({"filename": dest.name, "bytes": total_bytes})
+            saved_paths.append(dest)
             runtime.log(f"Uploaded `{dest.name}` ({total_bytes / 1048576:.2f} MiB) into drop folder.")
 
-        return {"uploaded": saved}
+        forging_started = False
+        if auto_forge and saved_paths:
+            forging_started = runtime.forge_uploaded_files_async(saved_paths)
+
+        return {"uploaded": saved, "forging_started": forging_started}
 
     # ------------------------------------------------------------------
     # Tools & Keys (Doctor + Key/TSV Uploader)

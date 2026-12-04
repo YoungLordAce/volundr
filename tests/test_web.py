@@ -122,14 +122,35 @@ class WebServerApiTests(unittest.TestCase):
             with mock.patch.dict(os.environ, env, clear=True):
                 app = create_app(cfg_path, auto_watch=False)
                 with TestClient(app) as client:
-                    # 1. ROM upload writes atomically into watch_dir & strips traversal
+                    # 1. ROM upload with auto_forge=false writes atomically into watch_dir & strips traversal
                     up = client.post(
-                        "/api/upload",
+                        "/api/upload?auto_forge=false",
                         files=[("files", ("../../sneaky.gba", b"ROMDATA", "application/octet-stream"))],
                     )
                     self.assertEqual(up.status_code, 200)
+                    self.assertFalse(up.json()["forging_started"])
                     self.assertTrue((watch / "sneaky.gba").is_file())
                     self.assertEqual((watch / "sneaky.gba").read_bytes(), b"ROMDATA")
+
+                    # 1b. Default ROM upload (auto_forge=true) forges immediately even while Auto Forge is paused
+                    import time
+                    valid_gba = bytearray(0xC0)
+                    valid_gba[0xB2] = 0x96
+                    chk = 0
+                    for b in valid_gba[0xA0:0xBD]:
+                        chk = (chk - b) & 0xFF
+                    valid_gba[0xBD] = (chk - 0x19) & 0xFF
+                    up2 = client.post(
+                        "/api/upload",
+                        files=[("files", ("AutoTest.gba", bytes(valid_gba), "application/octet-stream"))],
+                    )
+                    self.assertEqual(up2.status_code, 200)
+                    self.assertTrue(up2.json()["forging_started"])
+                    deadline = time.time() + 5.0
+                    forged_gba = lib / "gba" / "AutoTest.gba"
+                    while time.time() < deadline and not forged_gba.is_file():
+                        time.sleep(0.05)
+                    self.assertTrue(forged_gba.is_file())
 
                     # 2. Key upload installs Switch prod.keys + auto-syncs keys.txt
                     fake_keys = (
@@ -170,7 +191,10 @@ class WebServerApiTests(unittest.TestCase):
                     # 5. Library browser lists files & blocks traversal
                     b_ok = client.get("/api/library/browse?subpath=gba")
                     self.assertEqual(b_ok.status_code, 200)
-                    self.assertEqual([e["name"] for e in b_ok.json()["entries"]], ["Demo.gba"])
+                    self.assertEqual(
+                        [e["name"] for e in b_ok.json()["entries"]],
+                        ["AutoTest.gba", "Demo.gba"],
+                    )
 
                     b_bad = client.get("/api/library/browse?subpath=../../etc")
                     self.assertEqual(b_bad.status_code, 400)
