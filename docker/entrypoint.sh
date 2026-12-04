@@ -76,9 +76,9 @@ if [ "$(id -u)" -eq 0 ]; then
         chown "${PUID}:${PGID}" "$VOLUNDR_CONFIG" 2>/dev/null || true
     fi
 
-    # Allow squirrel to auto-sync keys.txt beside its binary
-    if [ -d /opt/volundr-tools/nscb/ztools ]; then
-        chown -R "${PUID}:${PGID}" /opt/volundr-tools/nscb/ztools 2>/dev/null || true
+    # Allow squirrel to auto-sync keys.txt (ztools/) and cache nutdb.json (zconfig/DB/)
+    if [ -d /opt/volundr-tools/nscb ]; then
+        chown -R "${PUID}:${PGID}" /opt/volundr-tools/nscb 2>/dev/null || true
     fi
 
     if command -v setpriv >/dev/null 2>&1; then

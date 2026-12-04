@@ -3,9 +3,10 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
-## [Unreleased]
+## [0.7.1] - 2026-12-04
 
 ### Fixed
+- **Switch `UNKNOWN.xci` Output Healing & Docker `nscb/zconfig` Permissions (`src/converter.py`, `Dockerfile`, `docker/entrypoint.sh`):** Made `/opt/volundr-tools/nscb/` (including `zconfig/DB/`) writable for `PUID:PGID` so `squirrel` can cache `nutdb.json`, and added `_heal_unknown_switch_output()` in `_merge_switch_bundle()` so any generic `UNKNOWN*.xci`/`.nsp` emitted by `squirrel` (e.g. offline NAS or unlisted titles) is automatically renamed using the sanitized base game title, Base TitleID, highest update version, and `(1G+1U)` content tag.
 - **Web UI Copy Log over HTTP & Timestamp Wrapping (`src/web/static/app.js`, `src/web/static/index.html`, `src/web/static/style.css`):** Added a `textarea` + `document.execCommand("copy")` clipboard fallback so **Copy Log** works on plain `http://<nas-ip>:8787` LAN/Tailscale origins where browsers disable `navigator.clipboard`, and prevented `Recent Activity` timestamps from wrapping across two lines.
 - **Automatic `volundr-tools` Docker Layer Cache Invalidation (`Dockerfile`, `.github/workflows/docker.yml`):** Passed `VOLUNDR_TOOLS_RELEASE_TAG` resolved from `volundr-tools/releases/latest/download/manifest.json` as a build arg so Docker builds automatically pull updated prebuilt tool releases without stale Buildx layer caching.
 

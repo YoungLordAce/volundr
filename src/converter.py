@@ -924,6 +924,115 @@ def ensure_squirrel_keys_txt(config: PipelineConfig) -> Path:
     return expected_keys_txt
 
 
+_SWITCH_UNKNOWN_STEM_RE = re.compile(r"^unknown(?=$|[\s_\[\(])", re.IGNORECASE)
+_SWITCH_VER_TAG_RE = re.compile(r"[\[\(]\s*v(\d+)\s*[\]\)]", re.IGNORECASE)
+
+
+def _heal_unknown_switch_output(
+    produced_path: Path,
+    item: IdentificationResult,
+    all_inputs: list[Path],
+) -> Path:
+    """
+    If `squirrel` fell back to a generic `UNKNOWN*.xci`/`.nsp` output name (e.g., when
+    `nutdb.json` is unavailable, offline, or missing a newer title), rename it cleanly
+    using Völundr's sanitized base title, Base TitleID, highest update version, and
+    `(1G+1U+...)` content summary.
+    """
+    stem = produced_path.stem.strip()
+    if not _SWITCH_UNKNOWN_STEM_RE.match(stem):
+        return produced_path
+
+    # Derive clean human title without trailing TitleID/version/site tags
+    raw_title = effective_rom_stem(item) or sanitize_rom_stem(item.primary_file.stem)
+    clean_title = re.sub(
+        r"\s*(?:[\[\(]\s*(?:01[0-9A-Fa-f]{14}|v\d+|US|USA|EU|EUR|JP|JPN|WORLD|BASE|UPD(?:ATE)?|DLC|Merged)[^\]\)]*[\]\)])",
+        "",
+        raw_title,
+        flags=re.IGNORECASE,
+    )
+    clean_title = re.sub(r"[_]+", " ", clean_title)
+    clean_title = re.sub(r"\s{2,}", " ", clean_title).strip(" -_")
+    if not clean_title:
+        return produced_path
+
+    # If squirrel kept metadata tags after `UNKNOWN` (e.g. `UNKNOWN [0100...] (1G+1U)`), preserve them
+    tail = stem[len("unknown"):].strip(" _-")
+    if tail:
+        new_stem = f"{clean_title} {tail}"
+    else:
+        from src.switch_bundler import (
+            SwitchContentRole,
+            classify_switch_title_id,
+            extract_title_ids_from_name,
+        )
+
+        family_id: str | None = None
+        max_ver = 0
+        g_cnt = 0
+        u_cnt = 0
+        d_cnt = 0
+
+        for src in all_inputs:
+            tids = extract_title_ids_from_name(src.name)
+            role_counted = False
+            for tid in tids:
+                try:
+                    fam, role = classify_switch_title_id(tid)
+                except ValueError:
+                    continue
+                if family_id is None:
+                    family_id = fam
+                if role == SwitchContentRole.BASE:
+                    g_cnt += 1
+                    role_counted = True
+                elif role == SwitchContentRole.UPDATE:
+                    u_cnt += 1
+                    role_counted = True
+                else:
+                    d_cnt += 1
+                    role_counted = True
+            if not role_counted and src == item.primary_file:
+                g_cnt += 1
+
+            for vm in _SWITCH_VER_TAG_RE.finditer(src.name):
+                try:
+                    max_ver = max(max_ver, int(vm.group(1)))
+                except ValueError:
+                    pass
+
+        parts = [clean_title]
+        if family_id:
+            parts.append(f"[{family_id}]")
+        if max_ver > 0:
+            parts.append(f"[v{max_ver}]")
+        summary_bits = []
+        if g_cnt:
+            summary_bits.append(f"{g_cnt}G")
+        if u_cnt:
+            summary_bits.append(f"{u_cnt}U")
+        if d_cnt:
+            summary_bits.append(f"{d_cnt}D")
+        if summary_bits:
+            parts.append(f"({'+'.join(summary_bits)})")
+        else:
+            parts.append("[Merged]")
+        new_stem = " ".join(parts)
+
+    safe_stem = re.sub(r'[<>:"/\\|?*]', "_", new_stem).strip(" .")
+    if not safe_stem:
+        return produced_path
+
+    healed = produced_path.with_name(f"{safe_stem}{produced_path.suffix}")
+    if healed == produced_path:
+        return produced_path
+    try:
+        produced_path.replace(healed)
+        return healed
+    except OSError:
+        return produced_path
+
+
 def _merge_switch_bundle(
     item: IdentificationResult,
     job_dir: Path,
@@ -974,9 +1083,11 @@ def _merge_switch_bundle(
     )
     if not produced:
         raise ConversionError("`squirrel` exited 0, but produced no `.xci`/`.nsp` in output folder.")
+    healed_outputs: list[Path] = []
     for p in produced:
         _verify_nonzero_output(p, "squirrel")
-    return tuple(produced)
+        healed_outputs.append(_heal_unknown_switch_output(p, item, all_inputs))
+    return tuple(healed_outputs)
 
 
 def _decompress_switch_package(

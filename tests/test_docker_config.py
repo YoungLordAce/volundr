@@ -211,5 +211,42 @@ class DockerInstallToolsTests(unittest.TestCase):
             self.assertIn("SHA-256 mismatch", str(ctx.exception))
 
 
+class SwitchUnknownOutputHealingTests(unittest.TestCase):
+    def test_heals_bare_unknown_xci_and_preserves_normal_names(self) -> None:
+        from src.converter import _heal_unknown_switch_output
+        from src.models import DetectionMethod, IdentificationResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_in = root / "Bayonetta_[010076F0049A2000][v0](axekin.com).nsp"
+            upd_in = root / "Bayonetta [010076F0049A2800][v65536][US](axekin.com).nsp"
+            base_in.write_bytes(b"base")
+            upd_in.write_bytes(b"upd")
+
+            item = IdentificationResult(
+                system_id="switch",
+                method=DetectionMethod.BINARY_MAGIC,
+                confidence="high",
+                reason="test",
+                primary_file=base_in,
+                companion_files=(upd_in,),
+                is_multifile_switch=True,
+                canonical_stem="Bayonetta [010076F0049A2000] [v0]",
+            )
+
+            unk = root / "UNKNOWN.xci"
+            unk.write_bytes(b"XCI_DATA")
+            healed = _heal_unknown_switch_output(unk, item, [base_in, upd_in])
+            self.assertEqual(healed.name, "Bayonetta [010076F0049A2000] [v65536] (1G+1U).xci")
+            self.assertTrue(healed.is_file())
+            self.assertFalse(unk.exists())
+
+            # Normal squirrel output names must stay untouched
+            normal = root / "Bayonetta [010076F0049A2000][v65536].xci"
+            normal.write_bytes(b"XCI_DATA")
+            kept = _heal_unknown_switch_output(normal, item, [base_in, upd_in])
+            self.assertEqual(kept, normal)
+
+
 if __name__ == "__main__":
     unittest.main()

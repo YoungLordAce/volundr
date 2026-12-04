@@ -62,7 +62,7 @@ RUN echo "volundr-tools release: ${VOLUNDR_TOOLS_RELEASE_TAG:-latest}" \
         --tools-root /opt/volundr-tools \
         --bin-dir /usr/local/bin \
     && chmod -R a+rX /opt/volundr-tools \
-    && chmod -R a+rwX /opt/volundr-tools/nscb/ztools
+    && chmod -R a+rwX /opt/volundr-tools/nscb
 
 # 3. Install lean Völundr Python + Web UI dependencies into isolated venv
 COPY requirements.txt requirements-web.txt /app/
