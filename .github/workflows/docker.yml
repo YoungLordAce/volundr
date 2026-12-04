@@ -53,7 +53,7 @@ jobs:
         id: tools_meta
         run: |
           BUILD_ID="$(curl -fsSL https://github.com/YoungLordAce/volundr-tools/releases/latest/download/manifest.json \
-            | python3 -c 'import json, sys; d = json.load(sys.stdin); print(f"{d.get(\"release_tag\", \"latest\")}@{d.get(\"generated_at\", \"unknown\")}")')"
+            | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d.get("release_tag", "latest") + "@" + d.get("generated_at", "unknown"))')"
           echo "build_id=${BUILD_ID}" >> "$GITHUB_OUTPUT"
           echo "Resolved volundr-tools build ID: ${BUILD_ID}"
 
