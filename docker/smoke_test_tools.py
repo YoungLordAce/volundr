@@ -212,7 +212,7 @@ def main() -> int:
         cd_cue.write_text('FILE "disc.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n', encoding="utf-8")
         out_chd = work / "disc.chd"
         _run([chdman, "createcd", "-i", str(cd_cue), "-o", str(out_chd), "-f"])
-        assert out_chd.stat().st_size > 1024
+        assert out_chd.read_bytes()[:8] == b"MComprHD", f"Invalid CHD magic: {out_chd.read_bytes()[:8]!r}"
         info_out = _run([chdman, "info", "-i", str(out_chd)])
         assert "CHD" in info_out.stdout
         out_cue2 = work / "disc_out.cue"
