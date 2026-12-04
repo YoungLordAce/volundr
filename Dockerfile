@@ -41,6 +41,7 @@ RUN dnf install -y --setopt=install_weak_deps=False \
         mame-tools \
         dolphin-emu-tool \
         dotnet-runtime-10.0 \
+        libicu \
         tzdata \
         util-linux \
         ca-certificates \
@@ -51,9 +52,9 @@ WORKDIR /app
 
 # 2. Fetch & SHA-256 verify all 7 prebuilt Linux tools from `volundr-tools`:
 #    7zz, psxpackager, squirrel (standalone PyInstaller), zarchive, cdecrypt, pkg2zip, xdelta3
-ARG VOLUNDR_TOOLS_RELEASE_TAG=""
+ARG VOLUNDR_TOOLS_BUILD_ID=""
 COPY docker/install_tools.py /app/docker/install_tools.py
-RUN echo "volundr-tools release: ${VOLUNDR_TOOLS_RELEASE_TAG:-latest}" \
+RUN echo "volundr-tools build: ${VOLUNDR_TOOLS_BUILD_ID:-latest}" \
     && ARCH_KEY="x64"; \
     if [ "$TARGETARCH" = "arm64" ]; then ARCH_KEY="arm64"; fi; \
     python3 /app/docker/install_tools.py \

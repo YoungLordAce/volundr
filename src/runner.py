@@ -184,13 +184,14 @@ def run_streaming(
     cwd: Path | None = None,
     abort_substrings: tuple[str, ...] = (),
     error_cls: type[Exception] = SubprocessExecutionError,
-) -> None:
+) -> tuple[str, ...]:
     """
     Execute a conversion subprocess while streaming live status updates (`\\r` & `\\n`)
     via `rich` without flooding the terminal. Raises `error_cls` on non-zero exit
     or if any fatal `abort_substrings` (such as `chdman` `nan% complete`) appear.
+    Returns the captured trailing output lines so callers can inspect silent tool warnings.
     """
-    tail_lines: deque[str] = deque(maxlen=25)
+    tail_lines: deque[str] = deque(maxlen=60)
     use_rich_live = has_rich() and _stdout_is_tty()
     aborted_reason: list[str] = []
 
@@ -288,6 +289,8 @@ def run_streaming(
         raise error_cls(
             f"`{Path(cmd[0]).name}` failed with exit code {ret} during {status_label}:\n  {recent}"
         )
+
+    return tuple(tail_lines)
 
 
 def run_psxpackager(

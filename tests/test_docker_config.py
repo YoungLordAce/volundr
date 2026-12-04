@@ -247,6 +247,92 @@ class SwitchUnknownOutputHealingTests(unittest.TestCase):
             kept = _heal_unknown_switch_output(normal, item, [base_in, upd_in])
             self.assertEqual(kept, normal)
 
+    def test_merge_rejects_empty_62kb_stub_and_surfaces_squirrel_output(self) -> None:
+        from dataclasses import replace
+        from src.config_loader import load_config
+        from src.converter import ConversionError, _merge_switch_bundle
+        from src.models import DetectionMethod, IdentificationResult
+
+        cfg = load_config(PROJECT_ROOT / "config.example.toml")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_sq = root / "squirrel"
+            fake_keys = root / "keys.txt"
+            fake_sq.write_bytes(b"stub")
+            fake_keys.write_text("header_key = " + "0" * 64 + "\n", encoding="utf-8")
+            cfg = replace(cfg, binaries=replace(cfg.binaries, squirrel=fake_sq, squirrel_keys=fake_keys))
+
+            base_in = root / "Bayonetta_[010076F0049A2000][v0].NSP"
+            upd_in = root / "Bayonetta_[010076F0049A2800][v65536].NSP"
+            base_in.write_bytes(b"A" * (2 * 1024 * 1024))  # 2 MiB
+            upd_in.write_bytes(b"B" * (256 * 1024))        # 256 KiB
+
+            item = IdentificationResult(
+                system_id="switch",
+                method=DetectionMethod.BINARY_MAGIC,
+                confidence="high",
+                reason="test",
+                primary_file=base_in,
+                companion_files=(upd_in,),
+                is_multifile_switch=True,
+            )
+            job_dir = root / "job"
+            job_dir.mkdir()
+
+            seen_mlist: list[str] = []
+
+            def _fake_run(cmd, status_label="", cwd=None, abort_substrings=()):
+                tfile_idx = cmd.index("-tfile") + 1
+                seen_mlist.extend(Path(cmd[tfile_idx]).read_text(encoding="utf-8").splitlines())
+                out_dir = Path(cmd[cmd.index("-o") + 1])
+                (out_dir / "UNKNOWN.xci").write_bytes(b"\x00" * 63488)  # 62 KiB empty stub
+                return ("Calculating final content:", "Exception: simulated failure", "Filename: UNKNOWN.xci")
+
+            with mock.patch("src.converter._run_streaming_subprocess", side_effect=_fake_run):
+                with self.assertRaises(ConversionError) as ctx:
+                    _merge_switch_bundle(item, job_dir, cfg)
+
+            # Verify uppercase `.NSP` was normalized to lowercase `.nsp` in mlist.txt
+            self.assertEqual(len(seen_mlist), 2)
+            self.assertTrue(all(line.endswith(".nsp") for line in seen_mlist), seen_mlist)
+            # Verify corrupt 62 KiB stub was deleted and squirrel's output was surfaced
+            self.assertFalse((job_dir / "_switch_merged" / "UNKNOWN.xci").exists())
+            self.assertIn("refusing to route corrupt stub", str(ctx.exception))
+            self.assertIn("Exception: simulated failure", str(ctx.exception))
+
+    def test_decompress_rejects_truncated_output(self) -> None:
+        from dataclasses import replace
+        from src.config_loader import load_config
+        from src.converter import ConversionError, _decompress_switch_package
+
+        cfg = load_config(PROJECT_ROOT / "config.example.toml")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_sq = root / "squirrel"
+            fake_keys = root / "keys.txt"
+            fake_sq.write_bytes(b"stub")
+            fake_keys.write_text("header_key = " + "0" * 64 + "\n", encoding="utf-8")
+            cfg = replace(cfg, binaries=replace(cfg.binaries, squirrel=fake_sq, squirrel_keys=fake_keys))
+
+            in_nsz = root / "Game [0100000000010000][v0].NSZ"
+            in_nsz.write_bytes(b"Z" * (1024 * 1024))  # 1 MiB compressed input
+            job_dir = root / "job"
+            job_dir.mkdir()
+
+            def _fake_run(cmd, status_label="", cwd=None, abort_substrings=()):
+                out_dir = Path(cmd[cmd.index("-o") + 1])
+                (out_dir / "Game.nsp").write_bytes(b"\x00" * 4096)  # truncated 4 KiB
+                return ("Exception: bad ncz header",)
+
+            with mock.patch("src.converter._run_streaming_subprocess", side_effect=_fake_run):
+                with self.assertRaises(ConversionError) as ctx:
+                    _decompress_switch_package(in_nsz, job_dir, cfg)
+
+            self.assertFalse((job_dir / "_switch_decomp" / "Game.nsp").exists())
+            self.assertIn("truncated output", str(ctx.exception))
+            self.assertIn("bad ncz header", str(ctx.exception))
+
+
 
 if __name__ == "__main__":
     unittest.main()

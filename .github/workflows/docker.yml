@@ -49,13 +49,13 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Resolve latest volundr-tools release tag (auto-busts tool cache on updates)
+      - name: Resolve latest volundr-tools build ID (auto-busts tool cache on updates)
         id: tools_meta
         run: |
-          TAG="$(curl -fsSL https://github.com/YoungLordAce/volundr-tools/releases/latest/download/manifest.json \
-            | python3 -c 'import json, sys; print(json.load(sys.stdin).get("release_tag", "latest"))')"
-          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "Resolved volundr-tools release tag: ${TAG}"
+          BUILD_ID="$(curl -fsSL https://github.com/YoungLordAce/volundr-tools/releases/latest/download/manifest.json \
+            | python3 -c 'import json, sys; d = json.load(sys.stdin); print(f"{d.get(\"release_tag\", \"latest\")}@{d.get(\"generated_at\", \"unknown\")}")')"
+          echo "build_id=${BUILD_ID}" >> "$GITHUB_OUTPUT"
+          echo "Resolved volundr-tools build ID: ${BUILD_ID}"
 
       - name: Build local image for smoke testing
         uses: docker/build-push-action@v6
@@ -66,11 +66,11 @@ jobs:
           push: false
           tags: volundr:smoke
           build-args: |
-            VOLUNDR_TOOLS_RELEASE_TAG=${{ steps.tools_meta.outputs.release_tag }}
+            VOLUNDR_TOOLS_BUILD_ID=${{ steps.tools_meta.outputs.build_id }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Smoke-test container (PUID/PGID, auto-seeded /config, all 9 tools, VOLUNDR_* env)
+      - name: Smoke-test container (PUID/PGID, auto-seeded /config, all 9 tools functionally, Web UI)
         run: |
           set -eu
           TMP_DIR="$(mktemp -d)"
@@ -100,30 +100,8 @@ jobs:
             -v "$TMP_DIR/library:/library" \
             -v "$TMP_DIR/processed:/processed" \
             -v "$TMP_DIR/quarantine:/quarantine" \
-            volundr:smoke /app/.venv/bin/python -c '
-          import main as m
-          from src.config_loader import load_config
-          cfg = load_config("/config/config.toml")
-          assert cfg.general.post_process_action.value == "delete", cfg.general.post_process_action
-          rows = {item: (status, detail) for _cat, item, status, detail in m.collect_doctor_checks(cfg)}
-          required = [
-              "7z (Archives)",
-              "chdman (PS1/PS2/PSP/Sega)",
-              "psxpackager (PS1 Multi-Disc)",
-              "DolphinTool (GC/Wii)",
-              "squirrel (Switch NSCB)",
-              "zarchive (Wii U .wua)",
-              "cdecrypt (Wii U NUS)",
-              "pkg2zip (PS Vita .pkg)",
-              "xdelta3 (ROM Patches)",
-              "library_root (linux)",
-          ]
-          for key in required:
-              st, det = rows.get(key, ("MISSING", ""))
-              assert st == "OK", f"{key}: {st} ({det})"
-          assert "VOLUNDR_* Env Overrides" in rows
-          print("All 9 tools, PUID/PGID, /config seeding, and VOLUNDR_* env overrides verified!")
-          '
+            -v "$(pwd)/docker/smoke_test_tools.py:/tmp/smoke_test_tools.py:ro" \
+            volundr:smoke /app/.venv/bin/python /tmp/smoke_test_tools.py
 
           # Verify Web UI boots cleanly on port 8787 and serves /api/health + /
           CID="$(docker run -d --rm \
@@ -237,7 +215,7 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           build-args: |
-            VOLUNDR_TOOLS_RELEASE_TAG=${{ steps.tools_meta.outputs.release_tag }}
+            VOLUNDR_TOOLS_BUILD_ID=${{ steps.tools_meta.outputs.build_id }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

@@ -3,6 +3,18 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [Unreleased]
+
+### Fixed
+- **Switch Empty 62 KB `UNKNOWN.xci` Root Cause & Data-Safety Guards (`volundr-tools`, `src/converter.py`, `src/runner.py`):**
+  - Fixed a critical Python 3.11+ `IntEnum.__str__` regression in the standalone Linux `squirrel` build (`volundr-tools`) where `str(Fs.Type.Content.META)` evaluated to `'1'` instead of `'Content.META'`, causing `NSC_Builder` to skip every NCA and silently write a 62 KB empty XCI header; also expanded `lib/Keys.py` to 32 master key slots (Switch FW 20+ support), shimmed removed `time.clock()`, and pinned `pykakasi<3.0`.
+  - Added strict output-size validation in `_merge_switch_bundle()` and `_decompress_switch_package()` that deletes incomplete/stub `.xci`/`.nsp` files instead of routing them to the library and surfaces `squirrel`'s captured trailing stdout/stderr in `ConversionError` (even when `squirrel` exits `0`).
+  - Normalized uppercase `.NSP`/`.XCI`/`.NSZ`/`.XCZ` input filenames to lowercase links before invoking `squirrel` (whose upstream extension checks are case-sensitive).
+- **Docker `psxpackager` `.NET 10` ICU Runtime Dependency & Same-Day Tool Cache Invalidation (`Dockerfile`, `.github/workflows/docker.yml`, `docker/smoke_test_tools.py`):**
+  - Added `libicu` to the Fedora 42 Docker image so `psxpackager` runs cleanly under `.NET 10` with `--setopt=install_weak_deps=False`.
+  - Switched Docker Buildx cache busting to `VOLUNDR_TOOLS_BUILD_ID` (`<release_tag>@<generated_at>`) so same-day `volundr-tools` rebuilds always refresh container binaries.
+  - Added `docker/smoke_test_tools.py` to `.github/workflows/docker.yml` so every Docker CI build runs real end-to-end functional execution tests on all 9 external tools (`7zz`, `chdman`, `psxpackager`, `dolphin-tool`, `squirrel` with a synthetic encrypted `.nsp` → `.xci` merge, `zarchive`, `cdecrypt`, `pkg2zip`, `xdelta3`) plus built-in 3DS AES crypto as non-root `PUID=99 PGID=100`.
+
 ## [0.7.1] - 2026-12-04
 
 ### Fixed

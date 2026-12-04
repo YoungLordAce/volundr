@@ -157,9 +157,9 @@ def _run_streaming_subprocess(
     status_label: str,
     cwd: Path | None = None,
     abort_substrings: tuple[str, ...] = (),
-) -> None:
+) -> tuple[str, ...]:
     """Delegate streaming subprocess execution to the unified process runner (`src/runner.py`)."""
-    run_streaming(
+    return run_streaming(
         cmd,
         status_label=status_label,
         cwd=cwd,
@@ -1033,6 +1033,41 @@ def _heal_unknown_switch_output(
         return produced_path
 
 
+def _normalize_switch_input_ext_for_squirrel(src_path: Path, link_dir: Path) -> Path:
+    """
+    NSC_Builder's `squirrel.py` uses case-sensitive `.endswith('.nsp')` / `.endswith('.xci')`
+    checks and silently skips uppercase `.NSP`/`.XCI`/`.NSZ`/`.XCZ` inputs! When an input
+    has an uppercase Switch extension, expose a lowercase link inside `link_dir` without
+    modifying the user's original file.
+    """
+    ext = src_path.suffix
+    low_ext = ext.lower()
+    if ext == low_ext or low_ext not in (".nsp", ".xci", ".nsz", ".xcz"):
+        return src_path
+
+    link_dir.mkdir(parents=True, exist_ok=True)
+    target = link_dir / f"{src_path.stem}{low_ext}"
+    if target.exists() or target.is_symlink():
+        return target
+    try:
+        os.link(src_path, target)
+        return target
+    except OSError:
+        pass
+    try:
+        target.symlink_to(src_path.resolve())
+        return target
+    except OSError:
+        shutil.copy2(src_path, target)
+        return target
+
+
+def _format_squirrel_tail(output_lines: tuple[str, ...]) -> str:
+    if not output_lines:
+        return "(no output from squirrel)"
+    return "\n  ".join(output_lines[-20:])
+
+
 def _merge_switch_bundle(
     item: IdentificationResult,
     job_dir: Path,
@@ -1048,12 +1083,17 @@ def _merge_switch_bundle(
 
     out_dir = job_dir / "_switch_merged"
     out_dir.mkdir(parents=True, exist_ok=True)
+    norm_dir = job_dir / "_switch_inputs"
     mlist_file = job_dir / "mlist.txt"
-    all_inputs = [item.primary_file, *item.companion_files]
+    raw_inputs = [item.primary_file, *item.companion_files]
+    all_inputs = [_normalize_switch_input_ext_for_squirrel(p, norm_dir) for p in raw_inputs]
     mlist_file.write_text(
         "\n".join(str(p.resolve()) for p in all_inputs) + "\n",
         encoding="utf-8",
     )
+
+    input_sizes = [p.stat().st_size for p in all_inputs if p.is_file()]
+    largest_input_bytes = max(input_sizes, default=0)
 
     target_fmt = "xci" if config.conversion.switch_merge_format == "xci" else "cnsp"
     cmd = [
@@ -1071,7 +1111,7 @@ def _merge_switch_bundle(
         "-roma", "true",
         "-dmul", "calculate",
     ]
-    _run_streaming_subprocess(
+    output_lines = _run_streaming_subprocess(
         cmd,
         status_label=f"Squirrel Multi-Merge ({len(all_inputs)} files -> .{config.conversion.switch_merge_format})",
         cwd=sq_cwd,
@@ -1082,10 +1122,35 @@ def _merge_switch_bundle(
         if p.is_file() and p.suffix.lower() in (".xci", ".nsp")
     )
     if not produced:
-        raise ConversionError("`squirrel` exited 0, but produced no `.xci`/`.nsp` in output folder.")
-    healed_outputs: list[Path] = []
+        raise ConversionError(
+            "`squirrel` exited 0, but produced no `.xci`/`.nsp` in output folder:\n  "
+            + _format_squirrel_tail(output_lines)
+        )
+
+    total_output_bytes = 0
     for p in produced:
         _verify_nonzero_output(p, "squirrel")
+        total_output_bytes += p.stat().st_size
+
+    # DATA-SAFETY GUARD: `.xci` and `.nsp` are uncompressed containers. `squirrel` catches
+    # internal exceptions (`except BaseException`) and can exit 0 after writing an empty
+    # ~62 KB `UNKNOWN.xci` header with zero NCAs inside. Reject truncated/empty merges loudly!
+    min_expected_bytes = (
+        max(512 * 1024, int(largest_input_bytes * 0.50))
+        if largest_input_bytes >= 1024 * 1024
+        else int(largest_input_bytes * 0.50)
+    )
+    if largest_input_bytes > 0 and total_output_bytes < min_expected_bytes:
+        for p in produced:
+            p.unlink(missing_ok=True)
+        raise ConversionError(
+            f"`squirrel` produced an incomplete/empty `.{config.conversion.switch_merge_format}` "
+            f"({total_output_bytes:,} bytes from {largest_input_bytes:,}-byte base input — "
+            f"refusing to route corrupt stub).\nSquirrel output:\n  {_format_squirrel_tail(output_lines)}"
+        )
+
+    healed_outputs: list[Path] = []
+    for p in produced:
         healed_outputs.append(_heal_unknown_switch_output(p, item, all_inputs))
     return tuple(healed_outputs)
 
@@ -1100,14 +1165,16 @@ def _decompress_switch_package(
 
     out_dir = job_dir / "_switch_decomp"
     out_dir.mkdir(parents=True, exist_ok=True)
+    effective_input = _normalize_switch_input_ext_for_squirrel(input_path, job_dir / "_switch_inputs")
+    input_bytes = effective_input.stat().st_size if effective_input.is_file() else 0
 
     if sq_name == "nsz":
-        cmd = [*base_cmd, "-D", "-o", str(out_dir.resolve()), str(input_path.resolve())]
+        cmd = [*base_cmd, "-D", "-o", str(out_dir.resolve()), str(effective_input.resolve())]
     else:
         ensure_squirrel_keys_txt(config)
-        cmd = [*base_cmd, "-dcpr", str(input_path.resolve()), "-o", str(out_dir.resolve())]
+        cmd = [*base_cmd, "-dcpr", str(effective_input.resolve()), "-o", str(out_dir.resolve())]
 
-    _run_streaming_subprocess(
+    output_lines = _run_streaming_subprocess(
         cmd,
         status_label=f"Decompressing Switch package: {input_path.name}",
         cwd=sq_cwd,
@@ -1118,9 +1185,21 @@ def _decompress_switch_package(
         if p.is_file() and p.suffix.lower() in (".nsp", ".xci")
     )
     if not produced:
-        raise ConversionError(f"Decompression produced no `.nsp`/`.xci` output for `{input_path.name}`.")
-    _verify_nonzero_output(produced[0], sq_name)
-    return produced[0]
+        raise ConversionError(
+            f"Decompression produced no `.nsp`/`.xci` output for `{input_path.name}`:\n  "
+            + _format_squirrel_tail(output_lines)
+        )
+    out_file = produced[0]
+    _verify_nonzero_output(out_file, sq_name)
+    out_bytes = out_file.stat().st_size
+    if input_bytes > 0 and out_bytes < int(input_bytes * 0.90):
+        out_file.unlink(missing_ok=True)
+        raise ConversionError(
+            f"Switch decompression produced a truncated output ({out_bytes:,} bytes < "
+            f"{input_bytes:,}-byte compressed input `{input_path.name}`):\n  "
+            + _format_squirrel_tail(output_lines)
+        )
+    return out_file
 
 
 def _link_or_copy_file(src_file: Path, dst_file: Path) -> None:
