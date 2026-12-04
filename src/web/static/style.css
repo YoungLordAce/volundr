@@ -281,6 +281,10 @@ code {
   vertical-align: top;
   word-break: break-word;
 }
+.data-table td.col-time {
+  white-space: nowrap;
+  word-break: normal;
+}
 .empty-cell { text-align: center; color: var(--muted); padding: 22px !important; }
 
 /* Badges */

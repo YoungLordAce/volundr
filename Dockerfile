@@ -51,8 +51,10 @@ WORKDIR /app
 
 # 2. Fetch & SHA-256 verify all 7 prebuilt Linux tools from `volundr-tools`:
 #    7zz, psxpackager, squirrel (standalone PyInstaller), zarchive, cdecrypt, pkg2zip, xdelta3
+ARG VOLUNDR_TOOLS_RELEASE_TAG=""
 COPY docker/install_tools.py /app/docker/install_tools.py
-RUN ARCH_KEY="x64"; \
+RUN echo "volundr-tools release: ${VOLUNDR_TOOLS_RELEASE_TAG:-latest}" \
+    && ARCH_KEY="x64"; \
     if [ "$TARGETARCH" = "arm64" ]; then ARCH_KEY="arm64"; fi; \
     python3 /app/docker/install_tools.py \
         --manifest-url "$VOLUNDR_TOOLS_MANIFEST_URL" \

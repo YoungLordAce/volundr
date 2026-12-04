@@ -49,6 +49,14 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Resolve latest volundr-tools release tag (auto-busts tool cache on updates)
+        id: tools_meta
+        run: |
+          TAG="$(curl -fsSL https://github.com/YoungLordAce/volundr-tools/releases/latest/download/manifest.json \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin).get("release_tag", "latest"))')"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved volundr-tools release tag: ${TAG}"
+
       - name: Build local image for smoke testing
         uses: docker/build-push-action@v6
         with:
@@ -57,6 +65,8 @@ jobs:
           load: true
           push: false
           tags: volundr:smoke
+          build-args: |
+            VOLUNDR_TOOLS_RELEASE_TAG=${{ steps.tools_meta.outputs.release_tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -226,6 +236,8 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            VOLUNDR_TOOLS_RELEASE_TAG=${{ steps.tools_meta.outputs.release_tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

@@ -3,6 +3,12 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [Unreleased]
+
+### Fixed
+- **Web UI Copy Log over HTTP & Timestamp Wrapping (`src/web/static/app.js`, `src/web/static/index.html`, `src/web/static/style.css`):** Added a `textarea` + `document.execCommand("copy")` clipboard fallback so **Copy Log** works on plain `http://<nas-ip>:8787` LAN/Tailscale origins where browsers disable `navigator.clipboard`, and prevented `Recent Activity` timestamps from wrapping across two lines.
+- **Automatic `volundr-tools` Docker Layer Cache Invalidation (`Dockerfile`, `.github/workflows/docker.yml`):** Passed `VOLUNDR_TOOLS_RELEASE_TAG` resolved from `volundr-tools/releases/latest/download/manifest.json` as a build arg so Docker builds automatically pull updated prebuilt tool releases without stale Buildx layer caching.
+
 ## [0.7.0] - 2026-12-04
 
 ### Added

@@ -19,6 +19,32 @@
     setTimeout(() => el.remove(), 3500);
   }
 
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise((resolve, reject) => {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try {
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (ok) resolve();
+        else reject(new Error("Clipboard copy was blocked by the browser."));
+      } catch (err) {
+        document.body.removeChild(ta);
+        reject(err);
+      }
+    });
+  }
+
   async function apiJson(url, opts = {}) {
     const res = await fetch(url, opts);
     const data = await res.json().catch(() => ({}));
@@ -102,7 +128,7 @@
       .map(
         (r) =>
           `<tr>` +
-          `<td><code>${esc(r.time)}</code></td>` +
+          `<td class="col-time"><code>${esc(r.time)}</code></td>` +
           `<td>${esc(r.source)}</td>` +
           `<td><span class="badge ${statusBadgeClass(r.status)}">${esc(r.status)}</span></td>` +
           `<td>${esc(r.detail)}</td>` +
@@ -157,9 +183,10 @@
 
   $("btn-copy-log").addEventListener("click", () => {
     const txt = $("live-log").innerText;
-    if (navigator.clipboard) {
-      navigator.clipboard.writeText(txt).then(() => toast("Log copied to clipboard."));
-    }
+    if (!txt.trim()) return toast("Log is empty.", "err");
+    copyText(txt)
+      .then(() => toast("Log copied to clipboard."))
+      .catch((err) => toast(`Copy failed: ${err.message}`, "err"));
   });
 
   $("btn-clear-log").addEventListener("click", async () => {
