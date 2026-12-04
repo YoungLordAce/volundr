@@ -409,11 +409,129 @@ def _as_str_list(value: Any, field_name: str) -> list[str]:
     raise ConfigError(f"Expected string or list of strings for `{field_name}`, got {type(value).__name__}.")
 
 
+# Declarative mapping of `VOLUNDR_*` environment variable overrides onto config sections.
+# Format: (section_name, key_name, env_var_name, kind) where kind in {"str", "bool", "int", "float"}.
+ENV_OVERRIDE_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    # [general]
+    ("general", "post_process_action", "VOLUNDR_POST_PROCESS_ACTION", "str"),
+    ("general", "stability_poll_seconds", "VOLUNDR_STABILITY_POLL_SECONDS", "float"),
+    ("general", "stability_checks_required", "VOLUNDR_STABILITY_CHECKS_REQUIRED", "int"),
+    ("general", "min_free_staging_gb", "VOLUNDR_MIN_FREE_STAGING_GB", "float"),
+    ("general", "auto_register_builtin_systems", "VOLUNDR_AUTO_REGISTER_BUILTIN_SYSTEMS", "bool"),
+    # [paths]
+    ("paths", "watch_dir", "VOLUNDR_WATCH_DIR", "str"),
+    ("paths", "staging_dir", "VOLUNDR_STAGING_DIR", "str"),
+    ("paths", "processed_dir", "VOLUNDR_PROCESSED_DIR", "str"),
+    ("paths", "quarantine_dir", "VOLUNDR_QUARANTINE_DIR", "str"),
+    ("paths", "library_root", "VOLUNDR_LIBRARY_ROOT", "str"),
+    # [conversion]
+    ("conversion", "psx_multidisc_pbp", "VOLUNDR_PSX_MULTIDISC_PBP", "bool"),
+    ("conversion", "psx_pbp_compression_level", "VOLUNDR_PSX_PBP_COMPRESSION_LEVEL", "int"),
+    ("conversion", "psp_to_chd", "VOLUNDR_PSP_TO_CHD", "bool"),
+    ("conversion", "psp_hunk_size", "VOLUNDR_PSP_HUNK_SIZE", "int"),
+    ("conversion", "rvz_block_size", "VOLUNDR_RVZ_BLOCK_SIZE", "int"),
+    ("conversion", "rvz_compression", "VOLUNDR_RVZ_COMPRESSION", "str"),
+    ("conversion", "rvz_compression_level", "VOLUNDR_RVZ_COMPRESSION_LEVEL", "int"),
+    ("conversion", "switch_merge_format", "VOLUNDR_SWITCH_MERGE_FORMAT", "str"),
+    ("conversion", "decompress_nsz", "VOLUNDR_DECOMPRESS_NSZ", "bool"),
+    ("conversion", "rename_3ds_to_cci", "VOLUNDR_RENAME_3DS_TO_CCI", "bool"),
+    ("conversion", "cia_games_to_cci", "VOLUNDR_CIA_GAMES_TO_CCI", "bool"),
+    ("conversion", "cia_subdir", "VOLUNDR_CIA_SUBDIR", "str"),
+    ("conversion", "generate_m3u", "VOLUNDR_GENERATE_M3U", "bool"),
+    ("conversion", "multidisc_subdir", "VOLUNDR_MULTIDISC_SUBDIR", "str"),
+    ("conversion", "wiiu_to_wua", "VOLUNDR_WIIU_TO_WUA", "bool"),
+    ("conversion", "vita_repack_zip", "VOLUNDR_VITA_REPACK_ZIP", "bool"),
+    ("conversion", "vita_addons_subdir", "VOLUNDR_VITA_ADDONS_SUBDIR", "str"),
+    ("conversion", "deinterleave_smd", "VOLUNDR_DEINTERLEAVE_SMD", "bool"),
+    ("conversion", "strip_pce_header", "VOLUNDR_STRIP_PCE_HEADER", "bool"),
+)
+
+
+def _parse_env_value(env_name: str, raw: str, kind: str) -> Any:
+    cleaned = raw.strip()
+    if kind == "str":
+        return cleaned
+    if kind == "bool":
+        low = cleaned.lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+        raise ConfigError(
+            f"Invalid boolean environment variable `{env_name}` = {raw!r}. "
+            "Expected one of: true, false, 1, 0, yes, no, on, off."
+        )
+    if kind == "int":
+        try:
+            return int(cleaned)
+        except ValueError as exc:
+            raise ConfigError(
+                f"Invalid integer environment variable `{env_name}` = {raw!r}."
+            ) from exc
+    if kind == "float":
+        try:
+            return float(cleaned)
+        except ValueError as exc:
+            raise ConfigError(
+                f"Invalid numeric environment variable `{env_name}` = {raw!r}."
+            ) from exc
+    raise ConfigError(f"Unsupported env override kind {kind!r} for `{env_name}`.")
+
+
+def get_active_env_overrides(environ: dict[str, str] | None = None) -> dict[str, str]:
+    """
+    Return a mapping of `'<section>.<key>' -> '<ENV_VAR_NAME>'` for every non-empty
+    `VOLUNDR_*` override currently set in the environment.
+    """
+    env = os.environ if environ is None else environ
+    active: dict[str, str] = {}
+    for section, key, env_name, _kind in ENV_OVERRIDE_SPECS:
+        raw = env.get(env_name)
+        if raw is not None and raw.strip():
+            active[f"{section}.{key}"] = env_name
+    return active
+
+
+def _apply_env_overrides(
+    raw_data: dict[str, Any],
+    platform_key: str,
+    environ: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Overlay non-empty `VOLUNDR_*` environment variables onto parsed TOML data."""
+    env = os.environ if environ is None else environ
+    merged: dict[str, Any] = dict(raw_data)
+    for section, key, env_name, kind in ENV_OVERRIDE_SPECS:
+        raw = env.get(env_name)
+        if raw is None or not raw.strip():
+            continue
+        parsed = _parse_env_value(env_name, raw, kind)
+        sec_table = merged.get(section)
+        sec_copy = dict(sec_table) if isinstance(sec_table, dict) else {}
+        if section == "paths" and key == "library_root":
+            # Override platform-specific table too so `[paths.linux].library_root` doesn't shadow ENV
+            plat_table = sec_copy.get(platform_key)
+            plat_copy = dict(plat_table) if isinstance(plat_table, dict) else {}
+            plat_copy[key] = parsed
+            sec_copy[platform_key] = plat_copy
+        else:
+            sec_copy[key] = parsed
+            if section == "paths":
+                plat_table = sec_copy.get(platform_key)
+                if isinstance(plat_table, dict) and key in plat_table:
+                    plat_copy = dict(plat_table)
+                    plat_copy[key] = parsed
+                    sec_copy[platform_key] = plat_copy
+        merged[section] = sec_copy
+    return merged
+
+
 def load_config(
     config_path: str | Path = "config.toml",
     platform_override: str | None = None,
+    *,
+    apply_env: bool = True,
 ) -> PipelineConfig:
-    """Parse, validate, and resolve `config.toml` into an immutable `PipelineConfig`."""
+    """Parse, validate, and resolve `config.toml` (with optional `VOLUNDR_*` env overrides) into an immutable `PipelineConfig`."""
     cfg_file = Path(config_path).expanduser().resolve()
     if not cfg_file.is_file():
         raise MissingConfigError(_format_missing_config_message(cfg_file))
@@ -428,6 +546,8 @@ def load_config(
 
     project_root = cfg_file.parent
     platform_key = detect_platform_key(platform_override)
+    if apply_env:
+        raw_data = _apply_env_overrides(raw_data, platform_key)
 
     # 1. [general]
     gen_raw = raw_data.get("general", {})
@@ -781,7 +901,7 @@ def save_basic_settings(
     try:
         tmp_file.write_text(text, encoding="utf-8")
         # Validate full schema & path-overlap rules on temp file before replacing live config.toml
-        load_config(tmp_file, platform_override=platform_key)
+        load_config(tmp_file, platform_override=platform_key, apply_env=False)
         os.replace(tmp_file, cfg_file)
     except Exception as exc:
         tmp_file.unlink(missing_ok=True)
@@ -832,7 +952,7 @@ def save_advanced_settings(
     try:
         tmp_file.write_text(text, encoding="utf-8")
         # Validate full schema rules on temp file before replacing the live config.toml
-        load_config(tmp_file)
+        load_config(tmp_file, apply_env=False)
         os.replace(tmp_file, cfg_file)
     except Exception as exc:
         tmp_file.unlink(missing_ok=True)

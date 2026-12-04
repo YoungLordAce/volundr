@@ -1,6 +1,7 @@
 # <img src="docs/assets/logo.svg" alt="Völundr icon" width="36" align="absmiddle"> Völundr
 
 [![Documentation](https://img.shields.io/badge/docs-github.io-blue)](https://younglordace.github.io/volundr/)
+[![Docker Hub](https://img.shields.io/badge/docker-revenance%2Fvolundr-2496ED?logo=docker&logoColor=white)](https://hub.docker.com/r/revenance/volundr)
 [![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue)](LICENSE)
 
 **Automatic ROM Forge — drop raw ROM archives in → forge clean, compressed, emulator-ready games sorted into your library automatically.**
@@ -61,7 +62,40 @@ chmod +x start_volundr.sh
 ```
 `start_volundr.sh` automatically creates `.venv`, installs dependencies, and launches the Desktop GUI with the built-in **Setup Wizard** (which downloads prebuilt Linux tools from `volundr-tools`, auto-detects native & Flatpak emulator keys, and can create Application Menu & Desktop `.desktop` launchers).
 
-> **Running on a NAS or Headless Server?** The included [`Dockerfile`](Dockerfile) pre-installs almost every CLI tool automatically. See the **[Docker & NAS Guide](https://younglordace.github.io/volundr/docker-nas/)**.
+### Docker / NAS (Unraid, Synology, TrueNAS, Portainer)
+
+Pre-built images with **all 9 external CLI tools** already bundled and SHA-256 verified are published to **Docker Hub** (`revenance/volundr:latest`) and **GHCR** (`ghcr.io/younglordace/volundr:latest`) — no Git clone or local build required.
+
+Save as `docker-compose.yml` (or copy [`docker/docker-compose.example.yml`](docker/docker-compose.example.yml)) and replace the host paths on the left side of each `:`:
+
+```yaml
+services:
+  volundr:
+    image: revenance/volundr:latest
+    container_name: volundr
+    restart: unless-stopped
+    environment:
+      - PUID=1000        # Unraid: 99 | Linux: run `id`
+      - PGID=1000        # Unraid: 100
+      - UMASK=002
+      - TZ=UTC
+    volumes:
+      - /path/to/appdata/volundr:/config
+      - /path/to/games/drop:/drop
+      - /path/to/games/library/roms:/library
+      - /path/to/games/processed:/processed
+      - /path/to/games/quarantine:/quarantine
+      # Optional: mount /staging on an SSD/NVMe cache for faster disc compression
+      # - /path/to/cache/volundr-staging:/staging
+```
+
+```bash
+docker compose up -d
+docker exec volundr volundr doctor   # Verify all tools & write permissions
+docker logs -f volundr               # Watch live forging output
+```
+
+> **Need a tailored setup for Unraid, Synology, or TrueNAS?** Use the **[Interactive Compose Builder & Docker Guide](https://younglordace.github.io/volundr/docker-nas/#interactive-compose-builder)** — enter your paths once to generate a ready-to-paste `docker-compose.yml`, `docker run` command, or Unraid container mapping.
 
 ---
 

@@ -1,17 +1,22 @@
 # ==============================================================================
 # Völundr — Docker Container Configuration Example
 # ==============================================================================
-# QUICK START (Docker / Headless NAS Deployment):
-#   1. Copy this file to `config.docker.toml` (gitignored so local tweaks stay private).
-#   2. In most Docker Compose setups, you DO NOT need to edit the container paths below —
-#      instead, bind-mount your host folders to:
-#        - `/app/drop`       (watch_dir — where you or ROMarr drop incoming ROMs)
-#        - `/library`        (library_root — destination ROM library on your NAS/server)
-#        - `/app/processed`  (completed originals when `post_process_action = "move"`)
-#        - `/app/quarantine` (unidentified or encrypted files needing attention)
-#        - `/app/tools`      (optional read-only mount for keys, `psxpackager`, `PSV_*.tsv`)
-#   3. Verify inside the container with:
-#        docker exec volundr /app/.venv/bin/python /app/main.py --config /app/config.docker.toml doctor
+# QUICK START (Docker / Headless NAS / Unraid Deployment):
+#   On first container boot, this file is automatically copied to `/config/config.toml`
+#   if no config exists yet. You normally DO NOT need to edit container paths below —
+#   instead, bind-mount your host folders in `docker-compose.yml` (or Unraid) to:
+#     - `/config`      (persistent `config.toml` + optional keys in `/config/tools/`)
+#     - `/drop`        (watch_dir — where you or ROMarr drop incoming ROMs)
+#     - `/library`     (library_root — destination ROM library on your NAS/server)
+#     - `/processed`   (completed originals when `post_process_action = "move"`)
+#     - `/quarantine`  (unidentified or encrypted items needing attention)
+#     - `/staging`     (optional fast SSD/NVMe cache for temporary conversions)
+#
+#   Any `[general]`, `[paths]`, or `[conversion]` setting below can also be overridden
+#   at runtime via `VOLUNDR_*` environment variables (e.g. `VOLUNDR_POST_PROCESS_ACTION=delete`).
+#
+#   Verify inside the container anytime with:
+#     docker exec volundr volundr doctor
 #
 # Kept separate from `config.toml` so desktop/workstation configs stay untouched.
 
@@ -25,10 +30,10 @@ auto_register_builtin_systems = true
 
 [paths]
 # Container-internal paths (bind-mount host volumes here in `docker-compose.yml`)
-watch_dir = "/app/drop"
-staging_dir = "/app/.staging"
-processed_dir = "/app/processed"
-quarantine_dir = "/app/quarantine"
+watch_dir = "/drop"
+staging_dir = "/staging"
+processed_dir = "/processed"
+quarantine_dir = "/quarantine"
 
 [paths.linux]
 # Bind-mount your host ROM library directory to `/library` in Docker Compose
@@ -36,27 +41,48 @@ library_root = "/library"
 auto_mount_smb = false
 
 [binaries.linux]
-# Pre-installed inside the Dockerfile image (`7zz`, `chdman`, `dolphin-tool`, `zarchive`,
-# `cdecrypt`, `pkg2zip`, `squirrel.py`), plus optional host-mounted tools/keys under `/app/tools/`.
+# All 9 external CLI tools come pre-installed inside the Docker image
+# (`chdman` & `dolphin-tool` from Fedora repos; `7zz`, `psxpackager`, `squirrel`,
+# `zarchive`, `cdecrypt`, `pkg2zip`, `xdelta3` SHA-256 verified from `volundr-tools`).
+# Optional user-supplied keys live under `/config/tools/` (resolved via `./tools/...`).
 seven_zip = ["/usr/local/bin/7zz", "7zz"]
 chdman = ["/usr/bin/chdman", "chdman"]
 dolphin_tool = ["/usr/bin/dolphin-tool", "dolphin-tool"]
-squirrel = ["/opt/nscb/ztools/squirrel.py", "nsz"]
+squirrel = [
+    "/opt/volundr-tools/nscb/ztools/squirrel",
+    "/opt/nscb/ztools/squirrel.py",
+    "squirrel",
+]
 squirrel_keys = [
+    "./tools/nscb/ztools/keys.txt",
+    "./tools/nscb/ztools/prod.keys",
+    "./tools/nscb/prod.keys",
     "/app/tools/nscb/ztools/keys.txt",
     "/app/tools/nscb/ztools/prod.keys",
     "/app/tools/nscb/prod.keys",
 ]
-psxpackager = ["/app/tools/psxpackager/psxpackager", "psxpackager"]
+psxpackager = [
+    "/opt/volundr-tools/psxpackager/psxpackager",
+    "./tools/psxpackager/psxpackager",
+    "/app/tools/psxpackager/psxpackager",
+    "psxpackager",
+]
 ctr_keys = [
+    "./tools/3ds/aes_keys.txt",
+    "./tools/3ds/boot9.bin",
+    "./tools/3ds/keys.txt",
     "/app/tools/3ds/aes_keys.txt",
     "/app/tools/3ds/boot9.bin",
     "/app/tools/3ds/keys.txt",
 ]
-zarchive = ["/app/tools/wiiu/zarchive", "/usr/local/bin/zarchive", "/usr/bin/zarchive", "zarchive"]
-cdecrypt = ["/app/tools/wiiu/cdecrypt", "/usr/local/bin/cdecrypt", "/usr/bin/cdecrypt", "cdecrypt"]
-pkg2zip = ["/app/tools/psvita/pkg2zip", "/usr/local/bin/pkg2zip", "/usr/bin/pkg2zip", "pkg2zip"]
-xdelta3 = ["/app/tools/xdelta3/xdelta3", "/usr/local/bin/xdelta3", "/usr/bin/xdelta3", "xdelta3"]
+ctr_seeddb = [
+    "./tools/3ds/seeddb.bin",
+    "/app/tools/3ds/seeddb.bin",
+]
+zarchive = ["/usr/local/bin/zarchive", "/usr/bin/zarchive", "zarchive"]
+cdecrypt = ["/usr/local/bin/cdecrypt", "/usr/bin/cdecrypt", "cdecrypt"]
+pkg2zip = ["/usr/local/bin/pkg2zip", "/usr/bin/pkg2zip", "pkg2zip"]
+xdelta3 = ["/usr/local/bin/xdelta3", "/usr/bin/xdelta3", "xdelta3"]
 
 [conversion]
 psx_multidisc_pbp = true

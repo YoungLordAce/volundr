@@ -1,0 +1,209 @@
+name: Publish Docker Image
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "docker/**"
+      - "config.docker.example.toml"
+      - "requirements.txt"
+      - "main.py"
+      - "src/**"
+      - ".github/workflows/docker.yml"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional extra tag (leave blank to publish :latest)"
+        required: false
+        default: ""
+      dry_run:
+        description: "Build and smoke-test only without pushing to registries"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test-publish:
+    name: Build, Smoke-Test & Publish (linux/amd64)
+    runs-on: ubuntu-latest
+    env:
+      GHCR_IMAGE: ghcr.io/younglordace/volundr
+      DOCKERHUB_REPO_NAME: volundr
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build local image for smoke testing
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: volundr:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test container (PUID/PGID, auto-seeded /config, all 9 tools, VOLUNDR_* env)
+        run: |
+          set -eu
+          TMP_DIR="$(mktemp -d)"
+          mkdir -p "$TMP_DIR/config" "$TMP_DIR/drop" "$TMP_DIR/library" "$TMP_DIR/processed" "$TMP_DIR/quarantine"
+          chmod 777 "$TMP_DIR/config" "$TMP_DIR/drop" "$TMP_DIR/library" "$TMP_DIR/processed" "$TMP_DIR/quarantine"
+
+          docker run --rm \
+            -e COLUMNS=160 \
+            -e PUID=99 \
+            -e PGID=100 \
+            -e VOLUNDR_POST_PROCESS_ACTION=delete \
+            -v "$TMP_DIR/config:/config" \
+            -v "$TMP_DIR/drop:/drop" \
+            -v "$TMP_DIR/library:/library" \
+            -v "$TMP_DIR/processed:/processed" \
+            -v "$TMP_DIR/quarantine:/quarantine" \
+            volundr:smoke doctor
+
+          test -f "$TMP_DIR/config/config.toml"
+
+          docker run --rm \
+            -e PUID=99 \
+            -e PGID=100 \
+            -e VOLUNDR_POST_PROCESS_ACTION=delete \
+            -v "$TMP_DIR/config:/config" \
+            -v "$TMP_DIR/drop:/drop" \
+            -v "$TMP_DIR/library:/library" \
+            -v "$TMP_DIR/processed:/processed" \
+            -v "$TMP_DIR/quarantine:/quarantine" \
+            volundr:smoke /app/.venv/bin/python -c '
+          import main as m
+          from src.config_loader import load_config
+          cfg = load_config("/config/config.toml")
+          assert cfg.general.post_process_action.value == "delete", cfg.general.post_process_action
+          rows = {item: (status, detail) for _cat, item, status, detail in m.collect_doctor_checks(cfg)}
+          required = [
+              "7z (Archives)",
+              "chdman (PS1/PS2/PSP/Sega)",
+              "psxpackager (PS1 Multi-Disc)",
+              "DolphinTool (GC/Wii)",
+              "squirrel (Switch NSCB)",
+              "zarchive (Wii U .wua)",
+              "cdecrypt (Wii U NUS)",
+              "pkg2zip (PS Vita .pkg)",
+              "xdelta3 (ROM Patches)",
+              "library_root (linux)",
+          ]
+          for key in required:
+              st, det = rows.get(key, ("MISSING", ""))
+              assert st == "OK", f"{key}: {st} ({det})"
+          assert "VOLUNDR_* Env Overrides" in rows
+          print("All 9 tools, PUID/PGID, /config seeding, and VOLUNDR_* env overrides verified!")
+          '
+          rm -rf "$TMP_DIR"
+
+      - name: Determine whether to publish
+        id: publish_gate
+        env:
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          SHOULD_PUSH="false"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            SHOULD_PUSH="true"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" != "true" ]; then
+            SHOULD_PUSH="true"
+          fi
+          echo "should_push=${SHOULD_PUSH}" >> "$GITHUB_OUTPUT"
+
+          HAS_DH="false"
+          if [ -n "${DH_USER}" ] && [ -n "${DH_TOKEN}" ]; then
+            HAS_DH="true"
+          fi
+          echo "has_dockerhub=${HAS_DH}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        if: steps.publish_gate.outputs.should_push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: steps.publish_gate.outputs.should_push == 'true' && steps.publish_gate.outputs.has_dockerhub == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Compute image tags & OCI labels
+        id: meta
+        if: steps.publish_gate.outputs.should_push == 'true'
+        env:
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          HAS_DH: ${{ steps.publish_gate.outputs.has_dockerhub }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          IMAGES="${GHCR_IMAGE}"
+          if [ "${HAS_DH}" = "true" ]; then
+            IMAGES="${IMAGES} ${DH_USER}/${DOCKERHUB_REPO_NAME}"
+          fi
+
+          TAG_SUFFIXES="latest"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            REF_TAG="${{ github.ref_name }}"
+            CLEAN_VER="${REF_TAG#v}"
+            MINOR_VER="$(printf '%s' "$CLEAN_VER" | awk -F. '{print $1 "." $2}')"
+            TAG_SUFFIXES="latest ${CLEAN_VER} ${MINOR_VER}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            CLEAN_INPUT="${INPUT_TAG#v}"
+            TAG_SUFFIXES="latest ${CLEAN_INPUT}"
+          fi
+
+          ALL_TAGS=""
+          for img in $IMAGES; do
+            for suf in $TAG_SUFFIXES; do
+              ALL_TAGS="${ALL_TAGS}${img}:${suf}"$'\n'
+            done
+          done
+
+          {
+            echo "tags<<EOF"
+            printf '%s' "$ALL_TAGS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Push multi-registry image (GHCR + Docker Hub)
+        if: steps.publish_gate.outputs.should_push == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Sync Docker Hub repository description
+        if: steps.publish_gate.outputs.should_push == 'true' && steps.publish_gate.outputs.has_dockerhub == 'true'
+        uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.DOCKERHUB_REPO_NAME }}
+          short-description: "Automatic ROM Forge — binary-first ROM ingestion, compression, and Syncthing-safe NAS routing across 49 consoles."
+          readme-filepath: ./docker/DOCKERHUB.md

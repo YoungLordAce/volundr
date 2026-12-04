@@ -1,0 +1,53 @@
+# ==============================================================================
+# Völundr — Automatic ROM Forge (Docker Compose Example)
+# ==============================================================================
+# Quick Start:
+#   1. Copy this file to `docker-compose.yml` and adjust the host paths on the
+#      LEFT side of each `:` to match your server/NAS folders.
+#   2. Set PUID / PGID to match your host user (Unraid: 99 / 100; Linux: `id`).
+#   3. Run:
+#        docker compose up -d
+#        docker exec volundr volundr doctor
+#        docker logs -f volundr
+#
+# Need a tailored file for Unraid, Synology, or TrueNAS?
+# Use the Interactive Compose Builder:
+#   https://younglordace.github.io/volundr/docker-nas/#interactive-compose-builder
+# ==============================================================================
+
+services:
+  volundr:
+    # Docker Hub (recommended) — or use: ghcr.io/younglordace/volundr:latest
+    image: revenance/volundr:latest
+    container_name: volundr
+    restart: unless-stopped
+
+    environment:
+      # Match your NAS/host file owner so Samba & Syncthing permissions stay clean
+      # (Unraid: PUID=99, PGID=100 | Standard Linux: 1000 / 1000)
+      - PUID=1000
+      - PGID=1000
+      - UMASK=002
+      - TZ=UTC
+
+      # Optional VOLUNDR_* overrides (leave commented to manage via /config/config.toml)
+      # - VOLUNDR_POST_PROCESS_ACTION=move     # "move" or "delete"
+      # - VOLUNDR_SWITCH_MERGE_FORMAT=xci      # "xci" or "nsp"
+      # - VOLUNDR_PSX_MULTIDISC_PBP=true
+      # - VOLUNDR_PSP_TO_CHD=true
+      # - VOLUNDR_CIA_GAMES_TO_CCI=true
+      # - VOLUNDR_WIIU_TO_WUA=true
+
+    volumes:
+      # Persistent config.toml + optional user-supplied console keys (/config/tools/...)
+      - /path/to/appdata/volundr:/config
+      # Watched intake folder where you (or ROMarr) drop raw ROMs / archives
+      - /path/to/games/drop:/drop
+      # Destination ROM library (system subfolders like psx/, switch/, gba/ created here)
+      - /path/to/games/library/roms:/library
+      # Originals moved here after verified forging (when post_process_action = "move")
+      - /path/to/games/processed:/processed
+      # Unidentified or encrypted files needing attention
+      - /path/to/games/quarantine:/quarantine
+      # Optional: point /staging to a fast SSD/NVMe cache for quicker disc compression
+      # - /path/to/fast-cache/volundr-staging:/staging

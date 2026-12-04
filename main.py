@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace as dataclass_replace
 from datetime import datetime
+import os
 from pathlib import Path
 import shutil
 import signal
@@ -24,6 +25,7 @@ from src.config_loader import (
     ConfigError,
     check_seven_zip_supports_rar,
     ensure_local_directories,
+    get_active_env_overrides,
     load_config,
     try_mount_smb_if_needed,
 )
@@ -55,6 +57,14 @@ from src.runner import clear_module_cache, has_module as _has_module
 from src.watcher import PipelineWatcher, purge_stale_staging, scan_watch_dir_once
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config.toml"
+
+
+def resolve_default_config_path() -> Path:
+    """Return `VOLUNDR_CONFIG` env path when set, otherwise `<project_root>/config.toml`."""
+    env_cfg = os.environ.get("VOLUNDR_CONFIG", "").strip()
+    if env_cfg:
+        return Path(env_cfg).expanduser()
+    return DEFAULT_CONFIG_PATH
 
 
 def _probe_write_access(directory: Path) -> tuple[bool, str]:
@@ -95,6 +105,14 @@ def collect_doctor_checks(config: PipelineConfig) -> list[tuple[str, str, str, s
         "OK" if py_ok else "FAIL",
         f"{sys.version.split()[0]} ({sys.executable})",
     ))
+    env_overrides = get_active_env_overrides()
+    if env_overrides:
+        checks.append((
+            "Runtime",
+            "VOLUNDR_* Env Overrides",
+            "OK",
+            ", ".join(sorted(env_overrides.values())),
+        ))
     for pkg in ("watchdog", "rich"):
         installed = _has_module(pkg)
         checks.append((
@@ -728,12 +746,13 @@ def build_parser() -> argparse.ArgumentParser:
         prog="volundr",
         description="Völundr — Universal Automated ROM Ingestion Pipeline",
     )
+    default_cfg = resolve_default_config_path()
     parser.add_argument(
         "-c",
         "--config",
         type=Path,
-        default=DEFAULT_CONFIG_PATH,
-        help=f"Path to config.toml (default: {DEFAULT_CONFIG_PATH})",
+        default=default_cfg,
+        help=f"Path to config.toml (default: {default_cfg}; or set VOLUNDR_CONFIG)",
     )
     parser.add_argument(
         "--version",

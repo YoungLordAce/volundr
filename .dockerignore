@@ -10,7 +10,13 @@ __pycache__/
 .stfolder/
 .stversions/
 .stignore
+.stignore_shared
 config.toml
+config.docker.toml
+docker-compose.yml
+docker-compose.override.yml
+docker/docker-compose.example.yml
+docker/DOCKERHUB.md
 drop/
 .staging/
 processed/
@@ -28,6 +34,7 @@ zensical.toml
 src/gui/
 volundr_gui.pyw
 Start Volundr.bat
+start_volundr.sh
 requirements-gui.txt
 *.log
 *.tmp

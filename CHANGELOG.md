@@ -3,6 +3,16 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [Unreleased]
+
+### Added
+- **Pre-Built Docker Hub & GHCR Images, `volundr-tools` Container Build, `PUID`/`PGID`, `VOLUNDR_*` Env Vars & Interactive Compose Builder (`Dockerfile`, `docker/`, `.github/workflows/docker.yml`, `src/config_loader.py`, `main.py`, `config.docker.example.toml`, `README.md`, `docs/docker-nas.md`):**
+  - Replaced the slow two-stage C++ compiler Docker build with a lean pinned **Fedora 42** image that pulls SHA-256 verified prebuilt Linux x64 tools (`7zz`, `psxpackager`, standalone `squirrel`, `zarchive`, `cdecrypt`, `pkg2zip`, `xdelta3`) directly from `volundr-tools` alongside Fedora's `chdman` and headless `dolphin-tool` — all 9 CLI tools now work out of the box.
+  - Added `docker/entrypoint.sh` with `PUID`/`PGID`/`UMASK` privilege dropping (for Unraid `99:100`, Synology, TrueNAS, and Linux NAS hosts), first-boot `/config/config.toml` auto-seeding, clean top-level container volumes (`/config`, `/drop`, `/library`, `/processed`, `/quarantine`, optional `/staging`), and a `volundr` CLI wrapper on `PATH`.
+  - Added `VOLUNDR_CONFIG` default config path support in `main.py` and full `VOLUNDR_*` environment variable override support across `[general]`, `[paths]`, and `[conversion]` in `src/config_loader.py` (with active override reporting in `volundr doctor`).
+  - Added `.github/workflows/docker.yml` to automatically build, smoke-test all 9 tools, and publish images to **Docker Hub** (`revenance/volundr`) and **GHCR** (`ghcr.io/younglordace/volundr`) on release tags (`v*.*.*`) and manual dispatch.
+  - Added `docker/docker-compose.example.yml`, a Docker Quick Start in `README.md`, and an **Interactive Compose Builder** in `docs/docker-nas.md` generating tailored `docker-compose.yml`, `docker run`, and Unraid container mappings.
+
 ## [0.6.0] - 2026-12-04
 
 ### Added

@@ -1,141 +1,82 @@
 # ==============================================================================
-# Stage 1: Builder — compile & fetch standalone Linux x64 CLI tools
+# Völundr — Automatic ROM Forge (Lean Production NAS / Unraid Container)
 # ==============================================================================
-FROM fedora:latest AS builder
-
-RUN dnf install -y \
-        gcc \
-        gcc-c++ \
-        cmake \
-        make \
-        pkgconf-pkg-config \
-        libzstd-devel \
-        binutils \
-        curl \
-        tar \
-        xz \
-        ca-certificates \
-    && dnf clean all
-
-RUN mkdir -p /out
-
-# 1. Official standalone 7zz (includes RAR/RAR5 decompression)
-RUN curl -fL -o /tmp/7z.tar.xz https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz \
-    && tar -xf /tmp/7z.tar.xz -C /out 7zz \
-    && chmod 755 /out/7zz \
-    && rm -f /tmp/7z.tar.xz
-
-# 2. ZArchive (Wii U Loadiine -> .wua compression, static libzarchive + dynamic libzstd)
-RUN mkdir -p /tmp/zarchive_src \
-    && curl -fL -o /tmp/zarchive.tar.gz https://github.com/Exzap/ZArchive/archive/refs/heads/master.tar.gz \
-    && tar -xzf /tmp/zarchive.tar.gz -C /tmp/zarchive_src --strip-components=1 \
-    && cmake -B /tmp/zarchive_build -S /tmp/zarchive_src \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DBUILD_SHARED_LIBS=OFF \
-        -DCMAKE_CXX_FLAGS="-include cstdint" \
-    && cmake --build /tmp/zarchive_build -j"$(nproc)" \
-    && ( [ -x /tmp/zarchive_build/zarchive ] && cp /tmp/zarchive_build/zarchive /out/zarchive \
-         || cp /tmp/zarchive_build/zarchiveTool /out/zarchive ) \
-    && strip /out/zarchive \
-    && chmod 755 /out/zarchive \
-    && rm -rf /tmp/zarchive.tar.gz /tmp/zarchive_src /tmp/zarchive_build
-
-# 3. CDecrypt (Wii U encrypted WUP/NUS title.tmd + *.app decryption)
-RUN mkdir -p /tmp/cdecrypt_src \
-    && curl -fL -o /tmp/cdecrypt.tar.gz https://github.com/VitaSmith/cdecrypt/archive/refs/tags/v4.8.tar.gz \
-    && tar -xzf /tmp/cdecrypt.tar.gz -C /tmp/cdecrypt_src --strip-components=1 \
-    && for mf in /tmp/cdecrypt_src/Makefile /tmp/cdecrypt_src/makefile; do \
-           [ -f "$mf" ] && sed -i 's/-Werror//g' "$mf"; \
-       done \
-    && make -C /tmp/cdecrypt_src -j"$(nproc)" \
-    && cp /tmp/cdecrypt_src/cdecrypt /out/cdecrypt \
-    && strip /out/cdecrypt \
-    && chmod 755 /out/cdecrypt \
-    && rm -rf /tmp/cdecrypt.tar.gz /tmp/cdecrypt_src
-
-# 4. pkg2zip (PS Vita Sony .pkg + zRIF -> Vita3K .zip)
-RUN mkdir -p /tmp/pkg2zip_src \
-    && curl -fL -o /tmp/pkg2zip.tar.gz https://github.com/lusid1/pkg2zip/archive/refs/tags/v2.3.tar.gz \
-    && tar -xzf /tmp/pkg2zip.tar.gz -C /tmp/pkg2zip_src --strip-components=1 \
-    && for mf in /tmp/pkg2zip_src/Makefile /tmp/pkg2zip_src/makefile; do \
-           [ -f "$mf" ] && sed -i 's/-Werror//g' "$mf"; \
-       done \
-    && make -C /tmp/pkg2zip_src -j"$(nproc)" \
-    && cp /tmp/pkg2zip_src/pkg2zip /out/pkg2zip \
-    && strip /out/pkg2zip \
-    && chmod 755 /out/pkg2zip \
-    && rm -rf /tmp/pkg2zip.tar.gz /tmp/pkg2zip_src
-
+# Uses pinned Fedora 42 for native headless `dolphin-emu-tool`, `mame-tools`,
+# and `dotnet-runtime-10.0`, paired with SHA-256 verified prebuilt Linux x64
+# binaries from `YoungLordAce/volundr-tools` (zero local C++ compile stage).
 # ==============================================================================
-# Stage 2: Runtime — lean production NAS image (no compilers or build headers)
-# ==============================================================================
-FROM fedora:latest
+FROM fedora:42
+
+LABEL org.opencontainers.image.title="Völundr" \
+      org.opencontainers.image.description="Automatic ROM Forge — binary-first ROM ingestion, compression, and Syncthing-safe NAS routing across 49 consoles." \
+      org.opencontainers.image.source="https://github.com/YoungLordAce/volundr" \
+      org.opencontainers.image.url="https://younglordace.github.io/volundr/" \
+      org.opencontainers.image.licenses="GPL-3.0-only"
+
+ARG VOLUNDR_TOOLS_MANIFEST_URL="https://github.com/YoungLordAce/volundr-tools/releases/latest/download/manifest.json"
+ARG TARGETARCH="amd64"
 
 ENV PYTHONUNBUFFERED=1 \
     DOTNET_ROLL_FORWARD=LatestMajor \
     DOTNET_BUNDLE_EXTRACT_BASE_DIR=/tmp/dotnet_bundle \
-    HOME=/tmp
+    HOME=/tmp \
+    VOLUNDR_CONFIG=/config/config.toml \
+    PUID=1000 \
+    PGID=1000 \
+    UMASK=002
 
-# Native CLI tools: chdman (mame-tools), dolphin-tool (dolphin-emu-tool),
-# libzstd (for zarchive), .NET 10 runtime (for psxpackager), and Python 3.11.
-RUN dnf install -y \
-        python3.11 \
+# 1. Lean runtime packages (weak deps disabled to keep image small):
+#    - python3 + python3-pip (Völundr runtime)
+#    - mame-tools (chdman) & dolphin-emu-tool (headless dolphin-tool)
+#    - dotnet-runtime-10.0 (for prebuilt PSXPackager)
+#    - tzdata (TZ env support) & util-linux (setpriv for PUID/PGID privilege drop)
+RUN dnf install -y --setopt=install_weak_deps=False \
+        python3 \
+        python3-pip \
         mame-tools \
         dolphin-emu-tool \
         dotnet-runtime-10.0 \
-        libzstd \
-        xdelta \
-        curl \
-        tar \
+        tzdata \
+        util-linux \
         ca-certificates \
-    && dnf clean all
-
-# Copy compiled/fetched standalone CLI binaries from builder stage
-COPY --from=builder /out/7zz /out/zarchive /out/cdecrypt /out/pkg2zip /usr/local/bin/
-
-RUN ! ldd /usr/local/bin/zarchive /usr/local/bin/cdecrypt /usr/local/bin/pkg2zip | grep -q "not found" \
-    && /usr/local/bin/7zz i >/dev/null
-
-# NSC_Builder (squirrel.py) for Switch Base+Update+DLC .xci merging & .nsz decompression
-RUN mkdir -p /opt/nscb /tmp/nscb_src \
-    && curl -fL -o /tmp/nscb.tar.gz https://github.com/julesontheroad/NSC_BUILDER/archive/refs/heads/master.tar.gz \
-    && tar -xzf /tmp/nscb.tar.gz -C /tmp/nscb_src --strip-components=1 \
-    && cp -r /tmp/nscb_src/py/ztools /tmp/nscb_src/py/zconfig /opt/nscb/ \
-    && ln -sf /app/tools/nscb/ztools/keys.txt /opt/nscb/ztools/keys.txt \
-    && chmod -R a+rwX /opt/nscb \
-    && rm -rf /tmp/nscb.tar.gz /tmp/nscb_src
+    && dnf clean all \
+    && rm -rf /var/cache/dnf /var/cache/libdnf5
 
 WORKDIR /app
 
+# 2. Fetch & SHA-256 verify all 7 prebuilt Linux tools from `volundr-tools`:
+#    7zz, psxpackager, squirrel (standalone PyInstaller), zarchive, cdecrypt, pkg2zip, xdelta3
+COPY docker/install_tools.py /app/docker/install_tools.py
+RUN ARCH_KEY="x64"; \
+    if [ "$TARGETARCH" = "arm64" ]; then ARCH_KEY="arm64"; fi; \
+    python3 /app/docker/install_tools.py \
+        --manifest-url "$VOLUNDR_TOOLS_MANIFEST_URL" \
+        --arch "$ARCH_KEY" \
+        --tools-root /opt/volundr-tools \
+        --bin-dir /usr/local/bin \
+    && chmod -R a+rX /opt/volundr-tools \
+    && chmod -R a+rwX /opt/volundr-tools/nscb/ztools
+
+# 3. Install lean Völundr Python dependencies into isolated venv
 COPY requirements.txt /app/requirements.txt
-
-# Install Völundr deps + NSC_Builder (squirrel.py) Linux dependencies + nsz
-RUN python3.11 -m venv /app/.venv \
+RUN python3 -m venv /app/.venv \
     && /app/.venv/bin/pip install --no-cache-dir --upgrade pip \
-    && /app/.venv/bin/pip install --no-cache-dir -r /app/requirements.txt \
-    && /app/.venv/bin/pip install --no-cache-dir \
-        urllib3 \
-        unidecode \
-        tqdm \
-        beautifulsoup4 \
-        requests \
-        pillow \
-        pycryptodome \
-        pykakasi \
-        chardet \
-        bottle \
-        zstandard \
-        colorama \
-        nsz \
-        pyctr
+    && /app/.venv/bin/pip install --no-cache-dir -r /app/requirements.txt
 
+# 4. Copy application source, default configs, and Docker entrypoint
 COPY main.py config.example.toml config.docker.example.toml /app/
-# Use local config.docker.toml if present in the build context; otherwise fall back to the example
-COPY config.docker.example.toml config.docker.tom[l] /app/
-RUN [ -f /app/config.docker.toml ] || cp /app/config.docker.example.toml /app/config.docker.toml
 COPY src /app/src
+COPY docker/entrypoint.sh /app/docker/entrypoint.sh
 
-RUN mkdir -p /app/drop /app/.staging /app/processed /app/quarantine /app/tools /library /tmp/dotnet_bundle \
+# Normalize LF endings (safe even if built from a Windows CRLF checkout) & install `volundr` CLI wrapper
+RUN sed -i 's/\r$//' /app/docker/entrypoint.sh \
+    && chmod 755 /app/docker/entrypoint.sh \
+    && printf '#!/bin/sh\nexec /app/.venv/bin/python /app/main.py "$@"\n' > /usr/local/bin/volundr \
+    && chmod 755 /usr/local/bin/volundr \
+    && mkdir -p /config /drop /staging /processed /quarantine /library /tmp/dotnet_bundle \
     && chmod 777 /tmp/dotnet_bundle
 
-CMD ["/app/.venv/bin/python", "/app/main.py", "--config", "/app/config.docker.toml", "watch"]
+VOLUME ["/config", "/drop", "/library", "/processed", "/quarantine"]
+
+ENTRYPOINT ["/app/docker/entrypoint.sh"]
+CMD ["watch"]
