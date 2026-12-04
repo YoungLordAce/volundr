@@ -1,6 +1,6 @@
 # Docker, NAS, Unraid, Syncthing & ROMarr
 
-Völundr ships a ready-to-run Docker image (`linux/amd64`) published automatically to **Docker Hub** (`revenance/volundr:latest`) and **GitHub Container Registry** (`ghcr.io/younglordace/volundr:latest`) — **zero `git clone`, zero compiling, a built-in Web UI on port `8080`, and all 9 external CLI tools pre-installed and SHA-256 verified**. *(Prefer pure headless CLI mode? Set `VOLUNDR_WEB_ENABLED=false`.)*
+Völundr ships a ready-to-run Docker image (`linux/amd64`) published automatically to **Docker Hub** (`revenance/volundr:latest`) and **GitHub Container Registry** (`ghcr.io/younglordace/volundr:latest`) — **zero `git clone`, zero compiling, a built-in Web UI on port `8787`, and all 9 external CLI tools pre-installed and SHA-256 verified**. *(Prefer pure headless CLI mode? Set `VOLUNDR_WEB_ENABLED=false`.)*
 
 ---
 
@@ -213,7 +213,7 @@ Pick your host platform and enter your folders — everything else (console form
       <button type="button" data-preset="synology">Synology</button>
       <button type="button" data-preset="truenas">TrueNAS</button>
     </div>
-    <span id="vcb-url-pill" class="vcb-url-pill">Web UI → http://&lt;host&gt;:8080</span>
+    <span id="vcb-url-pill" class="vcb-url-pill">Web UI → http://&lt;host&gt;:8787</span>
   </div>
 
   <div class="vcb-body">
@@ -231,8 +231,8 @@ Pick your host platform and enter your folders — everything else (console form
         <input id="vcb-library" type="text" value="./games/roms">
       </div>
       <div class="vcb-field">
-        <label for="vcb-port">Web UI Port <span class="vcb-mount">→ :8080</span></label>
-        <input id="vcb-port" type="number" value="8080" min="1" max="65535">
+        <label for="vcb-port">Web UI Port <span class="vcb-mount">→ :8787</span></label>
+        <input id="vcb-port" type="number" value="8787" min="1" max="65535">
       </div>
     </div>
 
@@ -394,7 +394,7 @@ Pick your host platform and enter your folders — everything else (console form
       quarantine: (el("vcb-quarantine").value || "").trim() || siblingPath(drop, "quarantine"),
       staging: (el("vcb-staging").value || "").trim(),
       webEnabled: webEnabled,
-      webPort: val("vcb-port", "8080"),
+      webPort: val("vcb-port", "8787"),
       webUser: (el("vcb-web-user").value || "").trim()
     };
   }
@@ -439,7 +439,7 @@ Pick your host platform and enter your folders — everything else (console form
     ];
     if (s.webEnabled) {
       lines.push("    ports:");
-      lines.push("      - \"" + s.webPort + ":8080\"");
+      lines.push("      - \"" + s.webPort + ":8787\"");
     }
     lines.push("    environment:");
     env.forEach(function (kv) { lines.push("      - " + kv[0] + "=" + kv[1]); });
@@ -456,7 +456,7 @@ Pick your host platform and enter your folders — everything else (console form
       "  --name " + s.name + " \\",
       "  --restart unless-stopped \\"
     ];
-    if (s.webEnabled) lines.push("  -p " + s.webPort + ":8080 \\");
+    if (s.webEnabled) lines.push("  -p " + s.webPort + ":8787 \\");
     env.forEach(function (kv) { lines.push("  -e " + kv[0] + "=" + kv[1] + " \\"); });
     vols.forEach(function (vp) { lines.push("  -v \"" + vp[0] + ":" + vp[1] + "\" \\"); });
     lines.push("  " + s.image);
@@ -472,8 +472,8 @@ Pick your host platform and enter your folders — everything else (console form
       "Name:       " + s.name
     ];
     if (s.webEnabled) {
-      lines.push("WebUI:      http://[IP]:[PORT:8080]/");
-      lines.push("Port:       8080 -> " + s.webPort + " (TCP)");
+      lines.push("WebUI:      http://[IP]:[PORT:8787]/");
+      lines.push("Port:       8787 -> " + s.webPort + " (TCP)");
     }
     lines.push("");
     lines.push("Paths:");
@@ -518,10 +518,12 @@ Pick your host platform and enter your folders — everything else (console form
       el("vcb-quarantine").value = "";
       if (btn.dataset.preset === "unraid") {
         activeTab = "unraid";
-        root.querySelectorAll("[data-tab]").forEach(function (b) {
-          b.classList.toggle("active", b.dataset.tab === "unraid");
-        });
+      } else if (activeTab === "unraid") {
+        activeTab = "compose";
       }
+      root.querySelectorAll("[data-tab]").forEach(function (b) {
+        b.classList.toggle("active", b.dataset.tab === activeTab);
+      });
       render();
     });
   });
@@ -567,9 +569,9 @@ Pick your host platform and enter your folders — everything else (console form
 
 ---
 
-## Built-In Web UI (Port `8080`)
+## Built-In Web UI (Port `8787`)
 
-By default, the Docker container launches Völundr's built-in **Web UI** on port `8080` alongside Auto Forge, giving you browser access to all 5 desktop tabs from any PC, phone, or tablet on your LAN:
+By default, the Docker container launches Völundr's built-in **Web UI** on port `8787` alongside Auto Forge, giving you browser access to all 5 desktop tabs from any PC, phone, or tablet on your LAN:
 
 - **Forge & Activity:** Live status pill, Auto Forge / Pause / Forge Now controls, **browser drag-and-drop ROM uploads** (streaming atomically into `/drop`), Recent Activity table, and real-time color-coded SSE event log.
 - **ROM Patcher:** Upload a base ROM or pick directly from your mounted `/library`, upload `.ips`/`.bps`/`.ups`/`.ppf`/`.xdelta` (or `.zip`/`.7z`/`.rar`) patches with live CRC32 inspection, and forge straight to your library.
@@ -577,7 +579,7 @@ By default, the Docker container launches Völundr's built-in **Web UI** on port
 - **Tools & Keys:** Live 4-console key checklist, drag-and-drop browser upload for `prod.keys`, `boot9.bin`, `aes_keys.txt`, `seeddb.bin`, and `PSV_*.tsv` (saved persistently to `/config/tools/`), plus the full Doctor diagnostics table.
 - **Settings:** Edit core paths and all Advanced Settings cleanly in `/config/config.toml` — any option controlled by a `VOLUNDR_*` environment variable is clearly badged as `[ENV: ...]` so there are no surprises.
 
-> **Security Note:** By default the Web UI opens without a login prompt for trusted home LANs. Set **both** `VOLUNDR_WEB_USER` and `VOLUNDR_WEB_PASS` to enable HTTP Basic Auth, and avoid exposing port `8080` directly to the public internet without a reverse proxy + authentication.
+> **Security Note:** By default the Web UI opens without a login prompt for trusted home LANs. Set **both** `VOLUNDR_WEB_USER` and `VOLUNDR_WEB_PASS` to enable HTTP Basic Auth, and avoid exposing port `8787` directly to the public internet without a reverse proxy + authentication.
 >
 > **Prefer pure headless CLI mode?** Set `VOLUNDR_WEB_ENABLED=false` (and omit the port mapping) to run only `volundr watch` with zero web server running.
 
@@ -643,7 +645,7 @@ You can configure Völundr by editing `/config/config.toml` **or** declaratively
 | `TZ` | `UTC` | Timezone for log timestamps (e.g. `America/New_York`, `Europe/London`) |
 | `VOLUNDR_CONFIG` | `/config/config.toml` | Path to the active TOML configuration file |
 | `VOLUNDR_WEB_ENABLED` | `true` | Serve the built-in Web UI (`false` runs pure headless CLI `watch` mode) |
-| `VOLUNDR_PORT` | `8080` | Internal HTTP port for the Web UI |
+| `VOLUNDR_PORT` | `8787` | Internal HTTP port for the Web UI |
 | `VOLUNDR_AUTO_WATCH` | `true` | Automatically start Auto Forge when the Web UI boots |
 | `VOLUNDR_WEB_USER` | *(unset)* | Optional HTTP Basic Auth username (requires `VOLUNDR_WEB_PASS`) |
 | `VOLUNDR_WEB_PASS` | *(unset)* | Optional HTTP Basic Auth password (requires `VOLUNDR_WEB_USER`) |

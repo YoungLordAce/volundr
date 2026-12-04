@@ -2,7 +2,7 @@
 
 **Drop raw ROM archives in → forge clean, compressed, emulator-ready games sorted into your library automatically.**
 
-Völundr uses a binary-first 4-tier identification engine across **49 built-in consoles**, converts games into their optimal emulator format (`.chd`, `.pbp`, `.rvz`, `.xci`, `.cci`, `.wua`, Vita3K `.zip`, linear `.md`), and writes everything to your NAS using Syncthing-safe atomic transfers. Includes a **built-in Web UI on port `8080`** (Forge & Activity with drag-and-drop upload, ROM Patcher, Mod Sync, Tools & Keys uploader, Settings) while keeping the headless CLI 100% functional.
+Völundr uses a binary-first 4-tier identification engine across **49 built-in consoles**, converts games into their optimal emulator format (`.chd`, `.pbp`, `.rvz`, `.xci`, `.cci`, `.wua`, Vita3K `.zip`, linear `.md`), and writes everything to your NAS using Syncthing-safe atomic transfers. Includes a **built-in Web UI on port `8787`** (Forge & Activity with drag-and-drop upload, ROM Patcher, Mod Sync, Tools & Keys uploader, Settings) while keeping the headless CLI 100% functional.
 
 - **Full Documentation & Interactive Compose Builder:** [younglordace.github.io/volundr/docker-nas/](https://younglordace.github.io/volundr/docker-nas/)
 - **Source Code & Releases:** [github.com/YoungLordAce/volundr](https://github.com/YoungLordAce/volundr)
@@ -28,7 +28,7 @@ services:
     container_name: volundr
     restart: unless-stopped
     ports:
-      - "8080:8080"      # Web UI (set VOLUNDR_WEB_ENABLED=false for headless CLI-only)
+      - "8787:8787"      # Web UI (set VOLUNDR_WEB_ENABLED=false for headless CLI-only)
     environment:
       - PUID=1000        # Unraid: 99
       - PGID=1000        # Unraid: 100
@@ -44,7 +44,7 @@ services:
       # - /path/to/cache/volundr-staging:/staging
 ```
 
-Start the stack and open **`http://<your-server-ip>:8080`**:
+Start the stack and open **`http://<your-server-ip>:8787`**:
 
 ```bash
 docker compose up -d
@@ -75,7 +75,7 @@ docker logs -f volundr
 | `UMASK` | `002` | File creation mask |
 | `TZ` | `UTC` | Container timezone for logs |
 | `VOLUNDR_WEB_ENABLED` | `true` | Serve the built-in Web UI (`false` runs pure headless CLI `watch` mode) |
-| `VOLUNDR_PORT` | `8080` | Internal HTTP port for the Web UI |
+| `VOLUNDR_PORT` | `8787` | Internal HTTP port for the Web UI |
 | `VOLUNDR_AUTO_WATCH` | `true` | Automatically start Auto Forge on container boot |
 | `VOLUNDR_WEB_USER` / `VOLUNDR_WEB_PASS` | *(unset)* | Set both to enable HTTP Basic Auth on the Web UI |
 | `VOLUNDR_POST_PROCESS_ACTION` | `move` | `move` originals to `/processed` or `delete` after verified arrival |

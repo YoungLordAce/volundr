@@ -707,7 +707,7 @@ def launch_web(
     config_path: Path,
     *,
     host: str = "0.0.0.0",
-    port: int = 8080,
+    port: int = 8787,
     auto_watch: bool = False,
 ) -> int:
     """Start the Uvicorn server hosting the Völundr Web UI."""

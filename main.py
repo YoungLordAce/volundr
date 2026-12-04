@@ -955,8 +955,8 @@ def build_parser() -> argparse.ArgumentParser:
     web_parser.add_argument(
         "--port",
         type=int,
-        default=int(os.environ.get("VOLUNDR_PORT", "8080") or "8080"),
-        help="HTTP port to serve the Web UI on (default: 8080 or VOLUNDR_PORT)",
+        default=int(os.environ.get("VOLUNDR_PORT", "8787") or "8787"),
+        help="HTTP port to serve the Web UI on (default: 8787 or VOLUNDR_PORT)",
     )
     web_watch_grp = web_parser.add_mutually_exclusive_group()
     web_watch_grp.add_argument(
@@ -1118,7 +1118,7 @@ def run_web(
     config_path: Path,
     *,
     host: str = "0.0.0.0",
-    port: int = 8080,
+    port: int = 8787,
     auto_watch: bool | None = None,
 ) -> int:
     """Lazy-import FastAPI/Uvicorn and launch the Völundr Web UI."""

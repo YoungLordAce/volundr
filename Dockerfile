@@ -4,7 +4,7 @@
 # Uses pinned Fedora 42 for native headless `dolphin-emu-tool`, `mame-tools`,
 # and `dotnet-runtime-10.0`, paired with SHA-256 verified prebuilt Linux x64
 # binaries from `YoungLordAce/volundr-tools` (zero local C++ compile stage).
-# Includes the native Web UI on port 8080 (set VOLUNDR_WEB_ENABLED=false for
+# Includes the native Web UI on port 8787 (set VOLUNDR_WEB_ENABLED=false for
 # pure headless CLI watch mode).
 # ==============================================================================
 FROM fedora:42
@@ -24,7 +24,7 @@ ENV PYTHONUNBUFFERED=1 \
     HOME=/tmp \
     VOLUNDR_CONFIG=/config/config.toml \
     VOLUNDR_WEB_ENABLED=true \
-    VOLUNDR_PORT=8080 \
+    VOLUNDR_PORT=8787 \
     VOLUNDR_AUTO_WATCH=true \
     PUID=1000 \
     PGID=1000 \
@@ -81,13 +81,13 @@ RUN sed -i 's/\r$//' /app/docker/entrypoint.sh \
     && mkdir -p /config /drop /staging /processed /quarantine /library /tmp/dotnet_bundle \
     && chmod 777 /tmp/dotnet_bundle
 
-EXPOSE 8080
+EXPOSE 8787
 VOLUME ["/config", "/drop", "/library", "/processed", "/quarantine"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD /app/.venv/bin/python -c "import os, sys, urllib.request; \
         (sys.exit(0) if os.environ.get('VOLUNDR_WEB_ENABLED','true').strip().lower() in ('0','false','no','off') \
-        else urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"VOLUNDR_PORT\",\"8080\")}/api/health', timeout=4))"
+        else urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"VOLUNDR_PORT\",\"8787\")}/api/health', timeout=4))"
 
 ENTRYPOINT ["/app/docker/entrypoint.sh"]
 CMD ["start"]

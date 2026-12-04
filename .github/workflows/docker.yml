@@ -115,9 +115,9 @@ jobs:
           print("All 9 tools, PUID/PGID, /config seeding, and VOLUNDR_* env overrides verified!")
           '
 
-          # Verify Web UI boots cleanly on port 8080 and serves /api/health + /
+          # Verify Web UI boots cleanly on port 8787 and serves /api/health + /
           CID="$(docker run -d --rm \
-            -p 18080:8080 \
+            -p 18787:8787 \
             -e PUID=99 \
             -e PGID=100 \
             -v "$TMP_DIR/config:/config" \
@@ -129,7 +129,7 @@ jobs:
           trap 'docker stop "$CID" >/dev/null 2>&1 || true; rm -rf "$TMP_DIR"' EXIT
           READY="false"
           for _i in $(seq 1 20); do
-            if curl -fsS http://127.0.0.1:18080/api/health | grep -q '"ok":true'; then
+            if curl -fsS http://127.0.0.1:18787/api/health | grep -q '"ok":true'; then
               READY="true"
               break
             fi
@@ -137,10 +137,10 @@ jobs:
           done
           if [ "$READY" != "true" ]; then
             docker logs "$CID" || true
-            echo "ERROR: Web UI failed to become healthy on port 8080" >&2
+            echo "ERROR: Web UI failed to become healthy on port 8787" >&2
             exit 1
           fi
-          curl -fsS http://127.0.0.1:18080/ | grep -q "Völundr"
+          curl -fsS http://127.0.0.1:18787/ | grep -q "Völundr"
           echo "Web UI healthcheck & HTML shell verified!"
           docker stop "$CID" >/dev/null 2>&1 || true
           trap - EXIT

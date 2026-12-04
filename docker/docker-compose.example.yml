@@ -8,7 +8,7 @@
 #   3. Run:
 #        docker compose up -d
 #        docker exec volundr volundr doctor
-#   4. Open the Web UI at http://<your-server-ip>:8080
+#   4. Open the Web UI at http://<your-server-ip>:8787
 #      (Or set VOLUNDR_WEB_ENABLED=false for pure headless CLI watch mode.)
 #
 # Need a tailored file for Unraid, Synology, or TrueNAS?
@@ -25,7 +25,7 @@ services:
 
     ports:
       # Web UI (comment out and set VOLUNDR_WEB_ENABLED=false for headless CLI-only mode)
-      - "8080:8080"
+      - "8787:8787"
 
     environment:
       # Match your NAS/host file owner so Samba & Syncthing permissions stay clean

@@ -3,18 +3,18 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
-## [Unreleased]
+## [0.7.0] - 2026-12-04
 
 ### Added
 - **Pre-Built Docker Hub & GHCR Images, `volundr-tools` Container Build, `PUID`/`PGID`, `VOLUNDR_*` Env Vars & Interactive Compose Builder (`Dockerfile`, `docker/`, `.github/workflows/docker.yml`, `src/config_loader.py`, `main.py`, `config.docker.example.toml`, `README.md`, `docs/docker-nas.md`):**
   - Replaced the slow two-stage C++ compiler Docker build with a lean pinned **Fedora 42** image that pulls SHA-256 verified prebuilt Linux x64 tools (`7zz`, `psxpackager`, standalone `squirrel`, `zarchive`, `cdecrypt`, `pkg2zip`, `xdelta3`) directly from `volundr-tools` alongside Fedora's `chdman` and headless `dolphin-tool` — all 9 CLI tools now work out of the box.
   - Added `docker/entrypoint.sh` with `PUID`/`PGID`/`UMASK` privilege dropping (for Unraid `99:100`, Synology, TrueNAS, and Linux NAS hosts), first-boot `/config/config.toml` auto-seeding, clean top-level container volumes (`/config`, `/drop`, `/library`, `/processed`, `/quarantine`, optional `/staging`), and a `volundr` CLI wrapper on `PATH`.
   - Added `VOLUNDR_CONFIG` default config path support in `main.py` and full `VOLUNDR_*` environment variable override support across `[general]`, `[paths]`, and `[conversion]` in `src/config_loader.py` (with active override reporting in `volundr doctor`).
-  - Added `.github/workflows/docker.yml` to automatically build, smoke-test all 9 tools, and publish images to **Docker Hub** (`revenance/volundr`) and **GHCR** (`ghcr.io/younglordace/volundr`) on release tags (`v*.*.*`) and manual dispatch.
-  - Added `docker/docker-compose.example.yml`, a Docker Quick Start in `README.md`, and an **Interactive Compose Builder** in `docs/docker-nas.md` generating tailored `docker-compose.yml`, `docker run`, and Unraid container mappings.
-- **Native Browser Web UI on Port `8080` (`src/web/`, `requirements-web.txt`, `main.py`, `Dockerfile`, `docker/entrypoint.sh`):**
-  - Added an isolated, zero-build-step FastAPI + SSE **Web UI** (`python main.py web`, enabled by default in Docker on port `8080` with `VOLUNDR_WEB_ENABLED=false` opt-out for pure headless CLI mode) mirroring all 5 Desktop GUI tabs: **Forge & Activity** (live status pill, Auto Forge / Pause / Forge Now, browser drag-and-drop ROM uploads, Recent Activity, and live color-coded SSE event log), **ROM Patcher** (with sandboxed `/library` browser modal), **Mod Sync**, **Tools & Keys** (with browser drag-and-drop key/`.tsv`/`.zip` uploader into `/config/tools/`), and **Settings** (showing `[ENV: VOLUNDR_*]` lock badges on env-overridden fields).
-  - Added optional HTTP Basic Auth (`VOLUNDR_WEB_USER` + `VOLUNDR_WEB_PASS`), Docker `HEALTHCHECK` against `/api/health`, and Web UI options in the Interactive Compose Builder.
+  - Added `.github/workflows/docker.yml` to automatically build, smoke-test all 9 tools and the Web UI healthcheck, and publish images to **Docker Hub** (`revenance/volundr`) and **GHCR** (`ghcr.io/younglordace/volundr`) on release tags (`v*.*.*`) and manual dispatch.
+  - Added `docker/docker-compose.example.yml`, a Docker Quick Start in `README.md`, and a single-screen **Interactive Compose Builder** in `docs/docker-nas.md` generating tailored `docker-compose.yml`, `docker run`, and Unraid container mappings with auto-detected browser timezone and sibling path derivation.
+- **Native Browser Web UI on Port `8787` (`src/web/`, `requirements-web.txt`, `main.py`, `Dockerfile`, `docker/entrypoint.sh`):**
+  - Added an isolated, zero-build-step FastAPI + SSE **Web UI** (`python main.py web`, enabled by default in Docker on port `8787` with `VOLUNDR_WEB_ENABLED=false` opt-out for pure headless CLI mode) mirroring all 5 Desktop GUI tabs: **Forge & Activity** (live status pill, Auto Forge / Pause / Forge Now, browser drag-and-drop ROM uploads that forge immediately even when Auto Forge is paused, Recent Activity, and live color-coded SSE event log), **ROM Patcher** (with sandboxed `/library` browser modal), **Mod Sync**, **Tools & Keys** (with browser drag-and-drop key/`.tsv`/`.zip` uploader into `/config/tools/`), and **Settings** (showing `[ENV: VOLUNDR_*]` lock badges on env-overridden fields).
+  - Added a lightweight 3-step **Web Quick Setup** modal (volume/permission & 9-tool check, optional console key import, core preferences — reopenable anytime from Settings), optional HTTP Basic Auth (`VOLUNDR_WEB_USER` + `VOLUNDR_WEB_PASS`), and Docker `HEALTHCHECK` against `/api/health`.
 
 ## [0.6.0] - 2026-12-04
 

@@ -3,7 +3,7 @@
 # Völundr Docker Entrypoint
 #   - Auto-seeds /config/config.toml on first boot
 #   - Applies PUID / PGID / UMASK for Unraid, Synology, TrueNAS & Linux NAS hosts
-#   - Launches Web UI on VOLUNDR_PORT (default 8080) or headless `watch` when
+#   - Launches Web UI on VOLUNDR_PORT (default 8787) or headless `watch` when
 #     VOLUNDR_WEB_ENABLED=false, while preserving all CLI subcommands
 # ==============================================================================
 set -eu
@@ -13,7 +13,7 @@ PGID="${PGID:-1000}"
 UMASK_VAL="${UMASK:-002}"
 VOLUNDR_CONFIG="${VOLUNDR_CONFIG:-/config/config.toml}"
 VOLUNDR_WEB_ENABLED="${VOLUNDR_WEB_ENABLED:-true}"
-VOLUNDR_PORT="${VOLUNDR_PORT:-8080}"
+VOLUNDR_PORT="${VOLUNDR_PORT:-8787}"
 export VOLUNDR_CONFIG VOLUNDR_WEB_ENABLED VOLUNDR_PORT
 
 umask "$UMASK_VAL"
