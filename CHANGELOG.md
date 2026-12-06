@@ -3,7 +3,7 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
-## [Unreleased]
+## [0.7.3] - 2026-12-06
 
 ### Fixed
 - **Externally-Merged Switch `.xci`/`.nsp` Base Detection, Deluxe `.xci` False Deferral & `--keep-source` Deferral Reason Masking (`src/switch_bundler.py`, `src/router.py`, `src/gui/app.py`):**
