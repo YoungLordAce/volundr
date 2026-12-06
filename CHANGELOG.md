@@ -3,6 +3,13 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [Unreleased]
+
+### Fixed
+- **Web UI Stale Browser Cache Crash (`Connecting…` / Missing Live Updates After Container Upgrades) & Right-Aligned Settings Save Button (`src/web/server.py`, `src/web/static/app.js`, `src/web/static/style.css`):**
+  - Added automatic version + content-hash cache-busting query strings (`?v=<version>-<sha256>`) to `/static/style.css`, `/static/app.js`, and `/static/logo.svg` in `GET /` alongside `Cache-Control: no-cache, no-store, must-revalidate` on the HTML shell and cache-aware headers on `/static/*` — preventing browsers from serving stale cached JS/CSS from an earlier release after upgrading Docker containers (which previously caused `app.js` to throw before `init()`/`connectSSE()`, leaving the header stuck on `v…` / `Connecting…` and hiding live logs/activity).
+  - Added automatic `/api/status` snapshot re-sync when the SSE stream reconnects after a container restart, and pinned `#btn-save-settings` cleanly to the right of `.settings-footer` (`margin-left: auto`).
+
 ## [0.7.3] - 2026-12-06
 
 ### Fixed

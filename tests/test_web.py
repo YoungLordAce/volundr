@@ -266,6 +266,41 @@ class WebServerApiTests(unittest.TestCase):
                     self.assertEqual(res.json()["format"], "IPS")
                     self.assertFalse(res.json()["is_archive"])
 
+    def test_web_assets_cache_busting_and_dom_id_integrity(self) -> None:
+        import re
+        from fastapi.testclient import TestClient
+        from src import __version__
+        from src.web import create_app
+
+        # 1. Every $("...") ID referenced by app.js must exist in index.html
+        static_dir = PROJECT_ROOT / "src" / "web" / "static"
+        html_src = (static_dir / "index.html").read_text(encoding="utf-8")
+        js_src = (static_dir / "app.js").read_text(encoding="utf-8")
+        html_ids = set(re.findall(r'id="([^"]+)"', html_src))
+        js_ids = set(re.findall(r'\$\("([^"]+)"\)', js_src))
+        self.assertEqual(sorted(js_ids - html_ids), [])
+
+        # 2. Root HTML disables caching and injects version+hash `?v=` onto CSS & JS assets
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path, _watch, _lib = _make_temp_config(Path(tmp))
+            with mock.patch.dict(os.environ, _clean_volundr_env(), clear=True):
+                app = create_app(cfg_path, auto_watch=False)
+                with TestClient(app) as client:
+                    root_resp = client.get("/")
+                    self.assertEqual(root_resp.status_code, 200)
+                    self.assertIn("no-cache", root_resp.headers.get("cache-control", ""))
+                    self.assertRegex(root_resp.text, rf'/static/style\.css\?v={re.escape(__version__)}-[0-9a-f]{{8}}')
+                    self.assertRegex(root_resp.text, rf'/static/app\.js\?v={re.escape(__version__)}-[0-9a-f]{{8}}')
+
+                    # Unversioned static fetch returns no-cache; versioned fetch returns immutable
+                    bare_js = client.get("/static/app.js")
+                    self.assertEqual(bare_js.status_code, 200)
+                    self.assertIn("no-cache", bare_js.headers.get("cache-control", ""))
+
+                    ver_js = client.get(f"/static/app.js?v={__version__}-test")
+                    self.assertEqual(ver_js.status_code, 200)
+                    self.assertIn("immutable", ver_js.headers.get("cache-control", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

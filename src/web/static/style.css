@@ -475,6 +475,9 @@ code {
   box-shadow: 0 -6px 20px rgba(0, 0, 0, 0.35);
   z-index: 20;
 }
+.settings-footer #btn-save-settings {
+  margin-left: auto;
+}
 
 @media (max-width: 960px) {
   .split-grid { grid-template-columns: 1fr; }

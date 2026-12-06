@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import hashlib
 import inspect
 import json
 import os
@@ -47,6 +48,30 @@ from src.web.auth import is_auth_enabled, require_web_auth
 from src.web.state import WebForgeRuntime, _ModScanCache
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def _compute_static_asset_tag() -> str:
+    """Compute a version + content-hash cache-busting tag for static Web UI assets."""
+    h = hashlib.sha256()
+    for name in ("app.js", "style.css", "logo.svg"):
+        p = STATIC_DIR / name
+        if p.is_file():
+            h.update(name.encode("utf-8"))
+            h.update(p.read_bytes())
+    return f"{__version__}-{h.hexdigest()[:8]}"
+
+
+class _CacheAwareStaticFiles(StaticFiles):
+    """Prevent stale JS/CSS across container upgrades while allowing immutable `?v=` caching."""
+
+    async def get_response(self, path: str, scope: Any) -> Any:
+        response = await super().get_response(path, scope)
+        qs = (scope.get("query_string") or b"").decode("latin-1", errors="ignore")
+        if "v=" in qs:
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            response.headers["Cache-Control"] = "no-cache"
+        return response
 _UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
@@ -126,8 +151,10 @@ def create_app(config_path: str | Path, *, auto_watch: bool = False) -> FastAPI:
 
     auth_dep = [Depends(require_web_auth)]
 
+    asset_tag = _compute_static_asset_tag()
+
     if STATIC_DIR.is_dir():
-        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+        app.mount("/static", _CacheAwareStaticFiles(directory=str(STATIC_DIR)), name="static")
 
     # ------------------------------------------------------------------
     # Frontend Shell & Healthcheck
@@ -137,7 +164,16 @@ def create_app(config_path: str | Path, *, auto_watch: bool = False) -> FastAPI:
         index_html = STATIC_DIR / "index.html"
         if not index_html.is_file():
             raise HTTPException(status_code=500, detail="Web UI assets missing.")
-        return FileResponse(index_html)
+        html = index_html.read_text(encoding="utf-8")
+        for asset in ("/static/style.css", "/static/app.js", "/static/logo.svg"):
+            html = html.replace(f'"{asset}"', f'"{asset}?v={asset_tag}"')
+        return HTMLResponse(
+            content=html,
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+            },
+        )
 
     @app.get("/api/health")
     def health():

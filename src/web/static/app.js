@@ -871,8 +871,29 @@
   // ------------------------------------------------------------------
   // Bootstrap & SSE Connection
   // ------------------------------------------------------------------
+  let sseHadError = false;
+
+  async function syncSnapshot() {
+    const snap = await apiJson("/api/status");
+    $("app-version").textContent = `v${snap.version}`;
+    $("lbl-watch-dir").textContent = snap.paths.watch_dir;
+    $("lbl-lib-dir").textContent = snap.paths.library_root;
+    activityRows = snap.activity || [];
+    renderActivity();
+    $("live-log").innerHTML = "";
+    (snap.logs || []).forEach(appendLog);
+    renderStatus(snap);
+    return snap;
+  }
+
   function connectSSE() {
     const es = new EventSource("/api/events");
+    es.onopen = () => {
+      if (sseHadError) {
+        sseHadError = false;
+        syncSnapshot().catch(() => {});
+      }
+    };
     es.addEventListener("state", (ev) => renderStatus(JSON.parse(ev.data)));
     es.addEventListener("log", (ev) => appendLog(JSON.parse(ev.data)));
     es.addEventListener("logs_cleared", () => { $("live-log").innerHTML = ""; });
@@ -888,6 +909,7 @@
       renderActivity();
     });
     es.onerror = () => {
+      sseHadError = true;
       es.close();
       setTimeout(connectSSE, 3000);
     };
@@ -895,15 +917,7 @@
 
   async function init() {
     try {
-      const snap = await apiJson("/api/status");
-      $("app-version").textContent = `v${snap.version}`;
-      $("lbl-watch-dir").textContent = snap.paths.watch_dir;
-      $("lbl-lib-dir").textContent = snap.paths.library_root;
-      activityRows = snap.activity || [];
-      renderActivity();
-      $("live-log").innerHTML = "";
-      (snap.logs || []).forEach(appendLog);
-      renderStatus(snap);
+      await syncSnapshot();
       connectSSE();
       try {
         if (!localStorage.getItem("volundr_web_setup_done")) {
