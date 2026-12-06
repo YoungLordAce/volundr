@@ -3,7 +3,7 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
-## [Unreleased]
+## [0.7.4] - 2026-12-06
 
 ### Fixed
 - **Web UI Stale Browser Cache Crash (`Connecting…` / Missing Live Updates After Container Upgrades) & Right-Aligned Settings Save Button (`src/web/server.py`, `src/web/static/app.js`, `src/web/static/style.css`):**
