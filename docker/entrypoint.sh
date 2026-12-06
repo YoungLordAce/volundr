@@ -36,6 +36,21 @@ if [ ! -f "$VOLUNDR_CONFIG" ] && [ -f /app/config.docker.example.toml ]; then
     cp /app/config.docker.example.toml "$VOLUNDR_CONFIG"
 fi
 
+# Keep temporary files off docker.img whenever /staging is bind-mounted on host storage
+ROOT_DEV="$(stat -c %d / 2>/dev/null || true)"
+STAGING_DEV="$(stat -c %d /staging 2>/dev/null || true)"
+if [ -n "$ROOT_DEV" ] && [ -n "$STAGING_DEV" ]; then
+    if [ "$ROOT_DEV" != "$STAGING_DEV" ]; then
+        mkdir -p /staging/.tmp
+        if [ -z "${TMPDIR:-}" ]; then
+            TMPDIR=/staging/.tmp
+            export TMPDIR
+        fi
+    else
+        echo "[volundr] NOTE: /staging is not bind-mounted to host storage — large archive extractions and Switch merges will temporarily use container disk space (docker.img). Mount a host SSD/cache folder to /staging to keep docker.img lean."
+    fi
+fi
+
 # 2. Resolve command arguments
 #    - Default CMD `start` (or empty) launches Web UI unless VOLUNDR_WEB_ENABLED=false
 #    - Any Völundr CLI subcommand invokes `/usr/local/bin/volundr <subcommand ...>`
@@ -71,6 +86,10 @@ if [ "$(id -u)" -eq 0 ]; then
         /processed \
         /quarantine \
         /tmp/dotnet_bundle 2>/dev/null || true
+
+    if [ -d /staging/.tmp ]; then
+        chown "${PUID}:${PGID}" /staging/.tmp 2>/dev/null || true
+    fi
 
     if [ -f "$VOLUNDR_CONFIG" ]; then
         chown "${PUID}:${PGID}" "$VOLUNDR_CONFIG" 2>/dev/null || true

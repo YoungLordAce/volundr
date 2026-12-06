@@ -63,7 +63,19 @@ _UPDATE_KEYWORD_RE = re.compile(
     re.IGNORECASE,
 )
 _BASE_KEYWORD_RE = re.compile(
-    r"[\[\(]\s*BASE(?:\s+GAME)?\s*[\]\)]",
+    r"(?:[\[\(]\s*BASE(?:\s+GAME)?(?:\s*\+[^\]\)]*)?\s*[\]\)]|\bBASE\s+GAME\b)",
+    re.IGNORECASE,
+)
+_MERGED_OR_BASE_CONTAINER_RE = re.compile(
+    r"(?:"
+    r"[\[\(]\s*(?:MERGED|AIO|ALL[\s\-]+IN[\s\-]+ONE)\s*[\]\)]"
+    r"|\bBASE\s*\+\s*(?:UPD(?:ATE)?|DLC|PATCH)\b"
+    r"|[\[\(]\s*BASE(?:\s+GAME)?(?:\s*\+[^\]\)]*)?\s*[\]\)]"
+    r")",
+    re.IGNORECASE,
+)
+_BASE_NEGATION_RE = re.compile(
+    r"\b(?:requires?|needs?|without|no|missing)\s+base\s+game\b",
     re.IGNORECASE,
 )
 
@@ -157,9 +169,11 @@ def has_explicit_addon_only_tag(filename: str) -> bool:
     Return True if `filename` carries an NSC_Builder tag like `(5D)` or `(1U+2D)` with 0 `G`s,
     or explicit add-on keywords like `[DLC]`, `[3 DLCs]`, `[DLC - ...]`, `[Update]`, `[Patch]`,
     indicating an Update/DLC-only package/container lacking a Base game.
+
+    Returns False for merged multi-content containers that explicitly include a Base game
+    (e.g. `(1G+1U+3D)`, `[Base] [Update] [DLC]`, `[Merged]`, `[AIO]`, `Base+Update`).
     """
-    if _ADDON_KEYWORD_RE.search(filename):
-        return True
+    has_zero_g_nscb = False
     for match in _NSCB_CONTENT_TAG_RE.finditer(filename):
         g_str, u_str, d_str = match.group(1), match.group(2), match.group(3)
         if not g_str and not u_str and not d_str:
@@ -167,18 +181,27 @@ def has_explicit_addon_only_tag(filename: str) -> bool:
         g_count = int(g_str) if g_str else 0
         u_count = int(u_str) if u_str else 0
         d_count = int(d_str) if d_str else 0
-        if g_count == 0 and (u_count > 0 or d_count > 0):
-            return True
-    return False
+        if g_count > 0:
+            return False
+        if u_count > 0 or d_count > 0:
+            has_zero_g_nscb = True
+    if has_zero_g_nscb:
+        return True
+    if not _BASE_NEGATION_RE.search(filename) and _MERGED_OR_BASE_CONTAINER_RE.search(filename):
+        return False
+    return bool(_ADDON_KEYWORD_RE.search(filename))
 
 
 def has_explicit_base_tag(filename: str) -> bool:
     """
-    Return True if `filename` carries an explicit `[BASE]` / `(BASE)` / `[Base Game]` tag
-    without an add-on-only tag, overriding ROM-site filename typos where an Update TitleID
-    (`...800`) was mistakenly written on a Base cartridge dump.
+    Return True if `filename` carries an explicit `[BASE]` / `(BASE)` / `[Base Game]` / `Base Game`
+    or merged container marker (`[Merged]`, `[AIO]`, `Base+Update`) without an add-on-only tag
+    or negation (`Requires Base Game`), overriding ROM-site filename typos where an Update TitleID
+    (`...800`) was mistakenly written on a Base dump.
     """
-    return bool(_BASE_KEYWORD_RE.search(filename)) and not has_explicit_addon_only_tag(filename)
+    if has_explicit_addon_only_tag(filename) or _BASE_NEGATION_RE.search(filename):
+        return False
+    return bool(_BASE_KEYWORD_RE.search(filename) or _MERGED_OR_BASE_CONTAINER_RE.search(filename))
 
 
 def extract_title_ids_from_name(text: str) -> tuple[str, ...]:
@@ -366,6 +389,225 @@ def _parse_hfs0_entries(
     return data_start, entries
 
 
+def _parse_pfs0_entries(
+    fh: BinaryIO,
+    file_size: int | None = None,
+) -> tuple[int, list[tuple[str, int, int]]] | None:
+    """
+    Parse a Switch `.nsp`/`.nsz` `PFS0` partition table at offset 0.
+
+    Returns `(data_start_offset, [(entry_name, rel_offset, entry_size), ...])` or `None`.
+    """
+    if file_size is not None and file_size < 16:
+        return None
+    try:
+        fh.seek(0)
+        hdr = fh.read(16)
+    except OSError:
+        return None
+    if len(hdr) < 16 or hdr[:4] != b"PFS0":
+        return None
+
+    num_files = int.from_bytes(hdr[4:8], "little")
+    str_table_size = int.from_bytes(hdr[8:12], "little")
+    if num_files <= 0 or num_files > 4096 or str_table_size <= 0 or str_table_size > 1_048_576:
+        return None
+
+    entry_table_len = num_files * 24
+    if file_size is not None and 16 + entry_table_len + str_table_size > file_size:
+        return None
+
+    try:
+        entry_table = fh.read(entry_table_len)
+        str_table = fh.read(str_table_size)
+    except OSError:
+        return None
+    if len(entry_table) < entry_table_len or len(str_table) < str_table_size:
+        return None
+
+    data_start = 16 + entry_table_len + str_table_size
+    entries: list[tuple[str, int, int]] = []
+    for i in range(num_files):
+        base = i * 24
+        rel_off = int.from_bytes(entry_table[base : base + 8], "little")
+        entry_size = int.from_bytes(entry_table[base + 8 : base + 16], "little")
+        str_off = int.from_bytes(entry_table[base + 16 : base + 20], "little")
+        if str_off >= str_table_size:
+            continue
+        nul = str_table.find(b"\x00", str_off)
+        raw_name = str_table[str_off : (nul if nul != -1 else str_table_size)]
+        name = raw_name.decode("ascii", errors="ignore").strip()
+        if name:
+            entries.append((name, rel_off, entry_size))
+
+    return data_start, entries
+
+
+def _scan_container_entries_for_tids(
+    fh: BinaryIO,
+    data_start: int,
+    entries: list[tuple[str, int, int]],
+    *,
+    keys_path: Path | None = None,
+    file_size: int | None = None,
+) -> tuple[str, ...]:
+    """
+    Shared binary TitleID extractor for both Switch `HFS0` (`secure` inside `.xci`/`.xcz`)
+    and `PFS0` (`.nsp`/`.nsz`):
+      1. Scan string table for `<rights_id>.tik` entries.
+      2. Seek directly to `.xml` entries anywhere in the container for `<Id>0x01...</Id>`.
+      3. If no `BASE` TitleID was found yet and `prod.keys` (`header_key`) is available,
+         decrypt Sector 1 (`0x200..0x400`) of `.cnmt.nca` and largest `.nca`/`.ncz` entries
+         via Nintendo AES-128-XTS to read `uint64_le ProgramId` at `0x210`.
+    """
+    found: list[str] = []
+
+    # 1. Scan entry names for `<16-hex-tid><16-hex>.tik`
+    for name, _rel_off, _sz in entries:
+        tik_match = _TIK_FILENAME_RE.match(name)
+        if tik_match:
+            tid = tik_match.group(1).upper()
+            if tid not in found:
+                found.append(tid)
+
+    # 2. Seek directly to `cnmt.xml` / `.xml` entries anywhere in the container
+    xml_scanned = 0
+    for name, rel_off, sz in entries:
+        if xml_scanned >= 64:
+            break
+        if not name.lower().endswith(".xml") or sz <= 0 or sz > 524288:
+            continue
+        xml_abs = data_start + rel_off
+        if file_size is not None and xml_abs >= file_size:
+            continue
+        try:
+            fh.seek(xml_abs)
+            xml_bytes = fh.read(sz)
+        except OSError:
+            continue
+        xml_scanned += 1
+        for m in _PFS0_XML_TID_RE.finditer(xml_bytes):
+            tid = m.group(1).decode("ascii", errors="ignore").upper()
+            if tid.startswith("01") and tid not in found:
+                found.append(tid)
+
+    def _has_base_tid(tids_list: list[str]) -> bool:
+        return any(
+            classify_switch_title_id(t)[1] == SwitchContentRole.BASE
+            for t in tids_list
+        )
+
+    if found and _has_base_tid(found):
+        return tuple(found)
+
+    # 3. Optional Key-Assisted NCA XTS Fallback (`header_key` in prod.keys)
+    # Also runs when `.tik`/`.xml` only listed bundled Update/DLC content so a
+    # ticketless Base NCA inside a Deluxe or externally-merged XCI/NSP is never missed.
+    header_key = _load_switch_header_key(keys_path)
+    if header_key is not None:
+        def _scan_nca_entry(rel_off: int) -> str | None:
+            sec1_abs = data_start + rel_off + 0x200
+            if file_size is not None and sec1_abs + 0x200 > file_size:
+                return None
+            try:
+                fh.seek(sec1_abs)
+                sec1 = fh.read(0x200)
+            except OSError:
+                return None
+            if len(sec1) != 0x200:
+                return None
+            dec = _decrypt_nca_xts_sector(sec1, header_key, sector_index=1)
+            if dec is None or dec[0:4] not in (b"NCA3", b"NCA2", b"NCA0"):
+                return None
+            prog_id = int.from_bytes(dec[0x10:0x18], "little")
+            tid = f"{prog_id:016X}"
+            return tid if tid.startswith("01") else None
+
+        cnmt_ncas = sorted(
+            (
+                (name, rel_off, sz)
+                for name, rel_off, sz in entries
+                if name.lower().endswith(".cnmt.nca") and sz >= 0x400
+            ),
+            key=lambda item: item[2],
+        )
+        for _name, rel_off, _sz in cnmt_ncas[:512]:
+            tid = _scan_nca_entry(rel_off)
+            if tid is not None and tid not in found:
+                found.append(tid)
+
+        if not _has_base_tid(found):
+            # Inspect largest NCAs first (Program NCAs) so Deluxe/Rev carts and merged
+            # packages with many tiny DLC/Update NCAs immediately discover the Base NCA.
+            # Include `.ncz` because `.xcz`/`.nsz` keep NCA headers (`0x000..0x4000`) uncompressed.
+            other_ncas = sorted(
+                (
+                    (name, rel_off, sz)
+                    for name, rel_off, sz in entries
+                    if name.lower().endswith((".nca", ".ncz"))
+                    and not name.lower().endswith(".cnmt.nca")
+                    and sz >= 0x400
+                ),
+                key=lambda item: item[2],
+                reverse=True,
+            )
+            for _name, rel_off, _sz in other_ncas[:512]:
+                tid = _scan_nca_entry(rel_off)
+                if tid is not None and tid not in found:
+                    found.append(tid)
+                    if classify_switch_title_id(tid)[1] == SwitchContentRole.BASE:
+                        break
+
+    return tuple(found)
+
+
+def extract_title_ids_from_pfs0_stream(
+    fh: BinaryIO,
+    *,
+    keys_path: Path | None = None,
+    file_size: int | None = None,
+) -> tuple[str, ...]:
+    """
+    Extract Switch TitleIDs from a seekable `.nsp`/`.nsz` `PFS0` stream, supporting
+    `.tik` entries, `.xml` files at arbitrary offsets, and key-assisted NCA XTS headers.
+    """
+    parsed = _parse_pfs0_entries(fh, file_size=file_size)
+    if parsed is not None:
+        data_start, entries = parsed
+        tids = _scan_container_entries_for_tids(
+            fh,
+            data_start,
+            entries,
+            keys_path=keys_path,
+            file_size=file_size,
+        )
+        if tids:
+            return tids
+
+    # Fallback scan of initial 128 KiB for minimal/synthetic PFS0 stubs
+    try:
+        fh.seek(0)
+        head = fh.read(131072)
+    except OSError:
+        return ()
+    return extract_title_ids_from_pfs0_bytes(head)
+
+
+def extract_title_ids_from_pfs0(
+    file_path: Path,
+    keys_path: Path | None = None,
+) -> tuple[str, ...]:
+    """Extract Switch TitleIDs from an `.nsp`/`.nsz` file via `PFS0` + optional NCA XTS."""
+    try:
+        file_size = file_path.stat().st_size
+        if file_size <= 0:
+            return ()
+        with file_path.open("rb") as fh:
+            return extract_title_ids_from_pfs0_stream(fh, keys_path=keys_path, file_size=file_size)
+    except OSError:
+        return ()
+
+
 def extract_title_ids_from_xci_stream(
     fh: BinaryIO,
     *,
@@ -376,10 +618,8 @@ def extract_title_ids_from_xci_stream(
     Extract Switch TitleIDs from a seekable `.xci`/`.xcz` binary stream:
       1. Verify `HEAD` at `0x100` (or `0x00` if pre-trimmed GameCard headerless) and read `hfs0_offset`.
       2. Parse root `HFS0` and seek directly to the `"secure"` partition (bypassing large `"update"` partitions).
-      3. Extract TitleIDs from `<rights_id>.tik` entries and embedded `cnmt.xml` `<Id>` tags.
-      4. Optional key-assisted cartridge NCA fallback: if no `.tik`/`.xml` exists and `prod.keys`
-         (`header_key`) is available, decrypt bytes `0x200..0x400` (sector 1) of `.cnmt.nca` / `.nca`
-         via Nintendo AES-128-XTS, verify `NCA3`/`NCA2` magic, and read `uint64_le ProgramId` at `0x210`.
+      3. Extract TitleIDs from `<rights_id>.tik` entries, embedded `cnmt.xml` `<Id>` tags, and
+         optional key-assisted `.cnmt.nca`/`.nca`/`.ncz` XTS headers.
     """
     try:
         fh.seek(0)
@@ -411,81 +651,15 @@ def extract_title_ids_from_xci_stream(
                 sec_hfs0 = _parse_hfs0_entries(fh, secure_abs, file_size=file_size)
                 if sec_hfs0 is not None:
                     sec_data_start, sec_entries = sec_hfs0
-
-                    # 3a. Scan `secure` HFS0 string table for `<16-hex-tid><16-hex>.tik`
-                    for name, _rel_off, _sz in sec_entries:
-                        tik_match = _TIK_FILENAME_RE.match(name)
-                        if tik_match:
-                            tid = tik_match.group(1).upper()
-                            if tid not in found:
-                                found.append(tid)
-
-                    # 3b. Scan `cnmt.xml` / `.xml` entries in `secure` for `<Id>0x...</Id>`
-                    xml_scanned = 0
-                    for name, rel_off, sz in sec_entries:
-                        if xml_scanned >= 64:
-                            break
-                        if not name.lower().endswith(".xml") or sz <= 0 or sz > 524288:
-                            continue
-                        xml_abs = sec_data_start + rel_off
-                        if file_size is not None and xml_abs >= file_size:
-                            continue
-                        try:
-                            fh.seek(xml_abs)
-                            xml_bytes = fh.read(sz)
-                        except OSError:
-                            continue
-                        xml_scanned += 1
-                        for m in _PFS0_XML_TID_RE.finditer(xml_bytes):
-                            tid = m.group(1).decode("ascii", errors="ignore").upper()
-                            if tid.startswith("01") and tid not in found:
-                                found.append(tid)
-
-                    if found:
-                        return tuple(found)
-
-                    # 4. Optional Key-Assisted Cartridge NCA Fallback (`header_key` in prod.keys)
-                    header_key = _load_switch_header_key(keys_path)
-                    if header_key is not None:
-                        cnmt_ncas = sorted(
-                            (
-                                (name, rel_off, sz)
-                                for name, rel_off, sz in sec_entries
-                                if name.lower().endswith(".cnmt.nca") and sz >= 0x400
-                            ),
-                            key=lambda item: item[2],
-                        )
-                        other_ncas = sorted(
-                            (
-                                (name, rel_off, sz)
-                                for name, rel_off, sz in sec_entries
-                                if name.lower().endswith(".nca")
-                                and not name.lower().endswith(".cnmt.nca")
-                                and sz >= 0x400
-                            ),
-                            key=lambda item: item[2],
-                        )
-                        for group in (cnmt_ncas[:32], other_ncas[:8]):
-                            for _name, rel_off, _sz in group:
-                                sec1_abs = sec_data_start + rel_off + 0x200
-                                if file_size is not None and sec1_abs + 0x200 > file_size:
-                                    continue
-                                try:
-                                    fh.seek(sec1_abs)
-                                    sec1 = fh.read(0x200)
-                                except OSError:
-                                    continue
-                                if len(sec1) != 0x200:
-                                    continue
-                                dec = _decrypt_nca_xts_sector(sec1, header_key, sector_index=1)
-                                if dec is None or dec[0:4] not in (b"NCA3", b"NCA2", b"NCA0"):
-                                    continue
-                                prog_id = int.from_bytes(dec[0x10:0x18], "little")
-                                tid = f"{prog_id:016X}"
-                                if tid.startswith("01") and tid not in found:
-                                    found.append(tid)
-                            if found:
-                                return tuple(found)
+                    sec_tids = _scan_container_entries_for_tids(
+                        fh,
+                        sec_data_start,
+                        sec_entries,
+                        keys_path=keys_path,
+                        file_size=file_size,
+                    )
+                    if sec_tids:
+                        return sec_tids
 
     # Fallback raw scan of initial 256 KiB for non-standard / headerless `.xci` stubs
     try:
@@ -538,14 +712,9 @@ def _extract_switch_tids_with_source_cached(
     """
     ext = resolved_path.suffix.lower()
     if ext in (".nsp", ".nsz") and size > 0:
-        try:
-            with resolved_path.open("rb") as fh:
-                head = fh.read(131072)
-            pfs0_tids = extract_title_ids_from_pfs0_bytes(head)
-            if pfs0_tids:
-                return pfs0_tids, True
-        except OSError:
-            pass
+        pfs0_tids = extract_title_ids_from_pfs0(resolved_path, keys_path=keys_path)
+        if pfs0_tids:
+            return pfs0_tids, True
     elif ext in (".xci", ".xcz") and size > 0:
         xci_tids = extract_title_ids_from_xci(resolved_path, keys_path=keys_path)
         if xci_tids:
@@ -666,11 +835,14 @@ def is_redundant_switch_update(
     return (max_inc <= nas_ver), max_inc, nas_ver
 
 
-def switch_package_sort_key(file_path: Path) -> tuple[int, int, int, str]:
+def switch_package_sort_key(
+    file_path: Path,
+    keys_path: Path | None = None,
+) -> tuple[int, int, int, str]:
     """
     Deterministic sort key for `mlist.txt` so `BASE` always precedes `UPDATE`, which precedes `DLC`.
     """
-    tids, from_binary = _extract_switch_tids_with_source(file_path)
+    tids, from_binary = _extract_switch_tids_with_source(file_path, keys_path=keys_path)
     role_priority = {
         SwitchContentRole.BASE: 0,
         SwitchContentRole.UPDATE: 1,
@@ -679,7 +851,14 @@ def switch_package_sort_key(file_path: Path) -> tuple[int, int, int, str]:
     is_addon_tagged = has_explicit_addon_only_tag(file_path.name)
     is_base_tagged = has_explicit_base_tag(file_path.name)
     if tids:
-        _, role = classify_switch_title_id(tids[0])
+        # When a container holds multiple TitleIDs (e.g. Base + Update + DLC `.xci`),
+        # sort by its highest-priority content role (`BASE` < `UPDATE` < `DLC`).
+        best_role = min(
+            (classify_switch_title_id(t)[1] for t in tids),
+            key=lambda r: role_priority[r],
+        )
+        best_tid = next(t for t in tids if classify_switch_title_id(t)[1] == best_role)
+        role = best_role
         # Authoritative binary TitleIDs NEVER allow filename tags to mutate their role
         if not from_binary:
             if is_base_tagged:
@@ -691,7 +870,7 @@ def switch_package_sort_key(file_path: Path) -> tuple[int, int, int, str]:
                     else SwitchContentRole.DLC
                 )
         rank = role_priority[role]
-        tid_int = int(tids[0], 16)
+        tid_int = int(best_tid, 16)
     else:
         if is_addon_tagged:
             role = (

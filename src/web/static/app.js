@@ -199,12 +199,37 @@
   });
 
   // ------------------------------------------------------------------
-  // Drag-and-Drop ROM Upload (with XHR progress bar)
+  // Drag-and-Drop ROM Upload (direct raw streaming into /drop, zero /tmp spool)
   // ------------------------------------------------------------------
-  function uploadFilesWithProgress(files) {
+  function uploadSingleFileStream(file, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      const url = `/api/upload/stream?filename=${encodeURIComponent(file.name)}&auto_forge=false`;
+      xhr.open("POST", url, true);
+      xhr.setRequestHeader("Content-Type", "application/octet-stream");
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && onProgress) {
+          onProgress(ev.loaded, ev.total);
+        }
+      };
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(JSON.parse(xhr.responseText || "{}"));
+        } else {
+          let msg = `Upload failed for ${file.name} (HTTP ${xhr.status})`;
+          try { msg = JSON.parse(xhr.responseText).detail || msg; } catch (_) {}
+          reject(new Error(msg));
+        }
+      };
+      xhr.onerror = () => reject(new Error(`Network error while uploading ${file.name}.`));
+      xhr.send(file);
+    });
+  }
+
+  async function uploadFilesWithProgress(files) {
     if (!files || !files.length) return;
-    const fd = new FormData();
-    for (const f of files) fd.append("files", f, f.name);
+    const fileList = Array.from(files);
+    const totalBytes = fileList.reduce((acc, f) => acc + (f.size || 0), 0);
 
     const wrap = $("upload-progress-wrap");
     const bar = $("upload-progress-bar");
@@ -213,36 +238,39 @@
     bar.style.width = "0%";
     txt.textContent = "Uploading… 0%";
 
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/upload", true);
-    xhr.upload.onprogress = (ev) => {
-      if (ev.lengthComputable) {
-        const pct = Math.round((ev.loaded / ev.total) * 100);
-        bar.style.width = `${pct}%`;
-        txt.textContent = `Uploading… ${pct}%`;
+    const uploadedNames = [];
+    let completedBytes = 0;
+    try {
+      for (let i = 0; i < fileList.length; i++) {
+        const f = fileList[i];
+        const prefix = fileList.length > 1 ? `(${i + 1}/${fileList.length}) ` : "";
+        const res = await uploadSingleFileStream(f, (loaded, total) => {
+          const denom = totalBytes > 0 ? totalBytes : (total || 1);
+          const pct = Math.min(100, Math.round(((completedBytes + loaded) / denom) * 100));
+          bar.style.width = `${pct}%`;
+          txt.textContent = `Uploading ${prefix}${f.name}… ${pct}%`;
+        });
+        completedBytes += f.size || 0;
+        if (res.filename) uploadedNames.push(res.filename);
       }
-    };
-    xhr.onload = () => {
-      wrap.classList.add("hidden");
-      if (xhr.status >= 200 && xhr.status < 300) {
-        const data = JSON.parse(xhr.responseText || "{}");
-        const count = (data.uploaded || []).length;
+
+      if (uploadedNames.length) {
+        const forgeRes = await apiJson("/api/upload/forge", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ filenames: uploadedNames }),
+        });
         toast(
-          data.forging_started
-            ? `Uploaded ${count} file(s) — forging started!`
-            : `Uploaded ${count} file(s) to drop folder.`
+          forgeRes.forging_started
+            ? `Uploaded ${uploadedNames.length} file(s) — forging started!`
+            : `Uploaded ${uploadedNames.length} file(s) to drop folder.`
         );
-      } else {
-        let msg = `Upload failed (HTTP ${xhr.status})`;
-        try { msg = JSON.parse(xhr.responseText).detail || msg; } catch (_) {}
-        toast(msg, "err");
       }
-    };
-    xhr.onerror = () => {
+    } catch (err) {
+      toast(err.message || "Upload failed.", "err");
+    } finally {
       wrap.classList.add("hidden");
-      toast("Network error during upload.", "err");
-    };
-    xhr.send(fd);
+    }
   }
 
   function wireDropzone(zoneEl, inputEl, onFiles) {
@@ -643,7 +671,9 @@
     }
   }
 
-  $("btn-save-basic").addEventListener("click", async () => {
+  $("btn-save-settings").addEventListener("click", async () => {
+    const btn = $("btn-save-settings");
+    btn.disabled = true;
     try {
       const data = await apiJson("/api/settings", {
         method: "POST",
@@ -652,23 +682,6 @@
           watch_dir: $("set-watch-dir").value.trim(),
           library_root: $("set-library-root").value.trim(),
           post_process_action: $("set-post-action").value,
-        }),
-      });
-      applySettingsToForm(data);
-      $("lbl-watch-dir").textContent = data.basic.watch_dir;
-      $("lbl-lib-dir").textContent = data.basic.library_root;
-      toast("Core settings saved & applied.");
-    } catch (err) {
-      toast(err.message, "err");
-    }
-  });
-
-  $("btn-save-adv").addEventListener("click", async () => {
-    try {
-      const data = await apiJson("/api/settings/advanced", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
           general: {
             stability_poll_seconds: parseFloat($("adv-poll-sec").value),
             stability_checks_required: parseInt($("adv-checks").value, 10),
@@ -697,9 +710,13 @@
         }),
       });
       applySettingsToForm(data);
-      toast("Advanced settings saved & applied.");
+      $("lbl-watch-dir").textContent = data.basic.watch_dir;
+      $("lbl-lib-dir").textContent = data.basic.library_root;
+      toast("Settings saved & applied.");
     } catch (err) {
       toast(err.message, "err");
+    } finally {
+      btn.disabled = false;
     }
   });
 

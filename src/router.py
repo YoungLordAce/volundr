@@ -79,6 +79,7 @@ from src.ctr_decrypt import (
 from src.keys_manager import import_key_files, is_recognized_key_or_tsv_drop
 from src.switch_bundler import (
     SwitchContentRole,
+    _extract_switch_tids_with_source,
     classify_switch_title_id,
     extract_switch_title_ids_from_file,
     find_nas_switch_family_files,
@@ -1566,12 +1567,18 @@ def _finalize_sources(
 ) -> str:
     """Finalize one or more source paths (`move` to `processed/` or `delete`) after routing."""
     if dry_run:
+        if deferred_notes and not has_routed and not has_quarantined:
+            return f"dry-run ({'; '.join(deferred_notes)})"
         if skipped_notes and not has_routed and not has_quarantined:
             return f"dry-run ({'; '.join(skipped_notes)})"
         return "dry-run (source untouched)"
     if keep_source:
+        if deferred_notes and not has_routed and not has_quarantined:
+            return f"{'; '.join(deferred_notes)}; kept source (--keep-source)"
         if skipped_notes and not has_routed and not has_quarantined:
             return f"{'; '.join(skipped_notes)}; kept source (--keep-source)"
+        if not has_routed and not has_quarantined:
+            return "skipped (no actionable ROMs found); kept source (--keep-source)"
         return "kept source (--keep-source)"
     if deferred_notes and not has_routed and not has_quarantined:
         return "; ".join(deferred_notes)
@@ -1873,21 +1880,25 @@ def ingest_switch_bundle(
         for fam_id, pkg_list in family_map.items():
             has_base_pkg = False
             for pkg in pkg_list:
+                tids, from_binary = _extract_switch_tids_with_source(pkg, keys_path=sw_keys)
+                if from_binary:
+                    # Authoritative binary headers (PFS0/HFS0/NCA) NEVER let filename tags override role
+                    if any(classify_switch_title_id(t)[1] == SwitchContentRole.BASE for t in tids):
+                        has_base_pkg = True
+                        break
+                    continue
                 if has_explicit_addon_only_tag(pkg.name):
                     continue
                 if has_explicit_base_tag(pkg.name):
                     has_base_pkg = True
                     break
-                tids = extract_switch_title_ids_from_file(pkg, keys_path=sw_keys)
                 if not tids:
                     # Untagged Switch package (e.g. No-Intro `.xci` without TitleID in filename)
                     has_base_pkg = True
                     break
-                for t in tids:
-                    _, role = classify_switch_title_id(t)
-                    if role == SwitchContentRole.BASE:
-                        has_base_pkg = True
-                        break
+                if any(classify_switch_title_id(t)[1] == SwitchContentRole.BASE for t in tids):
+                    has_base_pkg = True
+                    break
 
             nas_donor, existing_nas_files = find_nas_switch_family_files(
                 switch_dest_dir,
@@ -1931,7 +1942,7 @@ def ingest_switch_bundle(
                     shutil.copyfileobj(fsrc, fdst, length=COPY_BUFFER_BYTES)
                 pkg_list = [staged_donor, *pkg_list]
 
-            ordered_pkgs = sorted(pkg_list, key=switch_package_sort_key)
+            ordered_pkgs = sorted(pkg_list, key=lambda p: switch_package_sort_key(p, keys_path=sw_keys))
             is_multi = len(ordered_pkgs) >= 2
             has_comp = any(p.suffix.lower() in COMPRESSED_SWITCH_EXTENSIONS for p in ordered_pkgs)
             conv_sub = job_dir / f"conv_{fam_id}"

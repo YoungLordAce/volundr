@@ -14,7 +14,7 @@ import tempfile
 from typing import Any
 import uuid
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -71,6 +71,12 @@ class BasicSettingsPayload(BaseModel):
     watch_dir: str | None = None
     library_root: str | None = None
     post_process_action: str | None = None
+    general: dict[str, int | float | bool | str] | None = None
+    conversion: dict[str, int | float | bool | str] | None = None
+
+
+class ForgeUploadedPayload(BaseModel):
+    filenames: list[str] = []
 
 
 class AdvancedSettingsPayload(BaseModel):
@@ -262,6 +268,73 @@ def create_app(config_path: str | Path, *, auto_watch: bool = False) -> FastAPI:
 
         return {"uploaded": saved, "forging_started": forging_started}
 
+    @app.post("/api/upload/stream", dependencies=auth_dep)
+    async def upload_rom_stream(
+        request: Request,
+        filename: str = Query(..., min_length=1),
+        auto_forge: bool = Query(default=False),
+    ):
+        """
+        Stream a single ROM directly from the HTTP body into `watch_dir` via a Syncthing-safe
+        temp file + atomic `os.replace()`, bypassing Starlette's `/tmp` multipart spool so large
+        uploads never consume Docker container image space (`docker.img`).
+        """
+        cfg = runtime.config
+        watch_dir = cfg.paths.watch_dir
+        watch_dir.mkdir(parents=True, exist_ok=True)
+
+        safe_name = _sanitize_upload_filename(filename)
+        dest = watch_dir / safe_name
+        if dest.exists():
+            stem, suffix = dest.stem, dest.suffix
+            dest = watch_dir / f"{stem}_{uuid.uuid4().hex[:6]}{suffix}"
+
+        tmp_path = watch_dir / f"~syncthing~upload_{uuid.uuid4().hex[:8]}.tmp"
+        total_bytes = 0
+        try:
+            with tmp_path.open("wb") as out:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    out.write(chunk)
+                    total_bytes += len(chunk)
+            os.replace(tmp_path, dest)
+        except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            if isinstance(exc, HTTPException):
+                raise
+            raise HTTPException(status_code=500, detail=f"Upload failed for {safe_name}: {exc}") from exc
+
+        runtime.log(f"Uploaded `{dest.name}` ({total_bytes / 1048576:.2f} MiB) into drop folder.")
+        forging_started = False
+        if auto_forge:
+            forging_started = runtime.forge_uploaded_files_async([dest])
+
+        return {
+            "uploaded": [{"filename": dest.name, "bytes": total_bytes}],
+            "filename": dest.name,
+            "bytes": total_bytes,
+            "forging_started": forging_started,
+        }
+
+    @app.post("/api/upload/forge", dependencies=auth_dep)
+    def forge_uploaded_batch(payload: ForgeUploadedPayload):
+        """Trigger immediate batch forging for files already streamed into `watch_dir`."""
+        cfg = runtime.config
+        watch_root = cfg.paths.watch_dir.expanduser().resolve()
+        targets: list[Path] = []
+        for raw_name in payload.filenames:
+            safe_name = _sanitize_upload_filename(raw_name)
+            cand = (watch_root / safe_name).resolve()
+            if not cand.is_relative_to(watch_root):
+                raise HTTPException(status_code=400, detail="Filename escapes watch_dir.")
+            if cand.exists():
+                targets.append(cand)
+        if not targets:
+            return {"forging_started": False, "count": 0}
+        started = runtime.forge_uploaded_files_async(targets)
+        return {"forging_started": started, "count": len(targets)}
+
     # ------------------------------------------------------------------
     # Tools & Keys (Doctor + Key/TSV Uploader)
     # ------------------------------------------------------------------
@@ -395,13 +468,24 @@ def create_app(config_path: str | Path, *, auto_watch: bool = False) -> FastAPI:
     def update_basic_settings(payload: BasicSettingsPayload):
         cfg = runtime.config
         try:
-            save_basic_settings(
-                cfg.config_path,
-                cfg.platform_key,
-                watch_dir=payload.watch_dir,
-                library_root=payload.library_root,
-                post_process_action=payload.post_process_action,
-            )
+            if (
+                payload.watch_dir is not None
+                or payload.library_root is not None
+                or payload.post_process_action is not None
+            ):
+                save_basic_settings(
+                    cfg.config_path,
+                    cfg.platform_key,
+                    watch_dir=payload.watch_dir,
+                    library_root=payload.library_root,
+                    post_process_action=payload.post_process_action,
+                )
+            if payload.general is not None or payload.conversion is not None:
+                save_advanced_settings(
+                    cfg.config_path,
+                    general_updates=payload.general or {},
+                    conversion_updates=payload.conversion or {},
+                )
             runtime.reload_config(restart_watcher_if_running=True)
         except ConfigError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

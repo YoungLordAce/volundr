@@ -573,7 +573,7 @@ Pick your host platform and enter your folders — everything else (console form
 
 By default, the Docker container launches Völundr's built-in **Web UI** on port `8787` alongside Auto Forge, giving you browser access to all 5 desktop tabs from any PC, phone, or tablet on your LAN:
 
-- **Forge & Activity:** Live status pill, Auto Forge / Pause / Forge Now controls, **browser drag-and-drop ROM uploads** (streaming atomically into `/drop`), Recent Activity table, and real-time color-coded SSE event log.
+- **Forge & Activity:** Live status pill, Auto Forge / Pause / Forge Now controls, **browser drag-and-drop ROM uploads** (streamed directly into `/drop` with zero `/tmp` or `docker.img` buffering), Recent Activity table, and real-time color-coded SSE event log.
 - **ROM Patcher:** Upload a base ROM or pick directly from your mounted `/library`, upload `.ips`/`.bps`/`.ups`/`.ppf`/`.xdelta` (or `.zip`/`.7z`/`.rar`) patches with live CRC32 inspection, and forge straight to your library.
 - **Mod Sync:** Scan owned Switch & 3DS games and sync curated GitHub mod packs into `<library_root>/<system>/_mods/`.
 - **Tools & Keys:** Live 4-console key checklist, drag-and-drop browser upload for `prod.keys`, `boot9.bin`, `aes_keys.txt`, `seeddb.bin`, and `PSV_*.tsv` (saved persistently to `/config/tools/`), plus the full Doctor diagnostics table.
@@ -596,7 +596,9 @@ On first startup, Völundr automatically creates `/config/config.toml` from `con
 | `/library` | Destination ROM library (`library_root` — `psx/`, `switch/`, `gc/`, `3ds/`, etc.) | **Yes** |
 | `/processed` | Originals moved here after verified arrival (`post_process_action = "move"`) | Recommended |
 | `/quarantine` | Unidentified or encrypted items needing attention | Recommended |
-| `/staging` | Temporary extraction & compression workspace — great on an SSD/NVMe cache pool | Optional |
+| `/staging` | Temporary extraction & compression workspace — mount on a host SSD/NVMe cache so large Switch/PS2/Wii U jobs never write into `docker.img` | **Strongly Recommended** |
+
+> **Docker / Unraid Disk Space Tip (`docker.img`):** Browser ROM uploads in the Web UI stream directly into your mounted `/drop` volume (never `/tmp`). However, if `/staging` is left unmounted, temporary archive extractions and Switch donor merges will write inside the container's writable layer (`docker.img`) until each job finishes. Bind-mounting `/staging` to a host cache/SSD path (for example `/mnt/cache/volundr-staging:/staging` on Unraid) keeps `docker.img` completely untouched and also redirects `TMPDIR` off `docker.img` automatically.
 
 ---
 

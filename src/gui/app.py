@@ -1124,7 +1124,7 @@ class VolundrMainWindow(QMainWindow):
                     self._append_log(f"ℹ Tip: {note}")
                 self._notify("Völundr — ROM Forged", f"{outcome.routed_files[0].name}")
         else:
-            status_tag = "SKIPPED" if outcome.post_action_taken.startswith("skipped") else "DEFERRED"
+            status_tag = "DEFERRED" if "deferred" in outcome.post_action_taken.lower() else "SKIPPED"
             self._add_result_row(src_label, status_tag, outcome.post_action_taken, "#38bdf8")
             self._append_log(f"• {src_label}: {outcome.post_action_taken}")
 

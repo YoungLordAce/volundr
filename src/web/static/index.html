@@ -255,7 +255,6 @@
           <h2>Core Paths &amp; Behavior</h2>
           <div class="btn-row">
             <button id="btn-open-wizard" class="btn btn-sm" type="button">Run Quick Setup…</button>
-            <button id="btn-save-basic" class="btn btn-primary btn-sm" type="button">Save Core Settings</button>
           </div>
         </div>
         <div class="form-grid-3">
@@ -280,7 +279,6 @@
       <div class="card">
         <div class="card-header">
           <h2>Advanced Settings ([general] &amp; [conversion])</h2>
-          <button id="btn-save-adv" class="btn btn-primary btn-sm" type="button">Save Advanced Settings</button>
         </div>
 
         <h3 class="section-title">Watcher &amp; Staging</h3>
@@ -368,6 +366,11 @@
             <input id="adv-vita-addons" class="input" type="text">
           </div>
         </div>
+      </div>
+
+      <div class="settings-footer">
+        <span class="muted">Saves Core Paths and all Advanced Settings to <code>config.toml</code> and reloads immediately.</span>
+        <button id="btn-save-settings" class="btn btn-primary" type="button">Save &amp; Apply</button>
       </div>
     </section>
   </main>

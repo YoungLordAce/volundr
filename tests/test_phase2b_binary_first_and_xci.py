@@ -278,6 +278,144 @@ class Phase2BSwitchXciTests(unittest.TestCase):
             self.assertEqual(info_rar.primary_family_id, "0100606026F12000")
             self.assertTrue(info_rar.has_base)
 
+    def test_deluxe_and_hybrid_xci_discover_base_tid_past_many_dlc_ncas_and_addon_tiks(self) -> None:
+        try:
+            from Crypto.Cipher import AES  # noqa: F401
+        except ImportError:
+            try:
+                from Cryptodome.Cipher import AES  # noqa: F401
+            except ImportError:
+                self.skipTest("Requires pycryptodome")
+
+        from src.switch_bundler import switch_package_sort_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            header_key = bytes.fromhex(
+                "0123456789ABCDEF0123456789ABCDEF"
+                "FEDCBA9876543210FEDCBA9876543210"
+            )
+            keys_file = root / "prod.keys"
+            keys_file.write_text(f"header_key = {header_key.hex()}\n", encoding="utf-8")
+
+            base_tid = 0x010027901C89C000
+            upd_tid = 0x010027901C89C800
+            base_prog_nca = _build_encrypted_cnmt_nca(base_tid, header_key) + (b"\x00" * 0x3C00)
+            upd_meta_nca = _build_encrypted_cnmt_nca(upd_tid, header_key)
+            # 10 tiny DLC/Update `.nca`s (no `.cnmt.nca` suffix — standard retail GameCard layout)
+            small_addon_ncas = [
+                (f"000000000000000000000000000000{i:02x}.nca", _build_encrypted_cnmt_nca(0x010027901C89D001 + (i % 3), header_key))
+                for i in range(10)
+            ]
+
+            # 1. Pure retail Deluxe `.xci` with 10+ tiny DLC/Update NCAs + large Base Program NCA
+            deluxe_xci = root / "DeluxeCart.xci"
+            deluxe_xci.write_bytes(
+                _build_xci(
+                    [
+                        *small_addon_ncas,
+                        ("11111111111111111111111111111111.nca", upd_meta_nca),
+                        ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.nca", base_prog_nca),
+                    ],
+                    update_padding_bytes=256 * 1024,
+                )
+            )
+            tids_deluxe = extract_title_ids_from_xci(deluxe_xci, keys_path=keys_file)
+            self.assertIn("010027901C89C000", tids_deluxe)
+
+            # 2. Hybrid/custom `.xci` with `.tik` entries ONLY for Update/DLC + ticketless Base `.nca`
+            hybrid_xci = root / "HybridDeluxe.xci"
+            hybrid_xci.write_bytes(
+                _build_xci(
+                    [
+                        ("010027901c89c8000000000000000000.tik", b"\x00" * 32),
+                        ("010027901c89d0010000000000000000.tik", b"\x00" * 32),
+                        ("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.nca", base_prog_nca),
+                    ],
+                )
+            )
+            tids_hybrid = extract_title_ids_from_xci(hybrid_xci, keys_path=keys_file)
+            self.assertIn("010027901C89C000", tids_hybrid)
+            self.assertIn("010027901C89C800", tids_hybrid)
+            # Even though Update TID appeared before Base TID, sort key must rank Base (0) first!
+            self.assertEqual(switch_package_sort_key(hybrid_xci, keys_path=keys_file)[0], 0)
+
+            # 3. Compressed `.xcz` with tiny `.nca` DLCs + large `.ncz` Base Program NCA
+            deluxe_xcz = root / "DeluxeCart.xcz"
+            deluxe_xcz.write_bytes(
+                _build_xci(
+                    [
+                        *small_addon_ncas,
+                        ("cccccccccccccccccccccccccccccccc.ncz", base_prog_nca),
+                    ],
+                )
+            )
+            tids_xcz = extract_title_ids_from_xci(deluxe_xcz, keys_path=keys_file)
+            self.assertIn("010027901C89C000", tids_xcz)
+
+            # 4. Externally-merged `.nsp` (`PFS0`) variants:
+            #    (a) Addon-only `.tik` + ticketless Base `.nca`
+            #    (b) Ticketless `.cnmt.xml` positioned beyond the first 128 KiB
+            #    (c) Pure ticketless merged `.nsp` (10 tiny DLC NCAs + large Base NCA)
+            from src.switch_bundler import extract_title_ids_from_pfs0
+
+            def _build_pfs0(entries: list[tuple[str, bytes]]) -> bytes:
+                str_table = bytearray()
+                str_offsets: list[int] = []
+                for name, _payload in entries:
+                    str_offsets.append(len(str_table))
+                    str_table.extend(name.encode("ascii") + b"\x00")
+                while len(str_table) % 16 != 0:
+                    str_table.append(0)
+                entry_table = bytearray()
+                data_blob = bytearray()
+                for idx, (_name, payload) in enumerate(entries):
+                    rel_off = len(data_blob)
+                    entry = bytearray(24)
+                    struct.pack_into("<Q", entry, 0, rel_off)
+                    struct.pack_into("<Q", entry, 8, len(payload))
+                    struct.pack_into("<I", entry, 16, str_offsets[idx])
+                    entry_table.extend(entry)
+                    data_blob.extend(payload)
+                hdr = struct.pack("<4sIII", b"PFS0", len(entries), len(str_table), 0)
+                return hdr + bytes(entry_table) + bytes(str_table) + bytes(data_blob)
+
+            hybrid_nsp = root / "ExternallyMergedHybrid.nsp"
+            hybrid_nsp.write_bytes(
+                _build_pfs0(
+                    [
+                        ("010027901c89c8000000000000000000.tik", b"\x00" * 32),
+                        ("010027901c89d0010000000000000000.tik", b"\x00" * 32),
+                        ("dddddddddddddddddddddddddddddddd.nca", base_prog_nca),
+                    ]
+                )
+            )
+            tids_hybrid_nsp = extract_title_ids_from_pfs0(hybrid_nsp, keys_path=keys_file)
+            self.assertIn("010027901C89C000", tids_hybrid_nsp)
+            self.assertIn("010027901C89C800", tids_hybrid_nsp)
+
+            late_xml_nsp = root / "LateXmlMerged.nsp"
+            late_xml_nsp.write_bytes(
+                _build_pfs0(
+                    [
+                        ("big_padding.bin", b"\x00" * (200 * 1024)),
+                        ("base.cnmt.xml", b"<ContentMeta><Id>0x010027901c89c000</Id></ContentMeta>"),
+                    ]
+                )
+            )
+            self.assertEqual(extract_title_ids_from_pfs0(late_xml_nsp), ("010027901C89C000",))
+
+            ticketless_nsp = root / "TicketlessMerged.nsp"
+            ticketless_nsp.write_bytes(
+                _build_pfs0(
+                    [
+                        *small_addon_ncas,
+                        ("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.nca", base_prog_nca),
+                    ]
+                )
+            )
+            self.assertIn("010027901C89C000", extract_title_ids_from_pfs0(ticketless_nsp, keys_path=keys_file))
+
 
 class Phase2BBinaryFirstIdentificationTests(unittest.TestCase):
     def test_extension_map_migration_cso_zso_cxi_cfa(self) -> None:

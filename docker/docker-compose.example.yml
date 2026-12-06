@@ -60,5 +60,6 @@ services:
       - /path/to/games/processed:/processed
       # Unidentified or encrypted files needing attention
       - /path/to/games/quarantine:/quarantine
-      # Optional: point /staging to a fast SSD/NVMe cache for quicker disc compression
+      # Strongly recommended (especially on Unraid): mount /staging to a host SSD/NVMe cache
+      # so large extractions & Switch merges never temporarily use container space (docker.img)
       # - /path/to/fast-cache/volundr-staging:/staging

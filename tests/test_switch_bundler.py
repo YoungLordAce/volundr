@@ -641,6 +641,203 @@ class SwitchBundlerTests(unittest.TestCase):
             self.assertEqual(len(id_item.companion_files), 3)
             self.assertIn("01007EF00011E800", id_item.companion_files[0].name)
 
+    def test_deluxe_xci_archive_forges_and_keep_source_preserves_deferred_reason(self) -> None:
+        """
+        Verify:
+          1. A Deluxe Edition retail `.xci` (many tiny DLC/Update NCAs + large Base Program NCA,
+             even if the inner filename contains `[DLC]`) is recognized as a Base game and forged.
+          2. When a genuine Update/DLC-only Switch source is deferred with `keep_source=True`
+             (e.g. GUI drag-and-drop from outside `drop/`), `post_action_taken` preserves the
+             full `deferred [...] (waiting for Base game ...)` explanation instead of masking it
+             as bare `kept source (--keep-source)`.
+          3. `has_explicit_base_tag()` recognizes unbracketed `Base Game` while rejecting negations.
+        """
+        try:
+            from Crypto.Cipher import AES  # noqa: F401
+        except ImportError:
+            try:
+                from Cryptodome.Cipher import AES  # noqa: F401
+            except ImportError:
+                self.skipTest("Requires pycryptodome")
+
+        from src.switch_bundler import has_explicit_base_tag
+        from tests.test_phase2b_binary_first_and_xci import _build_encrypted_cnmt_nca, _build_xci
+
+        self.assertTrue(has_explicit_base_tag("Hello Kitty Island Adventure Deluxe Edition Switch XCI Base Game.rar"))
+        self.assertFalse(has_explicit_base_tag("Game Update (Requires Base Game).nsp"))
+        self.assertFalse(has_explicit_base_tag("Game [Update v1.2] Base Game.nsp"))
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            root = Path(tmp_root)
+            header_key = bytes.fromhex(
+                "0123456789ABCDEF0123456789ABCDEF"
+                "FEDCBA9876543210FEDCBA9876543210"
+            )
+            keys_file = root / "keys.txt"
+            keys_file.write_text(f"header_key = {header_key.hex()}\n", encoding="utf-8")
+
+            cfg = replace(
+                self._make_isolated_config(root),
+                binaries=replace(self.base_config.binaries, squirrel_keys=keys_file),
+            )
+            external_dir = root / "external_downloads"
+            external_dir.mkdir(parents=True, exist_ok=True)
+            nas_switch = cfg.paths.library_root / "switch"
+            nas_switch.mkdir(parents=True, exist_ok=True)
+
+            # 1. Deluxe `.xci` archive outside `drop/` (`keep_source=True`) with 10 tiny DLC NCAs
+            #    + large Base Program NCA, and even a `[DLC]` tag in the inner `.xci` filename
+            base_prog_nca = _build_encrypted_cnmt_nca(0x010027901C89C000, header_key) + (b"\x00" * 0x3C00)
+            dlc_ncas = [
+                (f"000000000000000000000000000000{i:02x}.nca", _build_encrypted_cnmt_nca(0x010027901C89D001 + (i % 3), header_key))
+                for i in range(10)
+            ]
+            deluxe_xci_bytes = _build_xci(
+                [*dlc_ncas, ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.nca", base_prog_nca)],
+                update_padding_bytes=300 * 1024,
+            )
+            deluxe_zip = external_dir / "Deluxe Adventure Switch XCI Base Game.zip"
+            with zipfile.ZipFile(deluxe_zip, "w") as zf:
+                zf.writestr("Deluxe Adventure [DLC].xci", deluxe_xci_bytes)
+
+            def _fake_passthrough(item, job_dir: Path, _config):
+                return ConversionArtifact(
+                    system_id="switch",
+                    output_files=(item.primary_file,),
+                    converted=False,
+                )
+
+            with patch("src.router.convert_identified_item", side_effect=_fake_passthrough):
+                out_deluxe = ingest_switch_bundle([deluxe_zip], cfg, dry_run=False, keep_source=True)
+
+            self.assertEqual(len(out_deluxe.routed_files), 1)
+            self.assertTrue((nas_switch / "Deluxe Adventure [DLC].xci").is_file())
+            self.assertEqual(out_deluxe.post_action_taken, "kept source (--keep-source)")
+            self.assertTrue(deluxe_zip.is_file())
+
+            # 2. Genuine addon-only `.xci` (ONLY DLC NCAs for an unowned family, NO Base NCA)
+            #    dropped with `keep_source=True`: must defer post-extraction AND preserve the
+            #    `deferred [...]` reason!
+            orphan_dlc_ncas = [
+                (f"110000000000000000000000000000{i:02x}.nca", _build_encrypted_cnmt_nca(0x0100999000001001 + (i % 3), header_key))
+                for i in range(6)
+            ]
+            addon_only_xci = _build_xci(orphan_dlc_ncas, update_padding_bytes=300 * 1024)
+            addon_zip = external_dir / "AddonOnlyPack.zip"
+            with zipfile.ZipFile(addon_zip, "w") as zf:
+                zf.writestr("AddonOnlyPack.xci", addon_only_xci)
+
+            out_defer = ingest_switch_bundle([addon_zip], cfg, dry_run=False, keep_source=True)
+            self.assertEqual(out_defer.routed_files, ())
+            self.assertIn("deferred [0100999000000000]", out_defer.post_action_taken)
+            self.assertIn("waiting for Base game", out_defer.post_action_taken)
+            self.assertIn("kept source (--keep-source)", out_defer.post_action_taken)
+            self.assertTrue(addon_zip.is_file())
+
+    def test_externally_merged_nas_switch_rom_detected_as_base_donor_for_new_update(self) -> None:
+        """
+        Verify externally-merged Switch ROMs (e.g. merged with Update + DLC outside Völundr)
+        placed in `library/switch/` are detected as Base donors (`has_base == True`) when a new
+        Update arrives, even with `[Base] [Update] [DLC]` / `[Merged]` filenames or addon-only `.tik`s.
+        """
+        try:
+            from Crypto.Cipher import AES  # noqa: F401
+        except ImportError:
+            try:
+                from Cryptodome.Cipher import AES  # noqa: F401
+            except ImportError:
+                self.skipTest("Requires pycryptodome")
+
+        import struct
+        from tests.test_phase2b_binary_first_and_xci import _build_encrypted_cnmt_nca
+
+        # Merged-container filename tags must NOT be misclassified as addon-only
+        self.assertFalse(has_explicit_addon_only_tag("Super Game [Base] [Update v1.2] [DLC].xci"))
+        self.assertFalse(has_explicit_addon_only_tag("Super Game [Merged] [Update v1.2].nsp"))
+        self.assertFalse(has_explicit_addon_only_tag("Super Game (Base+Update+DLC).xci"))
+        self.assertFalse(has_explicit_addon_only_tag("Super Game [AIO] [3 DLCs].nsp"))
+        self.assertFalse(has_explicit_addon_only_tag("Super Game (1G+1U+3D) [DLC].xci"))
+        self.assertTrue(has_explicit_addon_only_tag("Super Game [Update v1.2] (Requires Base Game).nsp"))
+
+        def _build_pfs0(entries: list[tuple[str, bytes]]) -> bytes:
+            str_table = bytearray()
+            str_offsets: list[int] = []
+            for name, _payload in entries:
+                str_offsets.append(len(str_table))
+                str_table.extend(name.encode("ascii") + b"\x00")
+            while len(str_table) % 16 != 0:
+                str_table.append(0)
+            entry_table = bytearray()
+            data_blob = bytearray()
+            for idx, (_name, payload) in enumerate(entries):
+                rel_off = len(data_blob)
+                entry = bytearray(24)
+                struct.pack_into("<Q", entry, 0, rel_off)
+                struct.pack_into("<Q", entry, 8, len(payload))
+                struct.pack_into("<I", entry, 16, str_offsets[idx])
+                entry_table.extend(entry)
+                data_blob.extend(payload)
+            hdr = struct.pack("<4sIII", b"PFS0", len(entries), len(str_table), 0)
+            return hdr + bytes(entry_table) + bytes(str_table) + bytes(data_blob)
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            root = Path(tmp_root)
+            header_key = bytes.fromhex(
+                "0123456789ABCDEF0123456789ABCDEF"
+                "FEDCBA9876543210FEDCBA9876543210"
+            )
+            keys_file = root / "keys.txt"
+            keys_file.write_text(f"header_key = {header_key.hex()}\n", encoding="utf-8")
+
+            cfg = replace(
+                self._make_isolated_config(root),
+                binaries=replace(self.base_config.binaries, squirrel_keys=keys_file),
+            )
+            drop = cfg.paths.watch_dir
+            nas_switch = cfg.paths.library_root / "switch"
+            nas_switch.mkdir(parents=True, exist_ok=True)
+
+            # Externally-merged NSP in `library/switch/` (SAK/NSCB style: addon `.tik`s + ticketless Base NCA,
+            # no Völundr `(1G+1U+1D)` suffix and no TitleID in filename!)
+            base_prog_nca = _build_encrypted_cnmt_nca(0x0100444011220000, header_key) + (b"\x00" * 0x2000)
+            ext_merged_nas = nas_switch / "Super Quest [Merged] [Update v65536] [DLC].nsp"
+            ext_merged_nas.write_bytes(
+                _build_pfs0(
+                    [
+                        ("01004440112208000000000000000000.tik", b"\x00" * 32),
+                        ("01004440112210010000000000000000.tik", b"\x00" * 32),
+                        ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.nca", base_prog_nca),
+                    ]
+                )
+            )
+
+            # Drop a newer Update `.nsp` (`v131072`) for the same family
+            new_upd = drop / "Super Quest [0100444011220800][v131072].nsp"
+            new_upd.write_bytes(_build_minimal_pfs0_with_tik("01004440112208000000000000000000"))
+
+            merged_calls = []
+
+            def _fake_merge(item, job_dir: Path, _config):
+                merged_calls.append(item)
+                out_xci = job_dir / "Super Quest [0100444011220000] [v131072] (1G+1U+1D).xci"
+                out_xci.write_bytes(b"MERGED_UPDATED_XCI" * 256)
+                return ConversionArtifact(
+                    system_id="switch",
+                    output_files=(out_xci,),
+                    converted=True,
+                    tool_used="squirrel",
+                )
+
+            with patch("src.router.convert_identified_item", side_effect=_fake_merge):
+                out = ingest_switch_bundle([new_upd], cfg, dry_run=False)
+
+            self.assertEqual(len(merged_calls), 1)
+            self.assertEqual(len(out.routed_files), 1)
+            self.assertTrue(
+                (nas_switch / "Super Quest [0100444011220000] [v131072] (1G+1U+1D).xci").is_file()
+            )
+            self.assertFalse(ext_merged_nas.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

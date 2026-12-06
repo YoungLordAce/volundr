@@ -82,6 +82,10 @@ class WebServerApiTests(unittest.TestCase):
                     r_home = client.get("/")
                     self.assertEqual(r_home.status_code, 200)
                     self.assertIn("Völundr", r_home.text)
+                    # Settings tab exposes a single unified Save & Apply button (no split Core/Advanced buttons)
+                    self.assertIn('id="btn-save-settings"', r_home.text)
+                    self.assertNotIn('id="btn-save-basic"', r_home.text)
+                    self.assertNotIn('id="btn-save-adv"', r_home.text)
 
                     r_logo = client.get("/static/logo.svg")
                     self.assertEqual(r_logo.status_code, 200)
@@ -188,12 +192,50 @@ class WebServerApiTests(unittest.TestCase):
                     self.assertEqual(adv.json()["general"]["stability_checks_required"], 4)
                     self.assertTrue(adv.json()["conversion"]["strip_pce_header"])
 
+                    # 4b. Unified POST /api/settings persists both basic & advanced fields in one request
+                    unified = client.post(
+                        "/api/settings",
+                        json={
+                            "watch_dir": str(watch),
+                            "library_root": str(lib),
+                            "post_process_action": "move",
+                            "general": {"stability_checks_required": 5},
+                            "conversion": {"strip_pce_header": False},
+                        },
+                    )
+                    self.assertEqual(unified.status_code, 200)
+                    self.assertEqual(unified.json()["general"]["stability_checks_required"], 5)
+                    self.assertFalse(unified.json()["conversion"]["strip_pce_header"])
+
+                    # 4c. Direct streaming upload (/api/upload/stream + /api/upload/forge) writes straight to watch_dir
+                    up_stream = client.post(
+                        "/api/upload/stream?filename=../../StreamedTest.gba&auto_forge=false",
+                        content=bytes(valid_gba),
+                        headers={"Content-Type": "application/octet-stream"},
+                    )
+                    self.assertEqual(up_stream.status_code, 200)
+                    self.assertEqual(up_stream.json()["filename"], "StreamedTest.gba")
+                    self.assertFalse(up_stream.json()["forging_started"])
+                    self.assertTrue((watch / "StreamedTest.gba").is_file())
+
+                    forge_batch = client.post(
+                        "/api/upload/forge",
+                        json={"filenames": ["StreamedTest.gba"]},
+                    )
+                    self.assertEqual(forge_batch.status_code, 200)
+                    self.assertTrue(forge_batch.json()["forging_started"])
+                    deadline2 = time.time() + 5.0
+                    forged_stream = lib / "gba" / "StreamedTest.gba"
+                    while time.time() < deadline2 and not forged_stream.is_file():
+                        time.sleep(0.05)
+                    self.assertTrue(forged_stream.is_file())
+
                     # 5. Library browser lists files & blocks traversal
                     b_ok = client.get("/api/library/browse?subpath=gba")
                     self.assertEqual(b_ok.status_code, 200)
                     self.assertEqual(
                         [e["name"] for e in b_ok.json()["entries"]],
-                        ["AutoTest.gba", "Demo.gba"],
+                        ["AutoTest.gba", "Demo.gba", "StreamedTest.gba"],
                     )
 
                     b_bad = client.get("/api/library/browse?subpath=../../etc")

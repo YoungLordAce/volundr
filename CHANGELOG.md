@@ -3,6 +3,19 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [Unreleased]
+
+### Fixed
+- **Externally-Merged Switch `.xci`/`.nsp` Base Detection, Deluxe `.xci` False Deferral & `--keep-source` Deferral Reason Masking (`src/switch_bundler.py`, `src/router.py`, `src/gui/app.py`):**
+  - Fixed `extract_title_ids_from_xci_stream()` missing the Base Game TitleID on retail Deluxe/Revised `.xci` cartridges, `.xcz` images, and externally-merged `.xci` files (e.g. cartridges with 8+ bundled DLC/Update `.nca` files or hybrid `.xci` files containing `.tik`/`.xml` entries only for add-ons): Step 4 NCA XTS decryption now continues whenever `.tik`/`.xml` entries lack a `BASE` TitleID, raises the `.cnmt.nca` scan cap to 512, includes `.ncz` headers, and scans non-CNMT NCAs **largest-first** (Program NCAs first) so the Base Game NCA is discovered immediately instead of truncating at the 8 smallest DLC NCAs.
+  - Added full seekable `PFS0` + key-assisted NCA XTS header scanning (`extract_title_ids_from_pfs0_stream()` / `extract_title_ids_from_pfs0()`, sharing `_scan_container_entries_for_tids()` with HFS0) so externally-merged `.nsp`/`.nsz` files in `library/switch/` (including ticketless/hybrid NSPs or `.cnmt.xml` entries beyond the first 128 KiB) are reliably detected as Base donors when updating.
+  - Updated `has_explicit_addon_only_tag()` to recognize merged multi-content filenames (`(1G+...)`, `[Base]`, `[Merged]`, `[AIO]`, `Base+Update`) so externally-merged Switch filenames containing `[Update]`/`[DLC]` tags are never misclassified as add-on-only; updated `ingest_switch_bundle()` to trust authoritative binary `PFS0`/`HFS0`/`NCA` TitleIDs ahead of filename add-on tags; updated `switch_package_sort_key()` to rank multi-TitleID packages by their highest-priority role (`BASE` < `UPDATE` < `DLC`); and extended `has_explicit_base_tag()` to recognize unbracketed `Base Game` labels (excluding negations like `Requires Base Game`).
+  - Fixed `_finalize_sources()` swallowing `deferred_notes` (and `skipped (no actionable ROMs found)`) whenever `keep_source=True` (such as Desktop GUI drag-and-drop from outside `drop/`) or `dry_run=True`, and aligned the Desktop GUI's `DEFERRED`/`SKIPPED` status tag detection with the Web UI so deferral reasons are always clearly reported.
+- **Docker Web UI Direct-Stream Uploads (Zero `docker.img` Spooling), `/staging` `TMPDIR` Redirection & Single Settings Save Button (`src/web/server.py`, `src/web/static/`, `docker/entrypoint.sh`, `docs/docker-nas.md`, `docker/docker-compose.example.yml`):**
+  - Added `POST /api/upload/stream` and `POST /api/upload/forge` and switched the Web UI drag-and-drop uploader to stream raw files directly into `/drop/~syncthing~upload_*.tmp` + atomic `os.replace()`, completely bypassing Starlette's `/tmp` multipart spool so large browser ROM uploads never consume Docker container image space (`docker.img`) or perform double-copy I/O.
+  - Updated `docker/entrypoint.sh` to automatically point `TMPDIR=/staging/.tmp` whenever `/staging` is bind-mounted on host storage (and log a clear reminder when `/staging` is unmounted), and documented `/staging` + `docker.img` behavior in `docs/docker-nas.md` and `docker/docker-compose.example.yml`.
+  - Replaced the two separate Web UI Settings save buttons (`Save Core Settings` and `Save Advanced Settings`) with a single unified sticky **`Save & Apply`** button (matching the Desktop GUI) backed by combined `POST /api/settings` persistence.
+
 ## [0.7.2] - 2026-12-04
 
 ### Fixed
