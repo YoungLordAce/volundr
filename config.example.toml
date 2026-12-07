@@ -27,7 +27,7 @@ stability_checks_required = 3
 # Minimum free local disk space (in GiB) required in `staging_dir` before extraction
 min_free_staging_gb = 5.0
 
-# Automatically register all built-in console defaults (49 systems) in addition to any
+# Automatically register all built-in console defaults (50 systems) in addition to any
 # custom `[systems.*]` overrides below. Set `enabled = false` on a specific `[systems.<id>]`
 # table to disable routing for an individual console, or set this to `false` to use ONLY
 # the `[systems.*]` entries explicitly declared below.
@@ -210,6 +210,14 @@ vita_addons_subdir = "_updates_dlc"
 #   - Optionally strip 512-byte copier headers from PC Engine / TurboGrafx-16 (`.pce`/`.sgx`) ROMs
 deinterleave_smd = true
 strip_pce_header = false
+
+# Xbox 360 ISO handling:
+#   - "iso": Keep extracted `.iso` intact for Xenia / Xenia Canary (default)
+#   - "xex": Unpack XDVDFS partition in pure Python to `<Game Name>/default.xex` + assets
+#            (for XenonRecomp / UnleashedRecomp Android & PC ports, RGH/Aurora, or Xenia)
+xbox360_format = "iso"
+xbox360_strip_system_update = true
+xbox360_filter_tu_by_media_id = true
 
 # ==============================================================================
 # System Routing & Archive Policies
@@ -411,6 +419,10 @@ archive_policy = "extract"
 
 [systems.xbox]
 folder = "xbox"
+archive_policy = "extract"
+
+[systems.xbox360]
+folder = "xbox360"
 archive_policy = "extract"
 
 [systems.ps3]

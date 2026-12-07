@@ -610,6 +610,9 @@
     "conversion.wiiu_to_wua": "adv-wiiu-wua",
     "conversion.vita_repack_zip": "adv-vita-zip",
     "conversion.vita_addons_subdir": "adv-vita-addons",
+    "conversion.xbox360_format": "adv-xbox360-fmt",
+    "conversion.xbox360_strip_system_update": "adv-xbox360-strip-update",
+    "conversion.xbox360_filter_tu_by_media_id": "adv-xbox360-filter-tu",
     "conversion.deinterleave_smd": "adv-deinterleave-smd",
     "conversion.strip_pce_header": "adv-strip-pce",
   };
@@ -640,6 +643,9 @@
     $("adv-wiiu-wua").checked = c.wiiu_to_wua;
     $("adv-vita-zip").checked = c.vita_repack_zip;
     $("adv-vita-addons").value = c.vita_addons_subdir;
+    $("adv-xbox360-fmt").value = c.xbox360_format || "iso";
+    $("adv-xbox360-strip-update").checked = c.xbox360_strip_system_update !== false;
+    $("adv-xbox360-filter-tu").checked = c.xbox360_filter_tu_by_media_id !== false;
     $("adv-deinterleave-smd").checked = c.deinterleave_smd;
     $("adv-strip-pce").checked = c.strip_pce_header;
 
@@ -704,6 +710,9 @@
             wiiu_to_wua: $("adv-wiiu-wua").checked,
             vita_repack_zip: $("adv-vita-zip").checked,
             vita_addons_subdir: $("adv-vita-addons").value.trim() || "_updates_dlc",
+            xbox360_format: $("adv-xbox360-fmt").value,
+            xbox360_strip_system_update: $("adv-xbox360-strip-update").checked,
+            xbox360_filter_tu_by_media_id: $("adv-xbox360-filter-tu").checked,
             deinterleave_smd: $("adv-deinterleave-smd").checked,
             strip_pce_header: $("adv-strip-pce").checked,
           },

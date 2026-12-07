@@ -303,6 +303,8 @@ WATCH_PLATFORM_BUCKET_SYSTEM_MAP: dict[str, str] = {
     "sega32x": "sega32x",
     "3do": "3do",
     "xbox": "xbox",
+    "xbox360": "xbox360",
+    "x360": "xbox360",
     "atari2600": "atari2600",
     "atari5200": "atari5200",
     "atari7800": "atari7800",
@@ -382,6 +384,7 @@ DEFAULT_BUILTIN_SYSTEMS: dict[str, tuple[str, str]] = {
     "3do": ("3do", "extract"),
     "cdi": ("cdi", "extract"),
     "xbox": ("xbox", "extract"),
+    "xbox360": ("xbox360", "extract"),
 }
 
 

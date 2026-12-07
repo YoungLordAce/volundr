@@ -47,6 +47,8 @@ from src.switch_bundler import (
     extract_title_ids_from_pfs0_bytes,
     switch_package_sort_key,
 )
+from src.stfs import STFS_MAGICS, inspect_stfs
+from src.xdvdfs import XEX2_MAGIC, inspect_xdvdfs_stream
 
 # Unambiguous single-system file extensions (Tier-4 fallback when Tier-1 magic is absent)
 UNAMBIGUOUS_EXTENSION_MAP: dict[str, str] = {
@@ -1132,7 +1134,17 @@ def _inspect_iso9660(
             OpticalMetadata(),
         )
 
-    # 2c. PSP Check via PVD System Identifier or Root Directory
+    # 2c. Xbox 360 XGD2/XGD3 DVD-Video partition PVD (`XGD2DVD_NTSC`, `XGD2DVD_PAL`, etc.)
+    if vol_ident.upper().startswith("XGD2DVD"):
+        return (
+            "xbox360",
+            DetectionMethod.ISO9660_INSPECTION,
+            f"Xbox 360 XGD2/XGD3 DVD-Video partition (ISO9660 PVD Vol='{vol_ident}')",
+            "dvd",
+            OpticalMetadata(),
+        )
+
+    # 2d. PSP Check via PVD System Identifier or Root Directory
     if "PSP GAME" in sys_ident:
         meta = _extract_psp_iso_metadata(reader, root_entries)
         return (
@@ -1588,22 +1600,51 @@ def _sniff_disc_image_with_meta(
                     ps3_meta,
                 )
 
-            # 4d. Original Xbox XDVDFS (`MICROSOFT*XBOX*MEDIA` at `0x10000` or Redump `0x18310000`)
+            # 4d. Xbox & Xbox 360 XDVDFS (`MICROSOFT*XBOX*MEDIA` at XISO `0x10000`, XGD3 `0x02090000`,
+            #     XGD2 `0x0FDA0000`, or Original Xbox Redump `0x18310000`)
             if base_byte_offset == 0:
-                for xbox_off, xbox_kind in (
-                    (0x10000, "XISO XDVDFS at `0x10000`"),
-                    (0x18310000, "Redump XDVDFS at `0x18310000`"),
-                ):
-                    if actual_size >= xbox_off + 20:
-                        fh.seek(xbox_off)
-                        if fh.read(20) == b"MICROSOFT*XBOX*MEDIA":
-                            return (
-                                "xbox",
-                                DetectionMethod.BINARY_MAGIC,
-                                f"Original Xbox `{xbox_kind}` (`MICROSOFT*XBOX*MEDIA`)",
-                                "dvd",
-                                OpticalMetadata(),
-                            )
+                xdvdfs = inspect_xdvdfs_stream(fh, actual_size)
+                if xdvdfs is not None:
+                    if xdvdfs.layout_kind == "xgd2":
+                        return (
+                            "xbox360",
+                            DetectionMethod.BINARY_MAGIC,
+                            "Xbox 360 `XGD2 XDVDFS at 0x0FDA0000` (`MICROSOFT*XBOX*MEDIA`)",
+                            "dvd",
+                            OpticalMetadata(),
+                        )
+                    if xdvdfs.layout_kind == "xgd3":
+                        return (
+                            "xbox360",
+                            DetectionMethod.BINARY_MAGIC,
+                            "Xbox 360 `XGD3 XDVDFS at 0x02090000` (`MICROSOFT*XBOX*MEDIA`)",
+                            "dvd",
+                            OpticalMetadata(),
+                        )
+                    if xdvdfs.layout_kind == "redump_xbox":
+                        return (
+                            "xbox",
+                            DetectionMethod.BINARY_MAGIC,
+                            "Original Xbox `Redump XDVDFS at 0x18310000` (`MICROSOFT*XBOX*MEDIA`)",
+                            "dvd",
+                            OpticalMetadata(),
+                        )
+                    # Stripped XISO at `0x10000`: disambiguate Xbox 360 (`default.xex`) vs Original Xbox (`default.xbe`)
+                    if xdvdfs.has_default_xex or xdvdfs.default_xex_valid:
+                        return (
+                            "xbox360",
+                            DetectionMethod.BINARY_MAGIC,
+                            "Xbox 360 `XISO XDVDFS at 0x10000` (`MICROSOFT*XBOX*MEDIA` + `default.xex`)",
+                            "dvd",
+                            OpticalMetadata(),
+                        )
+                    return (
+                        "xbox",
+                        DetectionMethod.BINARY_MAGIC,
+                        "Original Xbox `XISO XDVDFS at 0x10000` (`MICROSOFT*XBOX*MEDIA`)",
+                        "dvd",
+                        OpticalMetadata(),
+                    )
 
             # 4e. Philips CD-i CD-RTOS Volume Descriptor (`\x01CD-I ` at Sector 16)
             for cdi_sec_sz, cdi_data_off in (
@@ -2142,6 +2183,33 @@ def identify_single_file(
                 companion_files=rap_companions,
                 internal_title=p3_title,
                 product_serial=p3_tid,
+            )
+
+    # 3c. Tier 1 — Xbox 360 STFS container (`LIVE` / `PIRS` / `CON `: Title Updates, DLC, XBLA, GOD)
+    if _lead4 in STFS_MAGICS:
+        stfs_info = inspect_stfs(file_path)
+        if stfs_info is not None:
+            cat_label = {
+                "title_update": "Title Update",
+                "dlc": "DLC",
+                "xbla": "XBLA",
+                "god": "GOD",
+            }.get(stfs_info.category, "STFS Package")
+            title_note = f" `{stfs_info.display_name}`" if stfs_info.display_name else ""
+            mid_note = f" MediaID={stfs_info.media_id}" if stfs_info.media_id != "00000000" else ""
+            return IdentificationResult(
+                system_id="xbox360",
+                method=DetectionMethod.BINARY_MAGIC,
+                confidence="high",
+                reason=(
+                    f"Xbox 360 STFS `{stfs_info.magic}` {cat_label}{title_note} "
+                    f"[TitleID={stfs_info.title_id}{mid_note}]"
+                ),
+                primary_file=file_path,
+                xbox360_stfs_category=stfs_info.category,
+                xbox360_media_id=stfs_info.media_id if stfs_info.media_id != "00000000" else None,
+                internal_title=stfs_info.display_name or stfs_info.title_name,
+                product_serial=stfs_info.title_id,
             )
         if ext == ".pkg":
             return IdentificationResult(
@@ -2931,6 +2999,61 @@ def _detect_ps3_jb_trees(
     return results
 
 
+def _has_xex2_magic(path: Path) -> bool:
+    """Return True if `path` starts with the 4-byte Xbox 360 `XEX2` executable header."""
+    try:
+        with path.open("rb") as fh:
+            return fh.read(4) == XEX2_MAGIC
+    except OSError:
+        return False
+
+
+def _detect_xbox360_xex_trees(
+    root_resolved: Path,
+    all_files: list[Path],
+    claimed: set[Path],
+) -> list[IdentificationResult]:
+    """Pass 0e: Detect unpacked Xbox 360 XEX folder trees (`default.xex` with `XEX2` magic)."""
+    results: list[IdentificationResult] = []
+    xex_files = [
+        f for f in all_files
+        if f not in claimed
+        and f.name.lower() == "default.xex"
+        and _has_xex2_magic(f)
+    ]
+    if not xex_files:
+        return results
+
+    xex_files.sort(key=lambda p: (len(p.parts), str(p).lower()))
+    for xex_path in xex_files:
+        if xex_path in claimed:
+            continue
+        game_root = xex_path.parent
+        tree_files: list[Path] = []
+        for f in all_files:
+            if f in claimed:
+                continue
+            if f.is_relative_to(game_root):
+                claimed.add(f)
+                if is_ignored_metadata_file(f) or (
+                    f.parent == game_root and is_ignored_sidecar_file(f)
+                ):
+                    continue
+                tree_files.append(f)
+
+        results.append(
+            IdentificationResult(
+                system_id="xbox360",
+                method=DetectionMethod.BINARY_MAGIC,
+                confidence="high",
+                reason=f"Xbox 360 XEX folder (`default.xex` `XEX2`, {len(tree_files)} files)",
+                primary_file=xex_path,
+                companion_files=tuple(f for f in tree_files if f != xex_path),
+            )
+        )
+    return results
+
+
 def _detect_wiiu_loadiine_trees(
     root_resolved: Path,
     candidate_dirs: list[Path],
@@ -3195,6 +3318,8 @@ def find_structured_game_roots(root_dir: Path) -> set[Path]:
         elif name_low == "param.sfo" and parent_low == "ps3_game":
             ps3_dir = p.parent.resolve()
             game_roots.add(ps3_dir.parent.resolve() if ps3_dir != root_resolved else ps3_dir)
+        elif name_low == "default.xex" and _has_xex2_magic(p):
+            game_roots.add(p.parent.resolve())
         elif p.suffix.lower() == ".rpx" and parent_low == "code":
             game_roots.add(p.parent.parent.resolve())
         elif name_low == "title.tmd":
@@ -3258,6 +3383,7 @@ def identify_directory(
     results.extend(_detect_wiiu_encrypted_nus_trees(root_resolved, candidate_dirs, all_files, claimed))
     results.extend(_detect_psvita_trees(root_resolved, all_files, claimed, project_root=project_root))
     results.extend(_detect_ps3_jb_trees(root_resolved, all_files, claimed))
+    results.extend(_detect_xbox360_xex_trees(root_resolved, all_files, claimed))
     results.extend(_detect_switch_family_bundles(all_files, claimed))
     results.extend(_detect_disc_descriptors(all_files, claimed, sizes, platform_hint=platform_hint))
     results.extend(

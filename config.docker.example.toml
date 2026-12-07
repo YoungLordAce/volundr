@@ -104,6 +104,9 @@ vita_repack_zip = true
 vita_addons_subdir = "_updates_dlc"
 deinterleave_smd = true
 strip_pce_header = false
+xbox360_format = "iso"
+xbox360_strip_system_update = true
+xbox360_filter_tu_by_media_id = true
 
 [systems.cps1]
 folder = "cps1"
@@ -295,6 +298,10 @@ archive_policy = "extract"
 
 [systems.xbox]
 folder = "xbox"
+archive_policy = "extract"
+
+[systems.xbox360]
+folder = "xbox360"
 archive_policy = "extract"
 
 [systems.ps3]

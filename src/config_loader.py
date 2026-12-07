@@ -447,6 +447,9 @@ ENV_OVERRIDE_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("conversion", "vita_addons_subdir", "VOLUNDR_VITA_ADDONS_SUBDIR", "str"),
     ("conversion", "deinterleave_smd", "VOLUNDR_DEINTERLEAVE_SMD", "bool"),
     ("conversion", "strip_pce_header", "VOLUNDR_STRIP_PCE_HEADER", "bool"),
+    ("conversion", "xbox360_format", "VOLUNDR_XBOX360_FORMAT", "str"),
+    ("conversion", "xbox360_strip_system_update", "VOLUNDR_XBOX360_STRIP_SYSTEM_UPDATE", "bool"),
+    ("conversion", "xbox360_filter_tu_by_media_id", "VOLUNDR_XBOX360_FILTER_TU_BY_MEDIA_ID", "bool"),
 )
 
 
@@ -690,6 +693,10 @@ def load_config(
     if not (0 <= pbp_level <= 9):
         raise ConfigError("`conversion.psx_pbp_compression_level` must be between 0 and 9.")
 
+    xbox360_fmt = str(conv_raw.get("xbox360_format", "iso")).strip().lower()
+    if xbox360_fmt not in ("iso", "xex"):
+        raise ConfigError("`conversion.xbox360_format` must be 'iso' or 'xex'.")
+
     conversion = ConversionSettings(
         psp_to_chd=bool(conv_raw.get("psp_to_chd", True)),
         psp_hunk_size=int(conv_raw.get("psp_hunk_size", 2048)),
@@ -710,6 +717,9 @@ def load_config(
         vita_addons_subdir=str(conv_raw.get("vita_addons_subdir", "_updates_dlc")).strip("/\\"),
         deinterleave_smd=bool(conv_raw.get("deinterleave_smd", True)),
         strip_pce_header=bool(conv_raw.get("strip_pce_header", False)),
+        xbox360_format=xbox360_fmt,
+        xbox360_strip_system_update=bool(conv_raw.get("xbox360_strip_system_update", True)),
+        xbox360_filter_tu_by_media_id=bool(conv_raw.get("xbox360_filter_tu_by_media_id", True)),
     )
 
     # 5. [systems] — seed built-in defaults first when `auto_register_builtin_systems = true`,

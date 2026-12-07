@@ -45,6 +45,8 @@ from src.models import (
     IdentificationResult,
     PipelineConfig,
 )
+from src.stfs import StfsError, extract_stfs
+from src.xdvdfs import XdvdfsError, extract_xdvdfs
 from src.runner import run_psxpackager, run_streaming
 
 _CUE_FILE_LINE_RE = re.compile(r"""^(\s*FILE\s+)(?:"([^"]+)"|'([^']+)'|(\S+))(\s+\S+.*)$""", re.IGNORECASE)
@@ -2940,6 +2942,251 @@ class Ps3Strategy(ConversionStrategy):
         )
 
 
+def _stage_clean_xex_tree(
+    xex_path: Path,
+    companion_files: tuple[Path, ...],
+    dest_root: Path,
+    *,
+    strip_system_update: bool = True,
+) -> int:
+    """Stage an unpacked Xbox 360 XEX folder tree (`default.xex` + game assets) into `dest_root`."""
+    game_root = xex_path.resolve().parent
+    all_files = (xex_path.resolve(), *(c.resolve() for c in companion_files))
+
+    if dest_root.exists():
+        shutil.rmtree(dest_root, ignore_errors=True)
+    dest_root.mkdir(parents=True, exist_ok=True)
+
+    staged = 0
+    for f in all_files:
+        if not f.is_file():
+            continue
+        try:
+            rel = f.relative_to(game_root)
+        except ValueError:
+            continue
+        if strip_system_update and rel.parts and rel.parts[0].lower() == "$systemupdate":
+            continue
+        _link_or_copy_file(f, dest_root / rel)
+        staged += 1
+    return staged
+
+
+class Xbox360Strategy(ConversionStrategy):
+    """Strategy for Xbox 360 (`xbox360`: `.iso` kept as-is or extracted to XEX folder, or existing `default.xex` folder)."""
+
+    def matches(self, item: IdentificationResult, config: PipelineConfig) -> bool:
+        return item.system_id == "xbox360" and "xbox360" in config.systems
+
+    @staticmethod
+    def _is_xex_folder(item: IdentificationResult) -> bool:
+        return item.primary_file.name.lower() == "default.xex"
+
+    @staticmethod
+    def _stfs_folder_name(item: IdentificationResult) -> str:
+        raw_base = item.internal_title or item.primary_file.stem or "Xbox360_TitleUpdate"
+        base = sanitize_rom_stem(raw_base) or "Xbox360_TitleUpdate"
+        if item.xbox360_media_id and item.xbox360_media_id.lower() not in base.lower():
+            return f"{base} [{item.xbox360_media_id}]"
+        return base
+
+    @staticmethod
+    def _folder_name(item: IdentificationResult) -> str:
+        name = ""
+        if item.canonical_stem:
+            name = item.canonical_stem
+        elif item.internal_title:
+            name = item.internal_title
+        elif item.primary_file.name.lower() == "default.xex":
+            parent = item.primary_file.parent.name
+            cleaned = sanitize_rom_stem(parent) if parent else ""
+            if cleaned and not re.match(r"^(?:job_|_inspect_|src_)", cleaned, re.IGNORECASE):
+                name = cleaned
+        else:
+            name = sanitize_rom_stem(item.primary_file.stem) or item.primary_file.stem
+
+        # Strip leftover `.iso` suffix from double-extension archives like `Game.iso.rar`
+        if name.lower().endswith(".iso"):
+            name = name[:-4].rstrip(" .-_")
+        return name or "Xbox360_Game"
+
+    def plan(
+        self,
+        item: IdentificationResult,
+        job_dir: Path,
+        config: PipelineConfig,
+        from_archive: bool = False,
+        archive_ext: str = "",
+        psx_multidisc_peers: int = 1,
+    ) -> ConversionPlan:
+        primary = item.primary_file
+        ext = primary.suffix.lower()
+        dest_dir = config.system_dest_dir("xbox360")
+        prefix = _archive_prefix(item, config, from_archive)
+
+        if self._is_xex_folder(item):
+            folder_name = self._folder_name(item)
+            out_dir = job_dir / folder_name
+            return ConversionPlan(
+                artifact=ConversionArtifact(
+                    system_id="xbox360",
+                    output_files=(out_dir,),
+                    converted=True,
+                    is_directory=True,
+                    summary=f"Xbox 360 XEX folder `{folder_name}/` ready",
+                ),
+                action_description=f"{prefix}Route clean Xbox 360 XEX folder ({folder_name}/) -> {dest_dir}",
+            )
+
+        if item.xbox360_stfs_category is not None:
+            is_addon = item.xbox360_stfs_category in ("title_update", "dlc")
+            target_dir = (dest_dir / "_updates_dlc") if is_addon else dest_dir
+            if item.xbox360_stfs_category == "title_update" and config.conversion.xbox360_format == "xex":
+                folder_name = self._stfs_folder_name(item)
+                out_dir = job_dir / folder_name
+                return ConversionPlan(
+                    artifact=ConversionArtifact(
+                        system_id="xbox360",
+                        output_files=(out_dir,),
+                        converted=True,
+                        tool_used="stfs (pure-Python)",
+                        is_xbox360_addon=True,
+                        is_directory=True,
+                        summary=f"Extract Xbox 360 Title Update -> `{folder_name}/`",
+                    ),
+                    action_description=f"{prefix}Extract STFS Title Update -> {folder_name}/ -> {target_dir}",
+                )
+            return ConversionPlan(
+                artifact=ConversionArtifact(
+                    system_id="xbox360",
+                    output_files=(primary,),
+                    converted=False,
+                    is_xbox360_addon=is_addon,
+                    summary=f"Xbox 360 STFS {item.xbox360_stfs_category} ready ({primary.name})",
+                ),
+                action_description=f"{prefix}Route STFS ({primary.name}) -> {target_dir}",
+            )
+
+        if ext == ".iso" and config.conversion.xbox360_format == "xex":
+            folder_name = self._folder_name(item)
+            out_dir = job_dir / folder_name
+            return ConversionPlan(
+                artifact=ConversionArtifact(
+                    system_id="xbox360",
+                    output_files=(out_dir,),
+                    converted=True,
+                    tool_used="xdvdfs (pure-Python)",
+                    is_directory=True,
+                    summary=f"Extract Xbox 360 ISO -> XEX folder `{folder_name}/`",
+                ),
+                action_description=f"{prefix}Extract XDVDFS -> XEX folder ({folder_name}/) -> {dest_dir}",
+            )
+
+        return ConversionPlan(
+            artifact=ConversionArtifact(
+                system_id="xbox360",
+                output_files=(primary,),
+                converted=False,
+                summary=f"Xbox 360 {ext} ready ({primary.name})",
+            ),
+            action_description=f"{prefix}Route {ext} as-is -> {dest_dir}",
+        )
+
+    def execute(
+        self,
+        item: IdentificationResult,
+        job_dir: Path,
+        config: PipelineConfig,
+    ) -> ConversionArtifact:
+        primary = item.primary_file
+        ext = primary.suffix.lower()
+
+        if self._is_xex_folder(item):
+            folder_name = self._folder_name(item)
+            job_dir.mkdir(parents=True, exist_ok=True)
+            out_dir = job_dir / folder_name
+            staged = _stage_clean_xex_tree(
+                primary,
+                item.companion_files,
+                out_dir,
+                strip_system_update=config.conversion.xbox360_strip_system_update,
+            )
+            if staged <= 0:
+                raise ConversionError(f"Failed staging Xbox 360 XEX folder from `{primary}`.")
+            return ConversionArtifact(
+                system_id="xbox360",
+                output_files=(out_dir,),
+                converted=True,
+                is_directory=True,
+                summary=f"Prepared clean Xbox 360 XEX folder `{folder_name}/` ({staged} files)",
+            )
+
+        if item.xbox360_stfs_category is not None:
+            is_addon = item.xbox360_stfs_category in ("title_update", "dlc")
+            if item.xbox360_stfs_category == "title_update" and config.conversion.xbox360_format == "xex":
+                folder_name = self._stfs_folder_name(item)
+                job_dir.mkdir(parents=True, exist_ok=True)
+                out_dir = job_dir / folder_name
+                try:
+                    res = extract_stfs(primary, out_dir)
+                except StfsError as exc:
+                    shutil.rmtree(out_dir, ignore_errors=True)
+                    raise ConversionError(f"Failed extracting Xbox 360 STFS `{primary.name}`: {exc}") from exc
+                if res.files_extracted <= 0:
+                    shutil.rmtree(out_dir, ignore_errors=True)
+                    raise ConversionError(f"STFS extraction of `{primary.name}` produced 0 files.")
+                return ConversionArtifact(
+                    system_id="xbox360",
+                    output_files=(out_dir,),
+                    converted=True,
+                    tool_used="stfs (pure-Python)",
+                    is_xbox360_addon=True,
+                    is_directory=True,
+                    summary=(
+                        f"Extracted Xbox 360 Title Update -> `{folder_name}/` "
+                        f"({res.files_extracted} files, {res.bytes_extracted / (1024**2):.1f} MiB)"
+                    ),
+                )
+            return ConversionArtifact(
+                system_id="xbox360",
+                output_files=(primary,),
+                converted=False,
+                is_xbox360_addon=is_addon,
+                summary=f"Xbox 360 STFS {item.xbox360_stfs_category} ready ({primary.name})",
+            )
+
+        if ext == ".iso" and config.conversion.xbox360_format == "xex":
+            folder_name = self._folder_name(item)
+            job_dir.mkdir(parents=True, exist_ok=True)
+            out_dir = job_dir / folder_name
+            try:
+                res = extract_xdvdfs(
+                    primary,
+                    out_dir,
+                    strip_system_update=config.conversion.xbox360_strip_system_update,
+                )
+            except XdvdfsError as exc:
+                shutil.rmtree(out_dir, ignore_errors=True)
+                raise ConversionError(f"Failed extracting Xbox 360 ISO `{primary.name}` to XEX: {exc}") from exc
+            if res.files_extracted <= 0:
+                shutil.rmtree(out_dir, ignore_errors=True)
+                raise ConversionError(f"XDVDFS extraction of `{primary.name}` produced 0 files.")
+            upd_note = ", stripped $SystemUpdate" if res.skipped_system_update else ""
+            return ConversionArtifact(
+                system_id="xbox360",
+                output_files=(out_dir,),
+                converted=True,
+                tool_used="xdvdfs (pure-Python)",
+                is_directory=True,
+                summary=(
+                    f"Extracted Xbox 360 {res.layout_kind.upper()} -> XEX folder `{folder_name}/` "
+                    f"({res.files_extracted} files, {res.bytes_extracted / (1024**2):.1f} MiB{upd_note})"
+                ),
+            )
+
+        return self.plan(item, job_dir, config).artifact
+
+
 class CartridgeDefaultStrategy(ConversionStrategy):
     """Fallback strategy for cartridge and other systems (`gba`, `nds`, `n64`, `snes`, `nes`, etc.)."""
 
@@ -2998,6 +3245,7 @@ CONVERSION_STRATEGIES: tuple[ConversionStrategy, ...] = (
     WiiUStrategy(),
     PsVitaStrategy(),
     Ps3Strategy(),
+    Xbox360Strategy(),
     GenesisSmdStrategy(),
     PcEngineHeaderStrategy(),
     CartridgeDefaultStrategy(),

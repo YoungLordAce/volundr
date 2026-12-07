@@ -102,6 +102,8 @@ class IdentificationResult:
     vita_clean_title: str | None = None
     vita_content_id: str | None = None
     vita_zrif: str | None = None
+    xbox360_stfs_category: str | None = None  # "title_update", "dlc", "xbla", "god", "other"
+    xbox360_media_id: str | None = None
     internal_title: str | None = None
     product_serial: str | None = None
     binary_disc_number: int | None = None
@@ -124,6 +126,7 @@ class ConversionArtifact:
     tool_used: str | None = None
     is_installable_cia: bool = False
     is_vita_addon: bool = False
+    is_xbox360_addon: bool = False
     is_directory: bool = False
     summary: str = ""
     canonical_stem: str | None = None
@@ -139,6 +142,7 @@ class RoutingOutcome:
     routed_files: tuple[Path, ...] = ()
     m3u_playlists: tuple[Path, ...] = ()
     quarantined_files: tuple[Path, ...] = ()
+    quarantine_reasons: tuple[str, ...] = ()
     post_action_taken: str = ""
     dry_run: bool = False
     additional_sources: tuple[Path, ...] = ()
@@ -199,6 +203,9 @@ class ConversionSettings:
     vita_addons_subdir: str = "_updates_dlc"
     deinterleave_smd: bool = True
     strip_pce_header: bool = False
+    xbox360_format: str = "iso"
+    xbox360_strip_system_update: bool = True
+    xbox360_filter_tu_by_media_id: bool = True
 
 
 @dataclass(frozen=True, slots=True)

@@ -63,7 +63,10 @@ def summarize_outcome(outcome: RoutingOutcome) -> dict[str, Any]:
         detail = outcome.user_notices[0] if outcome.user_notices else (outcome.post_action_taken or "Action required")
     elif outcome.quarantined_files:
         status = "QUARANTINED"
-        detail = ", ".join(p.name for p in outcome.quarantined_files[:2])
+        if outcome.quarantine_reasons:
+            detail = "; ".join(outcome.quarantine_reasons[:2])
+        else:
+            detail = ", ".join(p.name for p in outcome.quarantined_files[:2])
     elif outcome.item_errors:
         status = "ERROR"
         detail = outcome.item_errors[0]

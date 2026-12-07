@@ -156,7 +156,26 @@ class AdvancedSettingsDialog(QDialog):
         vita_form.addRow("PS Vita updates/DLC subfolder:", self._edit_vita_addons)
         layout.addWidget(vita_group)
 
-        # 5. Classic Cartridges ([conversion])
+        # 5. Xbox 360 ([conversion])
+        x360_group = QGroupBox("Xbox 360 (Xenia / Recomp / RGH)")
+        x360_form = QFormLayout(x360_group)
+        x360_form.setSpacing(8)
+
+        self._combo_xbox360_fmt = QComboBox()
+        self._combo_xbox360_fmt.addItem("ISO — Keep extracted .iso (Xenia)", "iso")
+        self._combo_xbox360_fmt.addItem("XEX — Unpack to default.xex folder (Recomp / RGH / Xenia)", "xex")
+        x360_form.addRow("Xbox 360 ISO output format:", self._combo_xbox360_fmt)
+
+        self._chk_x360_strip_update = QCheckBox("Skip $SystemUpdate folder when extracting Xbox 360 XEX folders")
+        x360_form.addRow(self._chk_x360_strip_update)
+
+        self._chk_x360_filter_tu = QCheckBox(
+            "Skip Xbox 360 Title Updates that don't match your library disc's Media ID"
+        )
+        x360_form.addRow(self._chk_x360_filter_tu)
+        layout.addWidget(x360_group)
+
+        # 6. Classic Cartridges ([conversion])
         cart_group = QGroupBox("Classic Cartridge Normalization ([conversion])")
         cart_form = QFormLayout(cart_group)
         cart_form.setSpacing(8)
@@ -215,6 +234,12 @@ class AdvancedSettingsDialog(QDialog):
         self._chk_vita_zip.setChecked(c.vita_repack_zip)
         self._edit_vita_addons.setText(c.vita_addons_subdir)
 
+        x360_idx = self._combo_xbox360_fmt.findData(c.xbox360_format)
+        if x360_idx >= 0:
+            self._combo_xbox360_fmt.setCurrentIndex(x360_idx)
+        self._chk_x360_strip_update.setChecked(c.xbox360_strip_system_update)
+        self._chk_x360_filter_tu.setChecked(c.xbox360_filter_tu_by_media_id)
+
         self._chk_deinterleave_smd.setChecked(c.deinterleave_smd)
         self._chk_strip_pce.setChecked(c.strip_pce_header)
 
@@ -241,6 +266,9 @@ class AdvancedSettingsDialog(QDialog):
             "wiiu_to_wua": self._chk_wiiu_wua.isChecked(),
             "vita_repack_zip": self._chk_vita_zip.isChecked(),
             "vita_addons_subdir": self._edit_vita_addons.text().strip() or "_updates_dlc",
+            "xbox360_format": str(self._combo_xbox360_fmt.currentData() or "iso"),
+            "xbox360_strip_system_update": self._chk_x360_strip_update.isChecked(),
+            "xbox360_filter_tu_by_media_id": self._chk_x360_filter_tu.isChecked(),
             "deinterleave_smd": self._chk_deinterleave_smd.isChecked(),
             "strip_pce_header": self._chk_strip_pce.isChecked(),
         }

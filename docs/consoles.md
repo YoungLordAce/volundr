@@ -2,7 +2,7 @@
 
 Völundr uses a strict **4-tier binary-first identification pipeline** — verifying binary magic bytes, cartridge checksum headers, ISO9660/Opera/CD-RTOS/XDVDFS disc structures, and zero-extraction FBNeo chip CRC32 hashes before falling back to directory context or file extensions.
 
-All **49 built-in console definitions** are auto-registered by default (`auto_register_builtin_systems = true` in `[general]`), so existing `config.toml` files support every console automatically while honoring custom folder names, `archive_policy` overrides, and per-system `enabled = false` exclusions.
+All **50 built-in console definitions** are auto-registered by default (`auto_register_builtin_systems = true` in `[general]`), so existing `config.toml` files support every console automatically while honoring custom folder names, `archive_policy` overrides, and per-system `enabled = false` exclusions.
 
 ---
 
@@ -24,9 +24,10 @@ All **49 built-in console definitions** are auto-registered by default (`auto_re
 - **PSP UMDs (`psp`):** Converted via `chdman createdvd -hs 2048` (PPSSPP optimal 2 KiB hunk size), supporting `.iso`, `.cso`, and `.zso`.
 - **Multi-disc playlists:** Non-PS1 multi-disc sets (`gc`, `dreamcast`, `saturn`, `ps2`, `neogeocd`, `3do`, `cdi`, etc.) store raw `(Disc 1..N)` files inside `<system>/_discs/` with a single `<Title>.m3u` playlist in `<system>/` using POSIX `/` relative paths.
 
-## PlayStation 3 (`ps3`) & Original Xbox (`xbox`)
+## PlayStation 3 (`ps3`), Original Xbox (`xbox`) & Xbox 360 (`xbox360`)
 - **PlayStation 3 (`ps3`):** Identifies PS3 `.iso` discs (`PlayStation3` / `PS3_DISC.SFB` / `PS3_GAME/PARAM.SFO`), unpacked Jailbreak folders (`PS3_GAME/PARAM.SFO`), and PS3 `.pkg` packages (`\x7fPKG` `pkg_type == 1`, claiming sibling `.rap` licenses), routing clean `.iso`, JB folders, or `.pkg` files into `ps3/`.
-- **Original Xbox (`xbox`):** Identifies XISO (`0x10000`) and Redump (`0x18310000`) XDVDFS images (`MICROSOFT*XBOX*MEDIA`) and routes extracted `.iso` files cleanly into `xbox/`.
+- **Original Xbox (`xbox`):** Identifies XISO (`0x10000` without `default.xex`) and Redump (`0x18310000`) XDVDFS images (`MICROSOFT*XBOX*MEDIA`) and routes extracted `.iso` files cleanly into `xbox/`.
+- **Xbox 360 (`xbox360`):** Identifies XGD2 (`0x0FDA0000` / `XGD2DVD_*` PVD), XGD3 (`0x02090000`), Xbox 360 XISO (`0x10000` with `default.xex`), unpacked `default.xex` (`XEX2`) game folders, and STFS (`LIVE`/`PIRS`/`CON `) Title Updates, DLC, XBLA, and GOD packages. Configurable via `[conversion].xbox360_format = "iso"` (keep `.iso` and raw STFS packages in `xbox360/_updates_dlc/` for Xenia) or `"xex"` (pure-Python XDVDFS/STFS extraction to `<Game Name>/default.xex` and `xbox360/_updates_dlc/<Title> [MediaID]/default.xexp` for UnleashedRecomp / XenonRecomp Android & PC ports, RGH/Aurora, or Xenia), with optional `$SystemUpdate` stripping (`xbox360_strip_system_update = true`) and automatic Media ID filtering (`xbox360_filter_tu_by_media_id = true`) that skips Title Updates for non-matching disc pressings whenever the base game is present in `library_root/xbox360/`.
 
 ## GameCube & Wii (`gc`, `wii`)
 - Converts `.iso`, `.gcm`, `.wbfs` (including FAT32-split `.wbf1`..`.wbf9`), `.ciso`, and `.gcz` images to `.rvz` via `DolphinTool convert -f rvz -b 131072 -c zstd -l 5`.

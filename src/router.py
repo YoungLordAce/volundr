@@ -90,6 +90,7 @@ from src.switch_bundler import (
     probe_switch_source,
     switch_package_sort_key,
 )
+from src.xdvdfs import inspect_xdvdfs_xex_info, inspect_xex_file
 
 
 class RoutingError(RuntimeError):
@@ -535,11 +536,12 @@ def route_converted_artifact(
     for out_idx, out_file in enumerate(artifact.output_files):
         if out_file.is_dir() or (artifact.is_directory and out_file.suffix.lower() != ".dpt"):
             clean_dir_name = sanitize_rom_stem(out_file.name)
-            dir_target = (
-                system_dir / config.conversion.vita_addons_subdir
-                if artifact.system_id == "psvita" and artifact.is_vita_addon and config.conversion.vita_addons_subdir
-                else system_dir
-            )
+            if artifact.system_id == "psvita" and artifact.is_vita_addon and config.conversion.vita_addons_subdir:
+                dir_target = system_dir / config.conversion.vita_addons_subdir
+            elif artifact.system_id == "xbox360" and artifact.is_xbox360_addon:
+                dir_target = system_dir / "_updates_dlc"
+            else:
+                dir_target = system_dir
             if dry_run:
                 routed.append(dir_target / clean_dir_name)
             else:
@@ -592,6 +594,16 @@ def route_converted_artifact(
             else:
                 routed.append(_copy_file(out_file, target_dir, clean_name))
                 _ensure_folder_guide(target_dir, _VITA_ADDONS_GUIDE)
+            continue
+
+        # 1c. Xbox 360 STFS Title Updates & DLC -> `xbox360/_updates_dlc/` (preserve original STFS filename)
+        if artifact.system_id == "xbox360" and artifact.is_xbox360_addon:
+            target_dir = system_dir / "_updates_dlc"
+            stfs_name = out_file.name
+            if dry_run:
+                routed.append(target_dir / stfs_name)
+            else:
+                routed.append(_copy_file(out_file, target_dir, stfs_name))
             continue
 
         # 2. PlayStation Subchannel / LibCrypt sidecars -> `<system>/subchannels/<filename>`
@@ -889,6 +901,69 @@ def _cleanup_superseded_psx_nas_files(
     return removed
 
 
+def _describe_quarantine_reason(item: IdentificationResult, config: PipelineConfig) -> str:
+    """Return a concise human-readable reason explaining why `item` was quarantined."""
+    if not item.system_id:
+        return item.reason or f"Unidentified file ({item.primary_file.name})"
+    if item.system_id not in config.systems:
+        return f"System `{item.system_id}` is disabled or not configured"
+    if item.is_encrypted_3ds and not (item.is_zerokey_3ds or can_decrypt_3ds(item.primary_file, config)):
+        return f"Encrypted 3DS ROM ({item.primary_file.name}) — missing boot9.bin / aes_keys.txt"
+    if item.is_encrypted_wiiu and config.binaries.cdecrypt is None:
+        return f"Encrypted Wii U NUS folder ({item.primary_file.name}) — missing cdecrypt"
+    return item.reason or f"Quarantined ({item.primary_file.name})"
+
+
+def _collect_xbox360_media_ids(
+    items: list[IdentificationResult],
+    library_root: Path,
+    config: PipelineConfig,
+    needed_title_ids: set[str],
+) -> dict[str, set[str]]:
+    """Return `{TITLE_ID: {MEDIA_ID, ...}}` for Xbox 360 base games in `items` and `library_root/xbox360/`."""
+    media_map: dict[str, set[str]] = {}
+    if not needed_title_ids or "xbox360" not in config.systems:
+        return media_map
+
+    def _record(info) -> None:
+        if info is not None and info.title_id.upper() in needed_title_ids:
+            media_map.setdefault(info.title_id.upper(), set()).add(info.media_id.upper())
+
+    # 1. Inspect any Xbox 360 base games in the current batch
+    for it in items:
+        if it.system_id != "xbox360" or it.xbox360_stfs_category is not None:
+            continue
+        p = it.primary_file
+        if p.name.lower() == "default.xex" and p.is_file():
+            _record(inspect_xex_file(p))
+        elif p.suffix.lower() == ".iso" and p.is_file():
+            _record(inspect_xdvdfs_xex_info(p))
+
+    # 2. Inspect existing Xbox 360 games in `library_root/xbox360/`
+    x360_dir = library_root / config.systems["xbox360"].folder
+    if x360_dir.is_dir():
+        try:
+            entries = list(x360_dir.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            name_low = entry.name.lower()
+            if name_low == "_updates_dlc" or _is_syncthing_temp(entry.name) or name_low.startswith("."):
+                continue
+            if entry.is_dir():
+                try:
+                    for child in entry.iterdir():
+                        if child.is_file() and child.name.lower() == "default.xex":
+                            _record(inspect_xex_file(child))
+                            break
+                except OSError:
+                    continue
+            elif entry.is_file() and entry.suffix.lower() == ".iso":
+                _record(inspect_xdvdfs_xex_info(entry))
+
+    return media_map
+
+
 def _process_identified_list(
     items: list[IdentificationResult],
     job_dir: Path,
@@ -897,6 +972,8 @@ def _process_identified_list(
     dry_run: bool,
     *,
     isolate_errors: bool = False,
+    quarantine_reasons: list[str] | None = None,
+    skipped_notes: list[str] | None = None,
 ) -> tuple[list[Path], list[Path], list[Path], list[Path], list[str]]:
     """
     Convert and route a batch of identified items inside `job_dir`.
@@ -913,6 +990,34 @@ def _process_identified_list(
     superseded_all: list[Path] = []
     item_errors: list[str] = []
     consumed_indices: set[int] = set()
+
+    # 0. Xbox 360 Title Update MediaID filter: when a matching base game (same TitleID) exists
+    #    in `library_root/xbox360/` or the current batch, skip TUs for other disc MediaIDs.
+    if config.conversion.xbox360_filter_tu_by_media_id and "xbox360" in config.systems:
+        tu_indices: list[tuple[int, IdentificationResult]] = [
+            (i, it)
+            for i, it in enumerate(items)
+            if it.system_id == "xbox360"
+            and it.xbox360_stfs_category == "title_update"
+            and it.product_serial
+            and it.xbox360_media_id
+        ]
+        if tu_indices:
+            needed_tids = {it.product_serial.upper() for _, it in tu_indices if it.product_serial}
+            known_mids = _collect_xbox360_media_ids(items, library_root, config, needed_tids)
+            for idx, it in tu_indices:
+                tid = (it.product_serial or "").upper()
+                mid = (it.xbox360_media_id or "").upper()
+                lib_mids = known_mids.get(tid)
+                if lib_mids and mid not in lib_mids:
+                    consumed_indices.add(idx)
+                    if skipped_notes is not None:
+                        expected = ", ".join(sorted(lib_mids))
+                        title_lbl = it.internal_title or it.primary_file.name
+                        skipped_notes.append(
+                            f"Skipped Xbox 360 TU `{title_lbl}` [MediaID {mid}] — "
+                            f"library game (TitleID {tid}) uses MediaID {expected}"
+                        )
 
     # 1. Group multi-disc PS1 sets into single `<Base Title>.pbp` packages when configured
     if config.conversion.psx_multidisc_pbp and "psx" in config.systems:
@@ -1031,6 +1136,8 @@ def _process_identified_list(
             ):
                 q_path = route_to_quarantine(item.primary_file, config, dry_run=dry_run)
                 quarantined_all.append(q_path)
+                if quarantine_reasons is not None:
+                    quarantine_reasons.append(_describe_quarantine_reason(item, config))
                 continue
 
             if dry_run:
@@ -1605,6 +1712,7 @@ def _build_routing_outcome(
     routed_files: list[Path],
     m3u_files: list[Path],
     quarantined_files: list[Path],
+    quarantine_reasons: list[str] | None = None,
     superseded_files: list[Path],
     dry_run: bool,
     keep_source: bool,
@@ -1631,11 +1739,14 @@ def _build_routing_outcome(
         skipped_notes=skipped_notes,
     )
     notices, action_required = _derive_user_notices(routed_files, config)
+    if skipped_notes and routed_files:
+        notices = (*notices, *tuple(dict.fromkeys(skipped_notes)))
     return RoutingOutcome(
         source_path=sources[0],
         routed_files=tuple(routed_files),
         m3u_playlists=unique_m3u,
         quarantined_files=tuple(quarantined_files),
+        quarantine_reasons=tuple(dict.fromkeys(quarantine_reasons or ())),
         post_action_taken=post_note,
         dry_run=dry_run,
         additional_sources=tuple(sources[1:]),
@@ -1781,6 +1892,7 @@ def ingest_switch_bundle(
     routed_files: list[Path] = []
     m3u_files: list[Path] = []
     quarantined_files: list[Path] = []
+    quarantine_reasons: list[str] = []
     superseded_files: list[Path] = []
     deferred_notes: list[str] = []
     skipped_notes: list[str] = []
@@ -2136,6 +2248,7 @@ def ingest_multidisc_bundle(
     routed_files: list[Path] = []
     m3u_files: list[Path] = []
     quarantined_files: list[Path] = []
+    quarantine_reasons: list[str] = []
     superseded_files: list[Path] = []
     item_errors: list[str] = []
 
@@ -2174,6 +2287,8 @@ def ingest_multidisc_bundle(
                     )
                     if _should_quarantine_source_archive_whole(sub_items, config):
                         quarantined_files.append(route_to_quarantine(s, config, dry_run=dry_run))
+                        for sub_it in sub_items:
+                            quarantine_reasons.append(_describe_quarantine_reason(sub_it, config))
                     else:
                         combined_items.extend(sub_items)
             elif s.is_dir():
@@ -2201,6 +2316,7 @@ def ingest_multidisc_bundle(
                 config,
                 dry_run=dry_run,
                 isolate_errors=(len(combined_items) > 1),
+                quarantine_reasons=quarantine_reasons,
             )
             routed_files.extend(r_f)
             m3u_files.extend(m_f)
@@ -2214,6 +2330,7 @@ def ingest_multidisc_bundle(
         routed_files=routed_files,
         m3u_files=m3u_files,
         quarantined_files=quarantined_files,
+        quarantine_reasons=quarantine_reasons,
         superseded_files=superseded_files,
         dry_run=dry_run,
         keep_source=keep_source,
@@ -2266,6 +2383,8 @@ def _ingest_archive_source(
     config: PipelineConfig,
     dry_run: bool,
     platform_hint: str | None = None,
+    quarantine_reasons: list[str] | None = None,
+    skipped_notes: list[str] | None = None,
 ) -> tuple[list[Path], list[Path], list[Path], list[Path], list[str]]:
     """Inspect, extract (if non-arcade/non-keep_zip), convert, and route a single archive source."""
     arc_info = inspect_archive(src, config)
@@ -2304,6 +2423,9 @@ def _ingest_archive_source(
         platform_hint=platform_hint,
     )
     if _should_quarantine_source_archive_whole(items, config):
+        if quarantine_reasons is not None:
+            for sub_it in items:
+                quarantine_reasons.append(_describe_quarantine_reason(sub_it, config))
         return [], [], [route_to_quarantine(src, config, dry_run=dry_run)], [], []
 
     conv_dir = job_dir if dry_run else active_dir
@@ -2314,6 +2436,8 @@ def _ingest_archive_source(
         config,
         dry_run=dry_run,
         isolate_errors=(len(items) > 1),
+        quarantine_reasons=quarantine_reasons,
+        skipped_notes=skipped_notes,
     )
 
 
@@ -2324,11 +2448,14 @@ def _ingest_directory_source(
     config: PipelineConfig,
     dry_run: bool,
     platform_hint: str | None = None,
+    quarantine_reasons: list[str] | None = None,
+    skipped_notes: list[str] | None = None,
 ) -> tuple[list[Path], list[Path], list[Path], list[Path], list[str]]:
     """Identify, convert, and route a dropped directory (including any nested archives)."""
     routed_files: list[Path] = []
     m3u_files: list[Path] = []
     quarantined_files: list[Path] = []
+    quarantine_reasons: list[str] = []
     superseded_files: list[Path] = []
     item_errors: list[str] = []
 
@@ -2362,6 +2489,8 @@ def _ingest_directory_source(
             config,
             dry_run=dry_run,
             isolate_errors=isolate_errors,
+            quarantine_reasons=quarantine_reasons,
+            skipped_notes=skipped_notes,
         )
         routed_files.extend(r_f)
         m3u_files.extend(m_f)
@@ -2384,6 +2513,8 @@ def _ingest_directory_source(
             routed_files.extend(sub_outcome.routed_files)
             m3u_files.extend(sub_outcome.m3u_playlists)
             quarantined_files.extend(sub_outcome.quarantined_files)
+            if quarantine_reasons is not None:
+                quarantine_reasons.extend(sub_outcome.quarantine_reasons)
             superseded_files.extend(sub_outcome.superseded_files)
             item_errors.extend(sub_outcome.item_errors)
         except Exception as exc:
@@ -2452,14 +2583,30 @@ def ingest_target(
 
     library_root = _resolve_active_library_root(config, dry_run=dry_run)
 
+    quarantine_reasons: list[str] = []
+    skipped_notes: list[str] = []
     with StagingJobDir(config) as job_dir:
         if src.is_file() and is_archive(src):
             routed_files, m3u_files, quarantined_files, superseded_files, item_errors = _ingest_archive_source(
-                src, job_dir, library_root, config, dry_run=dry_run, platform_hint=effective_hint
+                src,
+                job_dir,
+                library_root,
+                config,
+                dry_run=dry_run,
+                platform_hint=effective_hint,
+                quarantine_reasons=quarantine_reasons,
+                skipped_notes=skipped_notes,
             )
         elif src.is_dir():
             routed_files, m3u_files, quarantined_files, superseded_files, item_errors = _ingest_directory_source(
-                src, job_dir, library_root, config, dry_run=dry_run, platform_hint=effective_hint
+                src,
+                job_dir,
+                library_root,
+                config,
+                dry_run=dry_run,
+                platform_hint=effective_hint,
+                quarantine_reasons=quarantine_reasons,
+                skipped_notes=skipped_notes,
             )
         else:
             job_dir.mkdir(parents=True, exist_ok=True)
@@ -2471,7 +2618,13 @@ def ingest_target(
             )
             enriched = _enrich_identified_naming([single_item], src)
             routed_files, m3u_files, quarantined_files, superseded_files, item_errors = _process_identified_list(
-                enriched, job_dir, library_root, config, dry_run=dry_run
+                enriched,
+                job_dir,
+                library_root,
+                config,
+                dry_run=dry_run,
+                quarantine_reasons=quarantine_reasons,
+                skipped_notes=skipped_notes,
             )
 
     return _build_routing_outcome(
@@ -2480,9 +2633,11 @@ def ingest_target(
         routed_files=routed_files,
         m3u_files=m3u_files,
         quarantined_files=quarantined_files,
+        quarantine_reasons=quarantine_reasons,
         superseded_files=superseded_files,
         dry_run=dry_run,
         keep_source=keep_source,
+        skipped_notes=skipped_notes or None,
         item_errors=item_errors,
     )
 

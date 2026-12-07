@@ -365,6 +365,17 @@
             <label for="adv-vita-addons">PS Vita Updates/DLC Subfolder <span class="env-badge" data-env-key="conversion.vita_addons_subdir"></span></label>
             <input id="adv-vita-addons" class="input" type="text">
           </div>
+          <div class="field">
+            <label for="adv-xbox360-fmt">Xbox 360 ISO Output <span class="env-badge" data-env-key="conversion.xbox360_format"></span></label>
+            <select id="adv-xbox360-fmt" class="input">
+              <option value="iso">iso (keep .iso for Xenia)</option>
+              <option value="xex">xex (extract default.xex folder for Recomp/RGH)</option>
+            </select>
+          </div>
+        </div>
+        <div class="check-grid">
+          <label class="check-label"><input id="adv-xbox360-strip-update" type="checkbox"> Skip $SystemUpdate when extracting Xbox 360 XEX folders <span class="env-badge" data-env-key="conversion.xbox360_strip_system_update"></span></label>
+          <label class="check-label"><input id="adv-xbox360-filter-tu" type="checkbox"> Skip Xbox 360 Title Updates with non-matching Media ID <span class="env-badge" data-env-key="conversion.xbox360_filter_tu_by_media_id"></span></label>
         </div>
       </div>
 

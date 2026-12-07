@@ -3,6 +3,16 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [0.8.0] - 2026-12-07
+
+### Added
+- **Xbox 360 (`xbox360`) Identification, Pure-Python `.iso` → XEX & STFS Title Update/DLC Support (`src/xdvdfs.py`, `src/stfs.py`, `src/constants.py`, `src/identifier.py`, `src/converter.py`, `src/router.py`, `src/models.py`, `src/config_loader.py`, `src/gui/dialogs.py`, `src/web/`):**
+  - Added full Tier-1 binary identification for Xbox 360 discs (XGD2 `0x0FDA0000` & fast `XGD2DVD_*` ISO9660 PVD archive preview, XGD3 `0x02090000`, XISO `0x10000` disambiguated from Original Xbox via `default.xex` vs `default.xbe`), unpacked `default.xex` (`XEX2`) game folders, and STFS (`LIVE`/`PIRS`/`CON `) Title Updates, DLC, XBLA, and GOD packages, and auto-registered `xbox360` in `DEFAULT_BUILTIN_SYSTEMS` (50 built-in platforms).
+  - Added zero-dependency pure-Python XDVDFS (`src/xdvdfs.py`) and STFS (`src/stfs.py`) extractors plus `Xbox360Strategy` supporting configurable `[conversion].xbox360_format = "iso"` (keep `.iso` and raw STFS packages in `xbox360/_updates_dlc/` for Xenia) or `"xex"` (unpack discs to `<Game Name>/default.xex` and Title Updates to `xbox360/_updates_dlc/<Title> [MediaID]/default.xexp` for XenonRecomp / Android recomps & RGH/Aurora), optional `$SystemUpdate` stripping (`xbox360_strip_system_update = true`), and optional Media ID filtering (`xbox360_filter_tu_by_media_id = true`) that skips Title Updates for other disc pressings when the matching base game is in `library_root/xbox360/` or the same batch — exposed across CLI, Desktop GUI (`AdvancedSettingsDialog`), Docker Web UI, and `VOLUNDR_XBOX360_*` environment variables.
+
+### Fixed
+- **GUI & Web UI Quarantine Reason Reporting (`src/models.py`, `src/router.py`, `src/gui/app.py`, `src/web/state.py`):** Populated `RoutingOutcome.quarantine_reasons` so quarantined items report *why* they were quarantined instead of repeating the quarantined filename.
+
 ## [0.7.4] - 2026-12-06
 
 ### Fixed

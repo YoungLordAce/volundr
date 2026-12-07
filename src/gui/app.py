@@ -1103,7 +1103,10 @@ class VolundrMainWindow(QMainWindow):
                 self._append_log(f"ℹ Tip: {note}")
             self._notify("Völundr — Partial Forge", err_summary, warning=True)
         elif outcome.quarantined_files:
-            detail = ", ".join(p.name for p in outcome.quarantined_files)
+            if outcome.quarantine_reasons:
+                detail = "; ".join(outcome.quarantine_reasons)
+            else:
+                detail = ", ".join(p.name for p in outcome.quarantined_files)
             self._add_result_row(src_label, "QUARANTINED", detail, "#fbbf24")
             self._append_log(f"⚠ Quarantined {src_label}: {detail}")
             for err in outcome.item_errors:
