@@ -3,6 +3,13 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [0.8.1] - 2026-12-08
+
+### Fixed
+- **Drop-Folder Console Key & License `.tsv` Auto-Install Stability Timeout (`src/watcher.py`, `tests/test_keys_manager.py`):**
+  - Updated `probe_target_snapshot()` to accept recognized console key and license drops (`is_recognized_key_or_tsv_drop()`), fixing `prod.keys`, `keys.txt`, `aes_keys.txt`, and NoPayStation `*.tsv` files failing stability polling (`File/folder remained locked or unstable; skipped for safety` in **Forge Now** or remaining stuck pending in **Auto Forge**) across Linux, Windows, and Docker.
+  - Prevented `_collect_direct_dropped_entries()` from filtering out `keys.txt` and `aes_keys.txt` inside dragged-and-dropped folders as ignored `.txt` sidecars, and updated `scan_watch_dir_once()` to increment its returned error count when a target fails stability verification.
+
 ## [0.8.0] - 2026-12-07
 
 ### Added

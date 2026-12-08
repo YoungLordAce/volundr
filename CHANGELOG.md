@@ -3,7 +3,7 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
-## [Unreleased]
+## [0.8.1] - 2026-12-08
 
 ### Fixed
 - **Drop-Folder Console Key & License `.tsv` Auto-Install Stability Timeout (`src/watcher.py`, `tests/test_keys_manager.py`):**

@@ -22,6 +22,7 @@ tools/*
 AGENTS.md
 .agents/
 * Implementation/
+planned features/
 
 # Pipeline runtime directories (auto-created by Völundr on startup)
 drop/
