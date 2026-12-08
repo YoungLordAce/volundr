@@ -340,7 +340,11 @@ def probe_target_snapshot(target: Path) -> tuple[bool, tuple[int, int]]:
             return False, (0, 0)
 
         ext = target.suffix.lower()
-        if ext not in VALID_TARGET_EXTENSIONS and not is_archive(target):
+        if (
+            ext not in VALID_TARGET_EXTENSIONS
+            and not is_archive(target)
+            and not is_recognized_key_or_tsv_drop(target)
+        ):
             return False, (0, 0)
 
         # Multi-volume split archive (`.part01.rar`, `.rar`+`.r00`, `.7z.001`/`.zip.001`):
@@ -643,7 +647,7 @@ def _collect_direct_dropped_entries(directory: Path) -> tuple[list[Path], list[P
         if (
             is_ignored_metadata_file(entry)
             or is_temp_download_file(entry)
-            or is_ignored_sidecar_file(entry)
+            or (is_ignored_sidecar_file(entry) and not is_recognized_key_or_tsv_drop(entry))
         ):
             continue
 
@@ -1620,10 +1624,12 @@ def scan_watch_dir_once(
 
     candidates = discover_watch_candidates(config.paths.watch_dir, config=config)
     stable_candidates: list[Path] = []
+    errors = 0
 
     for cand in candidates:
         if verify_stability and not dry_run:
             if not wait_until_target_stable(cand, config):
+                errors += 1
                 if on_error:
                     on_error(
                         cand,
@@ -1645,7 +1651,6 @@ def scan_watch_dir_once(
     total_batches = len(batches)
     active_config = config
     outcomes: list[RoutingOutcome] = []
-    errors = 0
     batch_idx = 0
     while not seq_queue.empty():
         b_kind, batch = seq_queue.get()

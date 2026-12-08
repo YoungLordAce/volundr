@@ -24,7 +24,7 @@ from src.keys_manager import (
     is_recognized_key_or_tsv_drop,
 )
 from src.router import ingest_target
-from src.watcher import scan_watch_dir_once
+from src.watcher import expand_dropped_paths, probe_target_snapshot, scan_watch_dir_once
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE_CONFIG = PROJECT_ROOT / "config.example.toml"
@@ -261,6 +261,78 @@ class KeysManagerTests(unittest.TestCase):
                 slots_ctr = {s.slot_id: s for s in get_key_slot_statuses(cfg_partial)}
             self.assertEqual(slots_ctr["ctr_keys"].state, "partial")
             self.assertEqual(slots_ctr["ctr_keys"].badge_text, "Partial (.3ds only)")
+
+    def test_key_and_tsv_drops_pass_stability_probe_and_verified_scan(self) -> None:
+        from dataclasses import replace as dc_replace
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "config.toml"
+            cfg_path.write_text(EXAMPLE_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
+            (root / "drop").mkdir(parents=True, exist_ok=True)
+            (root / "library").mkdir(parents=True, exist_ok=True)
+            cfg = load_config(cfg_path)
+            cfg = dc_replace(
+                cfg,
+                general=dc_replace(
+                    cfg.general,
+                    stability_poll_seconds=0.01,
+                    stability_checks_required=2,
+                ),
+            )
+
+            drop_prod = root / "drop" / "prod.keys"
+            drop_prod.write_bytes(_SAMPLE_PROD_KEYS)
+            drop_aes = root / "drop" / "aes_keys.txt"
+            drop_aes.write_bytes(_SAMPLE_AES_KEYS)
+            drop_tsv = root / "drop" / "PSV_GAMES.tsv"
+            drop_tsv.write_bytes(_SAMPLE_PSV_TSV)
+            unrelated = root / "drop" / "notes.txt"
+            unrelated.write_text("just a note\n", encoding="utf-8")
+
+            for key_file in (drop_prod, drop_aes, drop_tsv):
+                ready, sig = probe_target_snapshot(key_file)
+                self.assertTrue(ready, f"Expected {key_file.name} to pass probe_target_snapshot")
+                self.assertEqual(sig, (1, key_file.stat().st_size))
+
+            ready_other, _ = probe_target_snapshot(unrelated)
+            self.assertFalse(ready_other)
+
+            # Full verified scan (`verify_stability=True`) must install all recognized keys/TSVs
+            outcomes, errs = scan_watch_dir_once(cfg, dry_run=False, verify_stability=True)
+            self.assertEqual(errs, 0)
+            installed_all = [k for o in outcomes for k in o.keys_installed]
+            self.assertEqual(len(installed_all), 3)
+            self.assertTrue((root / SWITCH_KEYS_RELPATH).is_file())
+            self.assertTrue((root / SWITCH_KEYS_TXT_RELPATH).is_file())
+            self.assertTrue((root / CTR_AES_KEYS_RELPATH).is_file())
+            self.assertTrue((root / PSVITA_TOOLS_RELDIR / "PSV_GAMES.tsv").is_file())
+
+            # Folder drag-and-drop must not drop `keys.txt` or `aes_keys.txt` as ignored `.txt` sidecars
+            folder_drop = root / "keys_folder"
+            folder_drop.mkdir()
+            (folder_drop / "keys.txt").write_bytes(_SAMPLE_PROD_KEYS)
+            (folder_drop / "aes_keys.txt").write_bytes(_SAMPLE_AES_KEYS)
+            (folder_drop / "readme.txt").write_text("ignore me\n", encoding="utf-8")
+            batches = expand_dropped_paths([folder_drop], cfg)
+            batch_names = {p.name for _, paths, _ in batches for p in paths}
+            self.assertEqual(batch_names, {"keys.txt", "aes_keys.txt"})
+
+            # Stability timeout in `scan_watch_dir_once` must increment the returned error count
+            stuck_prod = root / "drop" / "prod.keys"
+            stuck_prod.write_bytes(_SAMPLE_PROD_KEYS)
+            reported_errors: list[tuple[Path, Exception]] = []
+            with patch("src.watcher.wait_until_target_stable", return_value=False):
+                _, timeout_errs = scan_watch_dir_once(
+                    cfg,
+                    dry_run=False,
+                    verify_stability=True,
+                    on_error=lambda p, exc: reported_errors.append((p, exc)),
+                )
+            self.assertEqual(timeout_errs, 1)
+            self.assertEqual(len(reported_errors), 1)
+            self.assertEqual(reported_errors[0][0].name, "prod.keys")
 
     def test_default_emulator_search_roots_include_linux_flatpak_paths(self) -> None:
         from src.keys_manager import _default_emulator_search_roots
