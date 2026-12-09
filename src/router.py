@@ -389,6 +389,24 @@ What to do:
     & .tsv... (or drop them into `drop/`).
 """
 
+_PS3_ENCRYPTED_GUIDE = """\
+WHAT IS THIS FOLDER? (ps3/_encrypted)
+=====================================
+Files in this folder are NOT bad dumps!
+
+This folder holds encrypted PlayStation 3 Redump `.iso` disc images that could
+not be decrypted yet because no matching 16-byte (32-hex-char) `.dkey` disc key
+was found.
+
+What to do:
+  1. Obtain the matching `.dkey` file for your disc (named `<Game Title>.dkey`
+     or `<DiscSerial>.dkey`, e.g. `BLUS30123.dkey`).
+  2. Drop the `.dkey` file into Völundr's `drop/` folder or import it under
+     Tools & Keys -> Import Keys & .tsv... (it will be saved in `tools/ps3/dkeys/`).
+  3. Move the `.iso` back into `drop/` (or drop the `.iso` and `.dkey` together)
+     so Völundr can decrypt it into an emulator-ready image.
+"""
+
 
 def _ensure_folder_guide(folder_path: Path, content: str) -> None:
     """Atomically write `WHAT IS THIS FOLDER.txt` inside `folder_path` if absent."""
@@ -425,6 +443,7 @@ def _derive_user_notices(
     sw_folder = config.systems["switch"].folder.lower() if "switch" in config.systems else "switch"
     vita_folder = config.systems["psvita"].folder.lower() if "psvita" in config.systems else "psvita"
     ctr_folder = config.systems["3ds"].folder.lower() if "3ds" in config.systems else "3ds"
+    ps3_folder = config.systems["ps3"].folder.lower() if "ps3" in config.systems else "ps3"
 
     for rf in routed_files:
         ext = rf.suffix.lower()
@@ -501,6 +520,15 @@ def _derive_user_notices(
                     "(File -> Install .zip) after installing the base game .zip."
                 )
 
+        # 4. Encrypted PlayStation 3 Redump `.iso` routed to `ps3/_encrypted/`
+        if ps3_folder in parts_low and ext == ".iso" and parent_low == "_encrypted":
+            _add(
+                "Not a bad dump! Encrypted PlayStation 3 Redump ISO saved to ps3/_encrypted/ "
+                "because no matching .dkey disc key was found. Drop the matching <Serial>.dkey "
+                "(or <Game>.dkey) into drop/ or Tools & Keys -> Import Keys & .tsv..., then re-drop the ISO.",
+                needs_action=True,
+            )
+
     return tuple(notices), action_required
 
 
@@ -573,6 +601,16 @@ def route_converted_artifact(
             else:
                 routed.append(_copy_file(out_file, target_dir, clean_name))
                 _ensure_folder_guide(target_dir, _CIA_FOLDER_GUIDE)
+            continue
+
+        # 1a2. Encrypted PS3 Redump `.iso` without `.dkey` -> `ps3/_encrypted/`
+        if artifact.system_id == "ps3" and artifact.is_ps3_encrypted:
+            target_dir = system_dir / "_encrypted"
+            if dry_run:
+                routed.append(target_dir / clean_name)
+            else:
+                routed.append(_copy_file(out_file, target_dir, clean_name))
+                _ensure_folder_guide(target_dir, _PS3_ENCRYPTED_GUIDE)
             continue
 
         # 1b. Standalone PS Vita Updates (`gp`), DLC (`ac`), and license sidecars (`work.bin`/`.zrif`/`zrif.txt`) -> `psvita/_updates_dlc/`

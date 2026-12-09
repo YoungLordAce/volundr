@@ -101,6 +101,7 @@ zarchive = ["./tools/wiiu/zarchive.exe"]
 cdecrypt = ["./tools/wiiu/cdecrypt.exe"]
 pkg2zip = ["./tools/psvita/pkg2zip.exe"]
 xdelta3 = ["./tools/xdelta3/xdelta3.exe", "xdelta3"]
+ps3dec = ["./tools/ps3/PS3Dec.exe", "./tools/ps3/ps3dec.exe", "PS3Dec", "ps3dec"]
 
 [binaries.linux]
 # Example package install (Fedora): `sudo dnf install 7zip mame-tools dolphin-emu-tool xdelta dotnet-runtime-10.0`
@@ -150,6 +151,7 @@ zarchive = ["./tools/wiiu/zarchive", "zarchive", "/usr/local/bin/zarchive", "/us
 cdecrypt = ["./tools/wiiu/cdecrypt", "cdecrypt", "/usr/local/bin/cdecrypt", "/usr/bin/cdecrypt"]
 pkg2zip = ["./tools/psvita/pkg2zip", "pkg2zip", "/usr/local/bin/pkg2zip", "/usr/bin/pkg2zip"]
 xdelta3 = ["./tools/xdelta3/xdelta3", "xdelta3", "/usr/local/bin/xdelta3", "/usr/bin/xdelta3"]
+ps3dec = ["./tools/ps3/PS3Dec", "./tools/ps3/ps3dec", "PS3Dec", "ps3dec", "/usr/local/bin/PS3Dec", "/usr/bin/PS3Dec"]
 
 # ==============================================================================
 # Format Conversion & Frontend Options (Sensible Defaults — Optional to Edit)
@@ -218,6 +220,17 @@ strip_pce_header = false
 xbox360_format = "iso"
 xbox360_strip_system_update = true
 xbox360_filter_tu_by_media_id = true
+
+# PlayStation 3 Redump ISO handling & decryption:
+#   - Encrypted Redump `.iso` discs are decrypted automatically when a matching `.dkey`
+#     is found alongside the `.iso`, inside the archive, or in `tools/ps3/dkeys/`.
+#   - ps3_format:
+#       "iso" -> Decrypted `.iso` (default; works on RPCS3, ARMSX3, CFW/HEN)
+#       "jb"  -> Extracted `<Game Title>/PS3_GAME/...` JB folder (RPCS3)
+#       "chd" -> Compressed DVD `.chd` via `chdman createdvd` (ARMSX3 / mobile)
+#   - ps3_decrypt_backend: "auto" | "tonyp7" | "redrrx" | "python"
+ps3_format = "iso"
+ps3_decrypt_backend = "auto"
 
 # ==============================================================================
 # System Routing & Archive Policies

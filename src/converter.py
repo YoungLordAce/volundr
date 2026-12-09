@@ -2855,7 +2855,7 @@ def _stage_clean_ps3_tree(
 
 
 class Ps3Strategy(ConversionStrategy):
-    """Strategy for PlayStation 3 (`ps3`: clean `.iso`, `PS3_GAME/` JB folder, or `.pkg` + `.rap`)."""
+    """Strategy for PlayStation 3 (`ps3`: `.iso` with optional Redump decryption, `PS3_GAME/` JB folder, or `.pkg` + `.rap`)."""
 
     def matches(self, item: IdentificationResult, config: PipelineConfig) -> bool:
         return item.system_id == "ps3" and "ps3" in config.systems
@@ -2878,6 +2878,11 @@ class Ps3Strategy(ConversionStrategy):
             return cleaned
         return item.product_serial or "PS3_Game"
 
+    def _iso_stem(self, item: IdentificationResult) -> str:
+        if item.canonical_stem:
+            return sanitize_rom_stem(item.canonical_stem)
+        return sanitize_rom_stem(item.primary_file.stem)
+
     def plan(
         self,
         item: IdentificationResult,
@@ -2887,6 +2892,8 @@ class Ps3Strategy(ConversionStrategy):
         archive_ext: str = "",
         psx_multidisc_peers: int = 1,
     ) -> ConversionPlan:
+        from src.ps3_decrypt import find_ps3_dkey
+
         primary = item.primary_file
         ext = primary.suffix.lower()
         dest_dir = config.system_dest_dir("ps3")
@@ -2906,6 +2913,92 @@ class Ps3Strategy(ConversionStrategy):
                 action_description=f"{prefix}Route clean PS3 JB folder ({folder_name}/) -> {dest_dir}",
             )
 
+        if ext == ".iso":
+            ps3_fmt = (config.conversion.ps3_format or "iso").strip().lower()
+            stem = self._iso_stem(item)
+
+            if item.is_encrypted_ps3:
+                dkey_hex, _dkey_src = find_ps3_dkey(
+                    primary,
+                    config,
+                    serial=item.product_serial,
+                    sibling_dkey=item.ps3_dkey_file,
+                )
+                if dkey_hex is None:
+                    enc_dest = dest_dir / "_encrypted"
+                    return ConversionPlan(
+                        artifact=ConversionArtifact(
+                            system_id="ps3",
+                            output_files=(primary,),
+                            converted=False,
+                            is_ps3_encrypted=True,
+                            summary=f"Encrypted PS3 ISO `{primary.name}` missing `.dkey` -> _encrypted/",
+                        ),
+                        action_description=f"{prefix}Encrypted PS3 ISO missing .dkey -> {enc_dest}",
+                    )
+                if ps3_fmt == "jb":
+                    out_dir = job_dir / stem
+                    return ConversionPlan(
+                        artifact=ConversionArtifact(
+                            system_id="ps3",
+                            output_files=(out_dir,),
+                            converted=True,
+                            tool_used="ps3dec",
+                            is_directory=True,
+                            summary=f"Decrypt PS3 ISO & extract JB folder `{stem}/`",
+                        ),
+                        action_description=f"{prefix}Decrypt PS3 ISO & extract JB folder ({stem}/) -> {dest_dir}",
+                    )
+                if ps3_fmt == "chd":
+                    out_chd = job_dir / f"{stem}.chd"
+                    return ConversionPlan(
+                        artifact=ConversionArtifact(
+                            system_id="ps3",
+                            output_files=(out_chd,),
+                            converted=True,
+                            tool_used="ps3dec+chdman",
+                            summary=f"Decrypt PS3 ISO & compress via chdman -> `{out_chd.name}`",
+                        ),
+                        action_description=f"{prefix}Decrypt PS3 ISO & compress via chdman createdvd -> {out_chd.name} -> {dest_dir}",
+                    )
+                out_iso = job_dir / f"{stem}.iso"
+                return ConversionPlan(
+                    artifact=ConversionArtifact(
+                        system_id="ps3",
+                        output_files=(out_iso,),
+                        converted=True,
+                        tool_used="ps3dec",
+                        summary=f"Decrypt PS3 ISO -> `{out_iso.name}`",
+                    ),
+                    action_description=f"{prefix}Decrypt PS3 ISO -> {out_iso.name} -> {dest_dir}",
+                )
+
+            # Already-decrypted PS3 `.iso`
+            if ps3_fmt == "jb":
+                out_dir = job_dir / stem
+                return ConversionPlan(
+                    artifact=ConversionArtifact(
+                        system_id="ps3",
+                        output_files=(out_dir,),
+                        converted=True,
+                        is_directory=True,
+                        summary=f"Extract PS3 ISO -> JB folder `{stem}/`",
+                    ),
+                    action_description=f"{prefix}Extract PS3 ISO -> JB folder ({stem}/) -> {dest_dir}",
+                )
+            if ps3_fmt == "chd":
+                out_chd = job_dir / f"{stem}.chd"
+                return ConversionPlan(
+                    artifact=ConversionArtifact(
+                        system_id="ps3",
+                        output_files=(out_chd,),
+                        converted=True,
+                        tool_used="chdman",
+                        summary=f"Compress PS3 ISO via chdman -> `{out_chd.name}`",
+                    ),
+                    action_description=f"{prefix}Compress PS3 ISO via chdman createdvd -> {out_chd.name} -> {dest_dir}",
+                )
+
         out_files = (primary, *item.companion_files) if ext == ".pkg" else (primary,)
         rap_note = " + .rap" if (ext == ".pkg" and item.companion_files) else ""
         return ConversionPlan(
@@ -2924,22 +3017,123 @@ class Ps3Strategy(ConversionStrategy):
         job_dir: Path,
         config: PipelineConfig,
     ) -> ConversionArtifact:
-        if not self._is_jb_folder(item):
+        from src.ps3_decrypt import (
+            Ps3DecryptError,
+            decrypt_ps3_iso,
+            extract_ps3_iso_to_jb_folder,
+            find_ps3_dkey,
+        )
+
+        if self._is_jb_folder(item):
+            folder_name = self._folder_name(item)
+            job_dir.mkdir(parents=True, exist_ok=True)
+            out_dir = job_dir / folder_name
+            staged = _stage_clean_ps3_tree(item.primary_file, item.companion_files, out_dir)
+            if staged <= 0:
+                raise ConversionError(f"Failed staging PS3 JB folder from `{item.primary_file}`.")
+            return ConversionArtifact(
+                system_id="ps3",
+                output_files=(out_dir,),
+                converted=True,
+                is_directory=True,
+                summary=f"Prepared clean PS3 JB folder `{folder_name}/` ({staged} files)",
+            )
+
+        primary = item.primary_file
+        ext = primary.suffix.lower()
+        if ext != ".iso":
             return self.plan(item, job_dir, config).artifact
 
-        folder_name = self._folder_name(item)
-        job_dir.mkdir(parents=True, exist_ok=True)
-        out_dir = job_dir / folder_name
-        staged = _stage_clean_ps3_tree(item.primary_file, item.companion_files, out_dir)
-        if staged <= 0:
-            raise ConversionError(f"Failed staging PS3 JB folder from `{item.primary_file}`.")
-        return ConversionArtifact(
-            system_id="ps3",
-            output_files=(out_dir,),
-            converted=True,
-            is_directory=True,
-            summary=f"Prepared clean PS3 JB folder `{folder_name}/` ({staged} files)",
-        )
+        ps3_fmt = (config.conversion.ps3_format or "iso").strip().lower()
+        stem = self._iso_stem(item)
+        work_iso = primary
+        temp_dec_iso: Path | None = None
+        backend_used: str | None = None
+
+        if item.is_encrypted_ps3:
+            dkey_hex, _dkey_src = find_ps3_dkey(
+                primary,
+                config,
+                serial=item.product_serial,
+                sibling_dkey=item.ps3_dkey_file,
+            )
+            if dkey_hex is None:
+                return ConversionArtifact(
+                    system_id="ps3",
+                    output_files=(primary,),
+                    converted=False,
+                    is_ps3_encrypted=True,
+                    summary=f"Encrypted PS3 ISO `{primary.name}` missing `.dkey` -> _encrypted/",
+                )
+            job_dir.mkdir(parents=True, exist_ok=True)
+            dec_iso = job_dir / (f"{stem}.iso" if ps3_fmt == "iso" else f"~dec_{stem}.iso")
+            try:
+                backend_used = decrypt_ps3_iso(primary, dec_iso, dkey_hex, config)
+            except Ps3DecryptError as exc:
+                raise ConversionError(str(exc)) from exc
+            work_iso = dec_iso
+            if ps3_fmt != "iso":
+                temp_dec_iso = dec_iso
+
+        try:
+            if ps3_fmt == "iso":
+                if backend_used is not None:
+                    return ConversionArtifact(
+                        system_id="ps3",
+                        output_files=(work_iso,),
+                        converted=True,
+                        tool_used=f"ps3dec:{backend_used}",
+                        summary=f"Decrypted PS3 ISO `{work_iso.name}` ({backend_used})",
+                    )
+                return ConversionArtifact(
+                    system_id="ps3",
+                    output_files=(primary,),
+                    converted=False,
+                    summary=f"PS3 .iso ready ({primary.name})",
+                )
+
+            if ps3_fmt == "jb":
+                job_dir.mkdir(parents=True, exist_ok=True)
+                out_dir = job_dir / stem
+                try:
+                    extract_ps3_iso_to_jb_folder(work_iso, out_dir)
+                except Ps3DecryptError as exc:
+                    raise ConversionError(str(exc)) from exc
+                tool_tag = f"ps3dec:{backend_used}" if backend_used else "iso9660"
+                return ConversionArtifact(
+                    system_id="ps3",
+                    output_files=(out_dir,),
+                    converted=True,
+                    tool_used=tool_tag,
+                    is_directory=True,
+                    summary=f"Extracted PS3 JB folder `{stem}/`" + (f" (decrypted via {backend_used})" if backend_used else ""),
+                )
+
+            if ps3_fmt == "chd":
+                chdman = _require_binary(config.binaries.chdman, "chdman")
+                job_dir.mkdir(parents=True, exist_ok=True)
+                out_chd = job_dir / f"{stem}.chd"
+                cmd = [str(chdman), "createdvd", "-i", str(work_iso), "-o", str(out_chd), "-f"]
+                _run_streaming_command(
+                    cmd,
+                    status_label=f"chdman createdvd (PS3): {work_iso.name}",
+                    abort_substrings=("nan% complete", "-nan% complete"),
+                )
+                if not out_chd.is_file() or out_chd.stat().st_size == 0:
+                    raise ConversionError(f"chdman exited cleanly but output CHD is missing/empty: {out_chd}")
+                tool_tag = f"ps3dec:{backend_used}+chdman" if backend_used else "chdman"
+                return ConversionArtifact(
+                    system_id="ps3",
+                    output_files=(out_chd,),
+                    converted=True,
+                    tool_used=tool_tag,
+                    summary=f"Compressed PS3 ISO -> `{out_chd.name}`" + (f" (decrypted via {backend_used})" if backend_used else ""),
+                )
+        finally:
+            if temp_dec_iso is not None:
+                temp_dec_iso.unlink(missing_ok=True)
+
+        return self.plan(item, job_dir, config).artifact
 
 
 def _stage_clean_xex_tree(

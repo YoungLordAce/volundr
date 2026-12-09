@@ -613,6 +613,8 @@
     "conversion.xbox360_format": "adv-xbox360-fmt",
     "conversion.xbox360_strip_system_update": "adv-xbox360-strip-update",
     "conversion.xbox360_filter_tu_by_media_id": "adv-xbox360-filter-tu",
+    "conversion.ps3_format": "adv-ps3-fmt",
+    "conversion.ps3_decrypt_backend": "adv-ps3-backend",
     "conversion.deinterleave_smd": "adv-deinterleave-smd",
     "conversion.strip_pce_header": "adv-strip-pce",
   };
@@ -646,6 +648,8 @@
     $("adv-xbox360-fmt").value = c.xbox360_format || "iso";
     $("adv-xbox360-strip-update").checked = c.xbox360_strip_system_update !== false;
     $("adv-xbox360-filter-tu").checked = c.xbox360_filter_tu_by_media_id !== false;
+    $("adv-ps3-fmt").value = c.ps3_format || "iso";
+    $("adv-ps3-backend").value = c.ps3_decrypt_backend || "auto";
     $("adv-deinterleave-smd").checked = c.deinterleave_smd;
     $("adv-strip-pce").checked = c.strip_pce_header;
 
@@ -713,6 +717,8 @@
             xbox360_format: $("adv-xbox360-fmt").value,
             xbox360_strip_system_update: $("adv-xbox360-strip-update").checked,
             xbox360_filter_tu_by_media_id: $("adv-xbox360-filter-tu").checked,
+            ps3_format: $("adv-ps3-fmt").value,
+            ps3_decrypt_backend: $("adv-ps3-backend").value,
             deinterleave_smd: $("adv-deinterleave-smd").checked,
             strip_pce_header: $("adv-strip-pce").checked,
           },

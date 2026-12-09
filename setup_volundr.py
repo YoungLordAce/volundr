@@ -63,6 +63,7 @@ TOOL_GROUPS: tuple[tuple[str, str, str], ...] = (
     ("wiiu", "ZArchive & CDecrypt", "Nintendo Wii U -> .wua packing & NUS decryption"),
     ("psvita", "pkg2zip", "PlayStation Vita -> .pkg to Vita3K .zip"),
     ("xdelta", "xdelta3", "ROM Patcher -> apply .xdelta / .vcdiff disc & NDS patches"),
+    ("ps3dec", "PS3Dec", "PlayStation 3 -> native Redump .iso decryptor (pure-Python fallback built-in)"),
 )
 
 ALL_TOOL_IDS: tuple[str, ...] = tuple(item[0] for item in TOOL_GROUPS)
@@ -1270,6 +1271,51 @@ def _install_xdelta(
     )
 
 
+def _install_ps3dec(
+    project_root: Path,
+    platform_key: str,
+    arch: str,
+    force: bool,
+    dry_run: bool,
+    *,
+    prefer_mirror: bool = False,
+) -> ToolStepResult:
+    dest_dir = project_root / "tools" / "ps3"
+    bin_name = "PS3Dec.exe" if platform_key == "windows" else "PS3Dec"
+    existing = dest_dir / bin_name
+    if not existing.is_file():
+        which_hit = shutil.which("PS3Dec") or shutil.which("ps3dec")
+        existing = Path(which_hit) if which_hit else existing
+    if existing.is_file() and not force:
+        return ToolStepResult("ps3dec", "skipped", f"Already installed: {existing}")
+
+    dkeys_note = " (drop your `.dkey` disc keys into `tools/ps3/dkeys/` or alongside `.iso` files)"
+    mir = _install_tool_from_mirror(
+        tool_id="ps3dec",
+        manifest_tool_key="ps3dec",
+        project_root=project_root,
+        platform_key=platform_key,
+        arch=arch,
+        dry_run=dry_run,
+        post_note=dkeys_note,
+    )
+    if mir is not None:
+        return mir
+
+    if dry_run:
+        return ToolStepResult(
+            "ps3dec",
+            "dry-run",
+            f"Would fetch prebuilt `PS3Dec` from volundr-tools mirror -> {dest_dir / bin_name} (pure-Python fallback is also built-in)",
+        )
+
+    return ToolStepResult(
+        "ps3dec",
+        "manual",
+        "Prebuilt `PS3Dec` not yet available in volundr-tools mirror — Völundr's built-in pure-Python PS3 decryptor will be used automatically, or place `PS3Dec` in `tools/ps3/`",
+    )
+
+
 def _install_switch(
     project_root: Path,
     platform_key: str,
@@ -1439,6 +1485,7 @@ def install_selected_tools(
         "wiiu": _install_wiiu,
         "psvita": _install_psvita,
         "xdelta": _install_xdelta,
+        "ps3dec": _install_ps3dec,
     }
 
     for tid in ordered:
@@ -1500,7 +1547,7 @@ def _prompt_tool_selection() -> list[str]:
 
 
 def _ensure_key_placeholder_dirs(project_root: Path, dry_run: bool) -> None:
-    for rel in ("tools/3ds", "tools/nscb/ztools", "tools/psvita"):
+    for rel in ("tools/3ds", "tools/nscb/ztools", "tools/psvita", "tools/ps3/dkeys"):
         folder = project_root / rel
         if not dry_run:
             folder.mkdir(parents=True, exist_ok=True)
@@ -1642,6 +1689,7 @@ def main(argv: list[str] | None = None) -> int:
     print("  If you ingest these consoles, drop your own legally dumped files into:")
     print("    - Switch:  tools/nscb/ztools/prod.keys  (or keys.txt / ~/.switch/prod.keys — auto-synced)")
     print("    - 3DS:     tools/3ds/aes_keys.txt  (or tools/3ds/boot9.bin)")
+    print("    - PS3:     tools/ps3/dkeys/  (optional Redump `.dkey` disc keys)")
     print("    - PS Vita: tools/psvita/PSV_GAMES.tsv  (optional)")
 
     if args.dry_run:

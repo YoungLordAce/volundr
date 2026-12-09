@@ -162,6 +162,21 @@ def detect_tool_install_status(project_root: Path, platform_key: str) -> dict[st
         has_xd = (project_root / "tools" / "xdelta3" / "xdelta3").is_file() or bool(shutil.which("xdelta3"))
     status["xdelta"] = ("installed", "Installed") if has_xd else ("missing", "Missing")
 
+    # ps3dec
+    if platform_key == "windows":
+        has_ps3dec = (
+            (project_root / "tools" / "ps3" / "PS3Dec.exe").is_file()
+            or (project_root / "tools" / "ps3" / "ps3dec.exe").is_file()
+            or bool(shutil.which("PS3Dec") or shutil.which("ps3dec"))
+        )
+    else:
+        has_ps3dec = (
+            (project_root / "tools" / "ps3" / "PS3Dec").is_file()
+            or (project_root / "tools" / "ps3" / "ps3dec").is_file()
+            or bool(shutil.which("PS3Dec") or shutil.which("ps3dec"))
+        )
+    status["ps3dec"] = ("installed", "Installed") if has_ps3dec else ("missing", "Optional (Python built-in)")
+
     return status
 
 

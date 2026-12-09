@@ -175,6 +175,25 @@ class AdvancedSettingsDialog(QDialog):
         x360_form.addRow(self._chk_x360_filter_tu)
         layout.addWidget(x360_group)
 
+        # 5b. PlayStation 3 (RPCS3 / ARMSX3)
+        ps3_group = QGroupBox("PlayStation 3 (RPCS3 / ARMSX3)")
+        ps3_form = QFormLayout(ps3_group)
+        ps3_form.setSpacing(8)
+
+        self._combo_ps3_fmt = QComboBox()
+        self._combo_ps3_fmt.addItem("Decrypted .iso (ARMSX3 / RPCS3)", "iso")
+        self._combo_ps3_fmt.addItem("PS3_GAME JB Folder (RPCS3)", "jb")
+        self._combo_ps3_fmt.addItem("Compressed .chd (ARMSX3 Mobile)", "chd")
+        ps3_form.addRow("PS3 ISO output format:", self._combo_ps3_fmt)
+
+        self._combo_ps3_backend = QComboBox()
+        self._combo_ps3_backend.addItem("Auto (native PS3Dec -> built-in Python)", "auto")
+        self._combo_ps3_backend.addItem("tonyp7/PS3Dec (native binary)", "tonyp7")
+        self._combo_ps3_backend.addItem("Redrrx/ps3dec (ps3decrs)", "redrrx")
+        self._combo_ps3_backend.addItem("Built-in Pure Python (pycryptodome)", "python")
+        ps3_form.addRow("PS3 decryption backend:", self._combo_ps3_backend)
+        layout.addWidget(ps3_group)
+
         # 6. Classic Cartridges ([conversion])
         cart_group = QGroupBox("Classic Cartridge Normalization ([conversion])")
         cart_form = QFormLayout(cart_group)
@@ -240,6 +259,13 @@ class AdvancedSettingsDialog(QDialog):
         self._chk_x360_strip_update.setChecked(c.xbox360_strip_system_update)
         self._chk_x360_filter_tu.setChecked(c.xbox360_filter_tu_by_media_id)
 
+        ps3_idx = self._combo_ps3_fmt.findData(c.ps3_format)
+        if ps3_idx >= 0:
+            self._combo_ps3_fmt.setCurrentIndex(ps3_idx)
+        ps3_be_idx = self._combo_ps3_backend.findData(c.ps3_decrypt_backend)
+        if ps3_be_idx >= 0:
+            self._combo_ps3_backend.setCurrentIndex(ps3_be_idx)
+
         self._chk_deinterleave_smd.setChecked(c.deinterleave_smd)
         self._chk_strip_pce.setChecked(c.strip_pce_header)
 
@@ -269,6 +295,8 @@ class AdvancedSettingsDialog(QDialog):
             "xbox360_format": str(self._combo_xbox360_fmt.currentData() or "iso"),
             "xbox360_strip_system_update": self._chk_x360_strip_update.isChecked(),
             "xbox360_filter_tu_by_media_id": self._chk_x360_filter_tu.isChecked(),
+            "ps3_format": str(self._combo_ps3_fmt.currentData() or "iso"),
+            "ps3_decrypt_backend": str(self._combo_ps3_backend.currentData() or "auto"),
             "deinterleave_smd": self._chk_deinterleave_smd.isChecked(),
             "strip_pce_header": self._chk_strip_pce.isChecked(),
         }

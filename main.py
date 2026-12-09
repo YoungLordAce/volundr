@@ -202,6 +202,7 @@ def collect_doctor_checks(config: PipelineConfig) -> list[tuple[str, str, str, s
         ("cdecrypt (Wii U NUS)", config.binaries.cdecrypt, "Optional: required to decrypt encrypted Wii U WUP/NUS packages"),
         ("pkg2zip (PS Vita .pkg)", config.binaries.pkg2zip, "Optional: unpacks Sony .pkg + work.bin/zRIF into Vita3K .zip"),
         ("xdelta3 (ROM Patches)", config.binaries.xdelta3, "Optional: applies .xdelta / .vcdiff disc & NDS ROM patches (IPS/BPS/UPS/PPF work built-in)"),
+        ("PS3Dec (PS3 Redump .iso)", config.binaries.ps3dec, "Optional: fast native PS3 Redump .iso decryptor (pure-Python pycryptodome fallback is built-in)"),
     ]
     for label, path_val, purpose in tool_specs:
         if path_val is not None:
@@ -242,6 +243,24 @@ def collect_doctor_checks(config: PipelineConfig) -> list[tuple[str, str, str, s
             "PS Vita TSV DB (zRIF)",
             "WARN",
             "Optional: place PSV_GAMES.tsv / PSV_DLCS.tsv in tools/psvita/ for automatic .pkg zRIF/work.bin license generation",
+        ))
+
+    ps3_dkeys_dir = config.paths.project_root / "tools" / "ps3" / "dkeys"
+    dkey_files = (
+        sorted(p for p in ps3_dkeys_dir.iterdir() if p.is_file() and p.suffix.lower() in (".dkey", ".key"))
+        if ps3_dkeys_dir.is_dir()
+        else []
+    )
+    ps3_idx = (config.paths.project_root / "tools" / "ps3" / "dkeys.txt").is_file() or (ps3_dkeys_dir / "dkeys.txt").is_file()
+    if dkey_files or ps3_idx:
+        detail = f"{len(dkey_files)} .dkey file(s)" + (" + dkeys.txt" if ps3_idx else "")
+        checks.append(("Binaries", "PS3 Disc Keys (tools/ps3/dkeys/)", "OK", detail))
+    else:
+        checks.append((
+            "Binaries",
+            "PS3 Disc Keys (tools/ps3/dkeys/)",
+            "WARN",
+            "Optional: drop Redump .dkey files alongside PS3 .iso images or into tools/ps3/dkeys/",
         ))
 
     return checks

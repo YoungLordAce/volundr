@@ -35,11 +35,13 @@ from src.binary_headers import (
 )
 from src.constants import (
     IGNORED_SIDECAR_EXTENSIONS,
+    PS3_DKEY_EXTENSIONS,
     is_ignored_metadata_file,
     is_ignored_sidecar_file,
 )
 from src.ctr_decrypt import inspect_3ds_header, inspect_cia_header
 from src.models import DetectionMethod, IdentificationResult
+from src.ps3_decrypt import is_ps3_iso_encrypted, is_valid_dkey_file
 from src.runner import run_capture
 from src.switch_bundler import (
     classify_switch_title_id,
@@ -2244,14 +2246,35 @@ def identify_single_file(
         )
     if disc_sys is not None:
         wbfs_companions = find_wbfs_split_companions(file_path) if ext == ".wbfs" else ()
+        ps3_encrypted = False
+        ps3_dkey_file: Path | None = None
+        companions = wbfs_companions
+        final_reason = disc_reason
+        if disc_sys == "ps3" and ext == ".iso":
+            try:
+                is_truncated_preview = (
+                    logical_size is not None and file_path.stat().st_size < logical_size
+                )
+            except OSError:
+                is_truncated_preview = False
+            if not is_truncated_preview:
+                ps3_encrypted = is_ps3_iso_encrypted(file_path)
+            dkey_companions = find_ps3_dkey_companions(file_path, disc_meta.product_serial)
+            if dkey_companions:
+                companions = (*companions, *dkey_companions)
+                ps3_dkey_file = dkey_companions[0]
+            if ps3_encrypted:
+                final_reason = f"{disc_reason} (encrypted Redump ISO)"
         return IdentificationResult(
             system_id=disc_sys,
             method=disc_method,
             confidence="high",
-            reason=disc_reason,
+            reason=final_reason,
             primary_file=file_path,
-            companion_files=wbfs_companions,
+            companion_files=companions,
             disc_media_type=disc_media,
+            is_encrypted_ps3=ps3_encrypted,
+            ps3_dkey_file=ps3_dkey_file,
             internal_title=disc_meta.internal_title,
             product_serial=disc_meta.product_serial,
             binary_disc_number=disc_meta.disc_number,
@@ -2871,6 +2894,43 @@ _PS3_TITLE_ID_RE = re.compile(
     r"(?<![A-Za-z0-9])((?:BL|BC|NP)[A-Z]{2}\d{5}|[A-Z]{4}\d{5})(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+
+
+def find_ps3_dkey_companions(iso_path: Path, product_serial: str | None = None) -> tuple[Path, ...]:
+    """Find any companion `.dkey` / `.key` disc key file next to a PlayStation 3 `.iso`."""
+    parent = iso_path.resolve().parent
+    if not parent.is_dir():
+        return ()
+    candidates: list[Path] = []
+    stem = iso_path.stem
+    for suffix in (".dkey", ".key"):
+        hit = _find_case_insensitive_file(parent, f"{stem}{suffix}")
+        if hit is not None and is_valid_dkey_file(hit):
+            candidates.append(hit.resolve())
+    if product_serial:
+        serial_clean = product_serial.strip()
+        serial_compact = re.sub(r"[^A-Za-z0-9]", "", serial_clean)
+        for ser in dict.fromkeys((serial_clean, serial_compact)):
+            if not ser:
+                continue
+            for suffix in (".dkey", ".key"):
+                hit = _find_case_insensitive_file(parent, f"{ser}{suffix}")
+                if hit is not None and is_valid_dkey_file(hit):
+                    candidates.append(hit.resolve())
+
+    # Fallback for extracted single-game archives where the `.dkey` filename differs slightly
+    if not candidates:
+        try:
+            dir_files = [e for e in parent.iterdir() if e.is_file()]
+            isos = [e for e in dir_files if e.suffix.lower() == ".iso"]
+            dkeys = [e for e in dir_files if e.suffix.lower() in PS3_DKEY_EXTENSIONS and is_valid_dkey_file(e)]
+            if len(isos) == 1 and len(dkeys) == 1:
+                candidates.append(dkeys[0].resolve())
+        except OSError:
+            pass
+
+    iso_res = iso_path.resolve()
+    return tuple(dict.fromkeys(c for c in candidates if c.is_file() and c != iso_res))
 
 
 def _find_ps3_rap_companions(pkg_path: Path, content_id: str | None = None) -> tuple[Path, ...]:

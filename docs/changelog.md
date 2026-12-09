@@ -3,6 +3,15 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [Unreleased]
+
+### Added
+- **PlayStation 3 Redump Encrypted `.iso` Decryption (`src/ps3_decrypt.py`, `src/identifier.py`, `src/keys_manager.py`, `src/watcher.py`, `src/converter.py`, `src/router.py`, `src/gui/dialogs.py`, `src/gui/setup_wizard.py`, `src/web/`, `setup_volundr.py`, `volundr-tools`):**
+  - Added automatic PS3 Redump `.iso` encryption detection (sector-0 region table + `LIC.DAT` / `EBOOT.BIN` plaintext verification) and post-decryption key mismatch validation.
+  - Added pluggable decryption backends (`[conversion].ps3_decrypt_backend = "auto" | "tonyp7" | "redrrx" | "python"`): native `tonyp7/PS3Dec` (primary default), `Redrrx/ps3dec` adapter, and a built-in zero-dependency pure-Python `pycryptodome` AES-128-CBC fallback.
+  - Added `.dkey` disc key resolution (sibling `<Game>.dkey`, archive-bundled `.dkey`, `tools/ps3/dkeys/<Serial>.dkey`, and consolidated `dkeys.txt`), watcher companion claiming, **Tools & Keys** `.dkey` drop/import support, and `ps3/_encrypted/` routing with `action_required` notices when a matching `.dkey` is missing.
+  - Added configurable `[conversion].ps3_format` (`"iso"` decrypted ISO, `"jb"` extracted `PS3_GAME/` folder, or `"chd"` via `chdman createdvd`) across `config.example.toml`, `config.docker.example.toml`, `VOLUNDR_PS3_*` env overrides, Desktop GUI Advanced Settings, and Web UI Settings.
+
 ## [0.8.0] - 2026-12-07
 
 ### Added

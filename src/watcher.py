@@ -36,6 +36,7 @@ from src.config_loader import (
 from src.constants import (
     IGNORED_FILENAMES,
     IGNORED_SIDECAR_EXTENSIONS,
+    PS3_DKEY_EXTENSIONS,
     SIBLING_TEMP_MARKER_SUFFIXES,
     SUPPORTED_ARCHIVE_EXTENSIONS,
     TEMP_DOWNLOAD_SUFFIXES,
@@ -53,6 +54,7 @@ from src.identifier import (
     UNAMBIGUOUS_EXTENSION_MAP,
     _find_pkg_license_companions,
     find_cue_sidecar_companions,
+    find_ps3_dkey_companions,
     find_wbfs_split_companions,
     parse_ccd_companions,
     parse_cue_tracks,
@@ -269,6 +271,20 @@ def find_claiming_descriptor_in_dir(track_file: Path, directory: Path) -> Path |
             pass
         return (directory / f"{track_file.stem}.wbfs").resolve()
 
+    # 2b. PS3 `.dkey` / `.key` dropped alongside a sibling `.iso` -> claim under the `.iso`
+    if ext in PS3_DKEY_EXTENSIONS:
+        stem_low = track_file.stem.lower()
+        try:
+            iso_entries = [e for e in directory.iterdir() if e.is_file() and e.suffix.lower() == ".iso"]
+        except OSError:
+            iso_entries = []
+        for entry in iso_entries:
+            if entry.stem.lower() == stem_low:
+                return entry.resolve()
+        if len(iso_entries) == 1:
+            return iso_entries[0].resolve()
+        return None
+
     # 3. Optical disc tracks & sidecars -> claiming `.cue`, `.gdi`, `.ccd`, `.mds`, or `.pkg`
     if ext not in (".bin", ".raw", ".img", ".iso", ".wav", ".mdf", ".sub", ".sbi", ".lsd", ".ccd"):
         return None
@@ -340,7 +356,7 @@ def probe_target_snapshot(target: Path) -> tuple[bool, tuple[int, int]]:
             return False, (0, 0)
 
         ext = target.suffix.lower()
-        if ext not in VALID_TARGET_EXTENSIONS and not is_archive(target):
+        if ext not in VALID_TARGET_EXTENSIONS and not is_archive(target) and not is_recognized_key_or_tsv_drop(target):
             return False, (0, 0)
 
         # Multi-volume split archive (`.part01.rar`, `.rar`+`.r00`, `.7z.001`/`.zip.001`):
@@ -384,6 +400,11 @@ def probe_target_snapshot(target: Path) -> tuple[bool, tuple[int, int]]:
         if ext == ".pkg":
             all_parts = [target, *_find_pkg_license_companions(target)]
             return _verify_all_parts_unlocked(all_parts)
+
+        if ext == ".iso":
+            dkey_parts = find_ps3_dkey_companions(target)
+            if dkey_parts:
+                return _verify_all_parts_unlocked([target, *dkey_parts])
 
         try:
             size = target.stat().st_size

@@ -525,7 +525,7 @@ class GuiAndSettingsTests(unittest.TestCase):
                     from src.gui.theme import fit_window_to_screen
 
                     kdlg = KeysManagerDialog(cfg_file, platform_key=cfg.platform_key, parent=win)
-                    self.assertEqual(len(kdlg.panel._slot_widgets), 4)
+                    self.assertEqual(len(kdlg.panel._slot_widgets), 5)
                     self.assertIsInstance(kdlg.panel._slots_scroll, QScrollArea)
                     kdlg.close()
 
