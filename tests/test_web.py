@@ -301,6 +301,88 @@ class WebServerApiTests(unittest.TestCase):
                     self.assertEqual(ver_js.status_code, 200)
                     self.assertIn("immutable", ver_js.headers.get("cache-control", ""))
 
+    def test_custom_forge_api_delete_guard_and_409_lockout(self) -> None:
+        import time
+        from fastapi.testclient import TestClient
+        from src.web import create_app
+
+        # Minimal valid interleaved Sega Genesis .smd (512-byte header + 16 KiB block)
+        hdr = bytearray(512)
+        hdr[8], hdr[9], hdr[10] = 0xAA, 0xBB, 0x06
+        lin = bytearray(16384)
+        lin[0x100:0x110] = b"SEGA GENESIS    "
+        smd_bytes = bytes(hdr) + bytes(lin[1::2]) + bytes(lin[0::2])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path, _watch, lib_dir = _make_temp_config(Path(tmp))
+            gen_dir = lib_dir / "genesis"
+            gen_dir.mkdir(parents=True, exist_ok=True)
+            (gen_dir / "Sonic.smd").write_bytes(smd_bytes)
+
+            with mock.patch.dict(os.environ, _clean_volundr_env(), clear=True):
+                app = create_app(cfg_path, auto_watch=False)
+                with TestClient(app) as client:
+                    # 1. Browse & scan library
+                    br = client.get("/api/custom-forge/browse")
+                    self.assertEqual(br.status_code, 200)
+                    self.assertTrue(any(d["name"] == "genesis" for d in br.json()["dirs"]))
+
+                    sc = client.post("/api/custom-forge/scan", json={"target_dir": str(lib_dir)})
+                    self.assertEqual(sc.status_code, 200)
+                    deadline = time.time() + 10.0
+                    snap = {}
+                    while time.time() < deadline:
+                        snap = client.get("/api/custom-forge/status").json()
+                        if snap.get("phase") == "idle" and snap.get("scan") is not None:
+                            break
+                        time.sleep(0.05)
+                    self.assertIsNotNone(snap.get("scan"))
+                    act_items = [i for i in snap["scan"]["items"] if i["status"] == "actionable"]
+                    self.assertEqual(len(act_items), 1)
+                    item_id = act_items[0]["item_id"]
+
+                    # 2. Delete policy without confirm_delete=True must be rejected (HTTP 400)
+                    bad_del = client.post(
+                        "/api/custom-forge/start",
+                        json={
+                            "item_ids": [item_id],
+                            "options": {"original_policy": "delete"},
+                            "confirm_delete": False,
+                        },
+                    )
+                    self.assertEqual(bad_del.status_code, 400)
+
+                    # 3. Execute Custom Forge (backup policy) and verify persisted last_result summary
+                    run_r = client.post(
+                        "/api/custom-forge/start",
+                        json={
+                            "item_ids": [item_id],
+                            "options": {"original_policy": "backup"},
+                        },
+                    )
+                    self.assertEqual(run_r.status_code, 200)
+                    deadline = time.time() + 10.0
+                    while time.time() < deadline:
+                        st = client.get("/api/custom-forge/status").json()
+                        if st.get("phase") == "idle" and st.get("last_result") is not None:
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(st["last_result"]["forged_count"], 1)
+                    self.assertTrue((gen_dir / "Sonic.md").is_file())
+
+                    # 4. Session summary reset endpoint works
+                    rst = client.post("/api/summary/reset")
+                    self.assertEqual(rst.status_code, 200)
+                    self.assertEqual(rst.json()["session_summary"]["forged_count"], 0)
+
+                    # 5. HTTP 409 Conflict lockout when Custom Forge is active
+                    app.state.runtime._custom_forge_active = True
+                    try:
+                        self.assertEqual(client.post("/api/watch/start").status_code, 409)
+                        self.assertEqual(client.post("/api/scan").status_code, 409)
+                    finally:
+                        app.state.runtime._custom_forge_active = False
+
 
 if __name__ == "__main__":
     unittest.main()

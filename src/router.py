@@ -1743,6 +1743,25 @@ def _finalize_sources(
     return "skipped (no actionable ROMs found)"
 
 
+def _measure_path_bytes(path: Path) -> int:
+    """Return total byte size of a file or directory tree (0 on OSError)."""
+    try:
+        if path.is_file():
+            return path.stat().st_size
+        if path.is_dir():
+            total = 0
+            for root, _dirs, files in os.walk(path):
+                for fname in files:
+                    try:
+                        total += (Path(root) / fname).stat().st_size
+                    except OSError:
+                        pass
+            return total
+    except OSError:
+        pass
+    return 0
+
+
 def _build_routing_outcome(
     sources: list[Path],
     config: PipelineConfig,
@@ -1762,6 +1781,9 @@ def _build_routing_outcome(
     errs = list(item_errors or ())
     if errs and not routed_files and not quarantined_files and not deferred_notes and not skipped_notes:
         raise RoutingError("; ".join(errs))
+
+    source_bytes = sum(_measure_path_bytes(s) for s in sources)
+    output_bytes = 0 if dry_run else sum(_measure_path_bytes(rf) for rf in routed_files)
 
     unique_m3u = tuple(dict.fromkeys(m3u_files))
     unique_sup = tuple(dict.fromkeys(superseded_files))
@@ -1792,6 +1814,8 @@ def _build_routing_outcome(
         user_notices=notices,
         action_required=action_required,
         item_errors=tuple(errs),
+        source_bytes=source_bytes,
+        output_bytes=output_bytes,
     )
 
 

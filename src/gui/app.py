@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSplitter,
@@ -63,6 +64,7 @@ from src.config_loader import (
     resolve_local_path,
     save_basic_settings,
 )
+from src.gui.custom_forge_tab import CustomForgeTab
 from src.gui.dialogs import AdvancedSettingsDialog, UpdateDialog
 from src.gui.keys_panel import KeysManagerDialog
 from src.gui.mod_sync_tab import ModSyncTab
@@ -76,9 +78,10 @@ from src.gui.theme import (
     fit_window_to_screen,
 )
 from src.gui.updater import UpdateCheckResult, check_for_updates
+from src.library_forge import format_bytes_human
 from src.models import PipelineConfig, PostProcessAction, RoutingOutcome
 from src.router import execute_ingestion_batch
-from src.runner import terminate_active_subprocesses
+from src.runner import ToolProgressUpdate, capture_stream_progress, terminate_active_subprocesses
 from src.shortcuts import create_volundr_shortcuts
 from src.watcher import (
     PipelineWatcher,
@@ -107,6 +110,7 @@ class _GuiSignals(QObject):
     drop_batch_finished = Signal()
     watcher_stopped = Signal()
     update_checked = Signal(object)       # UpdateCheckResult
+    progress_updated = Signal(dict)       # live Forge & Activity progress payload
 
 
 class _ForgeDropTab(QWidget):
@@ -243,6 +247,13 @@ class VolundrMainWindow(QMainWindow):
         self._drop_worker_lock = threading.Lock()
         self._quitting = False
         self._tray_hint_shown = False
+        self._custom_forge_busy = False
+        self._resume_watch_after_custom_forge = False
+        self._session_forged = 0
+        self._session_quarantined = 0
+        self._session_errors = 0
+        self._session_source_bytes = 0
+        self._session_output_bytes = 0
 
         self._signals = _GuiSignals(self)
         self._signals.event_logged.connect(self._on_event_logged)
@@ -254,6 +265,7 @@ class VolundrMainWindow(QMainWindow):
         self._signals.drop_batch_finished.connect(self._on_drop_batch_finished)
         self._signals.watcher_stopped.connect(self._on_watcher_stopped)
         self._signals.update_checked.connect(self._on_background_update_checked)
+        self._signals.progress_updated.connect(self._on_forge_progress_updated)
 
         self._copy_log_reset_timer = QTimer(self)
         self._copy_log_reset_timer.setSingleShot(True)
@@ -362,6 +374,15 @@ class VolundrMainWindow(QMainWindow):
 
         self._tabs = QTabWidget()
         self._tabs.addTab(self._build_watch_tab(), "Forge && Activity")
+        self._custom_forge_tab = CustomForgeTab(
+            self.config,
+            settings=self._ui_settings,
+            can_start_check=self._check_custom_forge_can_start,
+            parent=self,
+        )
+        self._custom_forge_tab.busy_changed.connect(self._on_custom_forge_busy_changed)
+        self._custom_forge_tab.log_event.connect(self._append_log)
+        self._tabs.addTab(self._custom_forge_tab, "Custom Forge")
         self._patcher_tab = PatcherTab(self.config, settings=self._ui_settings, parent=self)
         self._patcher_tab.outcome_received.connect(self._on_outcome_received)
         self._patcher_tab.log_event.connect(self._append_log)
@@ -388,6 +409,35 @@ class VolundrMainWindow(QMainWindow):
         self._info_strip.setObjectName("InfoStrip")
         self._info_strip.setWordWrap(True)
         layout.addWidget(self._info_strip)
+
+        # Retrofitted live Forge & Activity progress bar (hidden when idle)
+        self._forge_progress_wrap = QWidget()
+        self._forge_progress_wrap.setVisible(False)
+        fp_layout = QVBoxLayout(self._forge_progress_wrap)
+        fp_layout.setContentsMargins(0, 0, 0, 0)
+        fp_layout.setSpacing(3)
+        self._forge_progress_bar = QProgressBar()
+        self._forge_progress_bar.setRange(0, 1000)
+        self._forge_progress_bar.setValue(0)
+        self._forge_progress_bar.setTextVisible(False)
+        self._forge_progress_bar.setFixedHeight(8)
+        fp_layout.addWidget(self._forge_progress_bar)
+        self._forge_progress_label = QLabel("")
+        self._forge_progress_label.setStyleSheet("color: #93c5fd; font-size: 12px;")
+        fp_layout.addWidget(self._forge_progress_label)
+        layout.addWidget(self._forge_progress_wrap)
+
+        # Compact Session Forge Summary strip
+        sess_row = QHBoxLayout()
+        sess_row.setSpacing(8)
+        self._lbl_session_summary = QLabel("Session: 0 forged · 0 quarantined · 0 errors")
+        self._lbl_session_summary.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        sess_row.addWidget(self._lbl_session_summary, stretch=1)
+        btn_reset_sess = QPushButton("Reset")
+        btn_reset_sess.setObjectName("CompactBtn")
+        btn_reset_sess.clicked.connect(self._reset_session_summary)
+        sess_row.addWidget(btn_reset_sess)
+        layout.addLayout(sess_row)
 
         splitter = QSplitter(Qt.Orientation.Vertical)
 
@@ -715,7 +765,7 @@ class VolundrMainWindow(QMainWindow):
             self.start_watching()
 
     def start_watching(self) -> None:
-        if self._watching or self._scanning:
+        if self._watching or self._scanning or self._custom_forge_busy:
             return
         overlap_err = check_watch_library_overlap(
             self.config.paths.watch_dir, self.config.paths.library_root
@@ -730,6 +780,7 @@ class VolundrMainWindow(QMainWindow):
             on_outcome=lambda outcome: self._signals.outcome_received.emit(outcome),
             on_error=lambda path, exc: self._signals.error_received.emit(path.name, str(exc)),
             on_job_start=lambda src, det: self._signals.job_started.emit(src, det),
+            on_progress=lambda p: self._signals.progress_updated.emit(p),
         )
         watcher.start_background(scan_existing=True)
         self._watcher = watcher
@@ -765,7 +816,7 @@ class VolundrMainWindow(QMainWindow):
         self._refresh_state_ui()
 
     def trigger_scan_once(self) -> None:
-        if self._scanning:
+        if self._scanning or self._custom_forge_busy:
             return
         if self._watching:
             self._append_log("Watcher is already active — newly dropped files are processed automatically.")
@@ -789,6 +840,7 @@ class VolundrMainWindow(QMainWindow):
                     on_outcome=lambda o: self._signals.outcome_received.emit(o),
                     on_error=lambda p, e: self._signals.error_received.emit(p.name, str(e)),
                     on_job_start=lambda src, det: self._signals.job_started.emit(src, det),
+                    on_progress=lambda p: self._signals.progress_updated.emit(p),
                 )
                 self._signals.scan_finished.emit(len(outcomes), errs)
             except Exception as exc:
@@ -799,6 +851,7 @@ class VolundrMainWindow(QMainWindow):
 
     def _on_scan_finished(self, count: int, errors: int) -> None:
         self._scanning = False
+        self._forge_progress_wrap.setVisible(False)
         self._clear_dangling_in_progress_rows()
         if count == 0 and errors == 0:
             self._append_log("One-shot scan complete: no actionable ROMs found in drop folder.")
@@ -808,6 +861,9 @@ class VolundrMainWindow(QMainWindow):
 
     def handle_dropped_paths(self, raw_paths: list[Path]) -> None:
         """Accept ROM files, archives, or folders dragged onto Forge & Activity and forge them."""
+        if self._custom_forge_busy:
+            self._append_log("Ignored drag-and-drop while Custom Forge is running.")
+            return
         normalized = _normalize_dropped_paths(raw_paths)
         if not normalized:
             return
@@ -939,14 +995,38 @@ class VolundrMainWindow(QMainWindow):
                     )
 
                     try:
-                        outcome = execute_ingestion_batch(
-                            batch_kind,
-                            existing,
-                            active_cfg,
-                            dry_run=False,
-                            keep_source=keep_source,
-                            platform_hint=platform_hint,
-                        )
+                        def _on_drop_tick(upd: ToolProgressUpdate, _idx=idx, _tot=total_jobs, _lbl=src_label) -> None:
+                            det = f"{upd.tool_label} {upd.percent:.0f}%" if upd.percent is not None else upd.tool_label
+                            self._signals.progress_updated.emit({
+                                "active": True,
+                                "mode": "drop",
+                                "current_index": _idx,
+                                "total_items": _tot,
+                                "current_label": _lbl,
+                                "tool_detail": det,
+                                "tool_percent": upd.percent,
+                                "overall_percent": (((_idx - 1) + ((upd.percent or 0.0) / 100.0)) / max(1, _tot)) * 100.0,
+                            })
+
+                        self._signals.progress_updated.emit({
+                            "active": True,
+                            "mode": "drop",
+                            "current_index": idx,
+                            "total_items": total_jobs,
+                            "current_label": src_label,
+                            "tool_detail": "Forging...",
+                            "tool_percent": None,
+                            "overall_percent": ((idx - 1) / max(1, total_jobs)) * 100.0,
+                        })
+                        with capture_stream_progress(_on_drop_tick):
+                            outcome = execute_ingestion_batch(
+                                batch_kind,
+                                existing,
+                                active_cfg,
+                                dry_run=False,
+                                keep_source=keep_source,
+                                platform_hint=platform_hint,
+                            )
                         if outcome.keys_installed:
                             try:
                                 active_cfg = load_config(
@@ -967,6 +1047,7 @@ class VolundrMainWindow(QMainWindow):
         self._clear_dangling_in_progress_rows()
         if self._drop_queue.empty():
             self._drop_forging = False
+            self._forge_progress_wrap.setVisible(False)
             self._refresh_state_ui()
         else:
             self._ensure_drop_worker_running()
@@ -1077,6 +1158,16 @@ class VolundrMainWindow(QMainWindow):
         self._add_result_row(source_label, "FORGING...", detail, "#60a5fa", in_progress=True)
 
     def _on_outcome_received(self, outcome: RoutingOutcome) -> None:
+        if outcome.routed_files:
+            self._session_forged += len(outcome.routed_files)
+            self._session_source_bytes += outcome.source_bytes
+            self._session_output_bytes += outcome.output_bytes
+        if outcome.quarantined_files:
+            self._session_quarantined += len(outcome.quarantined_files)
+        if outcome.item_errors:
+            self._session_errors += len(outcome.item_errors)
+        self._refresh_session_summary()
+
         src_label = outcome.source_path.name
         if outcome.additional_sources:
             src_label = f"{src_label} (+{len(outcome.additional_sources)})"
@@ -1132,6 +1223,8 @@ class VolundrMainWindow(QMainWindow):
             self._append_log(f"• {src_label}: {outcome.post_action_taken}")
 
     def _on_error_received(self, item_name: str, error_text: str) -> None:
+        self._session_errors += 1
+        self._refresh_session_summary()
         self._add_result_row(item_name, "ERROR", error_text, "#f87171")
         self._append_log(f"✖ ERROR ({item_name}): {error_text}")
         self._notify("Völundr — Error", f"{item_name}: {error_text}", warning=True)
@@ -1284,6 +1377,7 @@ class VolundrMainWindow(QMainWindow):
 
         self.config = reloaded
         ensure_local_directories(self.config)
+        self._custom_forge_tab.set_config(self.config)
         self._patcher_tab.set_config(self.config)
         self._mod_sync_tab.set_config(self.config)
         self._populate_settings_from_config()
@@ -1367,6 +1461,19 @@ class VolundrMainWindow(QMainWindow):
         """Spawn a fresh GUI instance and cleanly exit this process."""
         main_py = self.config.paths.project_root / "main.py"
         cmd = [sys.executable, str(main_py), "--config", str(self.config.config_path), "gui"]
+        if self._custom_forge_tab.is_busy():
+            reply = QMessageBox.question(
+                self,
+                "Custom Forge Running",
+                "Custom Forge is still running. Cancel it and quit Völundr?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self._custom_forge_tab.cancel_active()
+
         self._quitting = True
         self._shutdown_cleanup()
         subprocess.Popen(cmd, cwd=str(self.config.paths.project_root))
@@ -1441,7 +1548,76 @@ class VolundrMainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Shortcut Creation Failed", str(exc))
 
+    def _check_custom_forge_can_start(self) -> str | None:
+        if self._scanning or self._drop_forging:
+            return "Wait for the active Forge Now / drag-and-drop job to finish before starting Custom Forge."
+        return None
+
+    def _on_custom_forge_busy_changed(self, active: bool) -> None:
+        self._custom_forge_busy = active
+        if active:
+            self._resume_watch_after_custom_forge = self._watching
+            if self._watching:
+                self.stop_watching()
+            self._append_log("Auto Forge & drop scanning paused while Custom Forge is running.")
+        else:
+            if self._resume_watch_after_custom_forge:
+                self._resume_watch_after_custom_forge = False
+                self.start_watching()
+        self._refresh_info_strip()
+        self._refresh_state_ui()
+
+    def _on_forge_progress_updated(self, payload: dict) -> None:
+        active = bool(payload.get("active"))
+        if not active:
+            self._forge_progress_wrap.setVisible(False)
+            self._forge_progress_bar.setRange(0, 1000)
+            self._forge_progress_bar.setValue(0)
+            return
+        self._forge_progress_wrap.setVisible(True)
+        pct = payload.get("overall_percent")
+        if pct is None:
+            self._forge_progress_bar.setRange(0, 0)
+        else:
+            self._forge_progress_bar.setRange(0, 1000)
+            self._forge_progress_bar.setValue(int(min(1000, max(0, float(pct) * 10))))
+        cur_idx = int(payload.get("current_index") or 1)
+        tot_items = int(payload.get("total_items") or 1)
+        lbl = str(payload.get("current_label") or "")
+        det = str(payload.get("tool_detail") or "")
+        det_part = f" ({det})" if det else ""
+        self._forge_progress_label.setText(f"[{cur_idx}/{tot_items}] {lbl}{det_part}")
+
+    def _reset_session_summary(self) -> None:
+        self._session_forged = 0
+        self._session_quarantined = 0
+        self._session_errors = 0
+        self._session_source_bytes = 0
+        self._session_output_bytes = 0
+        self._refresh_session_summary()
+
+    def _refresh_session_summary(self) -> None:
+        saved = max(0, self._session_source_bytes - self._session_output_bytes)
+        if self._session_source_bytes > 0:
+            pct = (saved / self._session_source_bytes) * 100.0
+            size_part = (
+                f" · {format_bytes_human(self._session_source_bytes)} → "
+                f"{format_bytes_human(self._session_output_bytes)} · "
+                f"Saved {format_bytes_human(saved)} ({pct:.0f}%)"
+            )
+        else:
+            size_part = ""
+        self._lbl_session_summary.setText(
+            f"Session: {self._session_forged} forged{size_part} · "
+            f"{self._session_quarantined} quarantined · {self._session_errors} errors"
+        )
+
     def _refresh_info_strip(self) -> None:
+        if self._custom_forge_busy:
+            self._info_strip.setText(
+                "<span style='color:#fbbf24;'><b>Auto Forge &amp; drop scanning are paused while Custom Forge is running.</b></span>"
+            )
+            return
         self._info_strip.setText(
             f"<b>Drop Folder:</b> {self.config.paths.watch_dir} &nbsp;&nbsp;|&nbsp;&nbsp; "
             f"<b>Library:</b> {self.config.paths.library_root} &nbsp;&nbsp;|&nbsp;&nbsp; "
@@ -1449,7 +1625,13 @@ class VolundrMainWindow(QMainWindow):
         )
 
     def _refresh_state_ui(self) -> None:
-        if self._scanning or (self._drop_forging and not self._watching):
+        if self._custom_forge_busy:
+            self._status_indicator.set_state("scanning")
+            self._btn_toggle_watch.setEnabled(False)
+            self._btn_scan.setEnabled(False)
+            icon = self._icon_watching
+            tooltip = f"Völundr v{__version__} — Custom Forge running..."
+        elif self._scanning or (self._drop_forging and not self._watching):
             self._status_indicator.set_state("scanning")
             self._btn_toggle_watch.setEnabled(False)
             self._btn_scan.setEnabled(False)
@@ -1488,7 +1670,8 @@ class VolundrMainWindow(QMainWindow):
             self._tray.setIcon(icon)
             self._tray.setToolTip(tooltip)
             self._act_tray_watch.setText("Pause Forge" if self._watching else "Auto Forge")
-            self._act_tray_scan.setEnabled(not self._watching and not self._scanning)
+            self._act_tray_watch.setEnabled(not self._custom_forge_busy)
+            self._act_tray_scan.setEnabled(not self._watching and not self._scanning and not self._custom_forge_busy)
 
     # --------------------------------------------------------------------------
     # Close-to-Tray & Clean Shutdown
@@ -1511,6 +1694,19 @@ class VolundrMainWindow(QMainWindow):
                     4000,
                 )
             return
+
+        if self._custom_forge_tab.is_busy():
+            reply = QMessageBox.question(
+                self,
+                "Custom Forge Running",
+                "Custom Forge is still running. Cancel it and quit Völundr?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self._custom_forge_tab.cancel_active()
 
         self._quitting = True
         self._shutdown_cleanup()
@@ -1536,6 +1732,19 @@ class VolundrMainWindow(QMainWindow):
             self._tray = None
 
     def quit_application(self) -> None:
+        if self._custom_forge_tab.is_busy():
+            reply = QMessageBox.question(
+                self,
+                "Custom Forge Running",
+                "Custom Forge is still running. Cancel it and quit Völundr?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self._custom_forge_tab.cancel_active()
+
         self._quitting = True
         self._shutdown_cleanup()
         self.hide()

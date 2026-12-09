@@ -3,20 +3,88 @@
 from __future__ import annotations
 
 from collections import deque
+import contextlib
+from dataclasses import dataclass
 import functools
 import importlib
 import importlib.util
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
 import time
-from typing import Callable
+from typing import Callable, Iterator
 
 
 class SubprocessExecutionError(RuntimeError):
     """Raised when an external CLI binary fails to launch, times out, or exits non-zero."""
+
+
+@dataclass(frozen=True, slots=True)
+class ToolProgressUpdate:
+    """Live progress snapshot emitted from a running conversion/archive tool."""
+
+    tool_label: str
+    raw_line: str
+    percent: float | None = None  # 0.0..100.0 when parseable from tool output
+
+
+_TOOL_PERCENT_RE = re.compile(r"(?<![A-Za-z0-9_.])(\d{1,3}(?:\.\d+)?)\s*%")
+_STREAM_PROGRESS_LOCAL = threading.local()
+
+
+def _parse_tool_percent(line: str) -> float | None:
+    """
+    Extract a `0.0..100.0` percentage from subprocess output lines (`chdman`, `DolphinTool`,
+    `7z`, `zarchive`, `psxpackager`, `PS3Dec`, etc.). Returns `None` if not present.
+    """
+    if not line or "nan%" in line.lower():
+        return None
+    matches = _TOOL_PERCENT_RE.findall(line)
+    if not matches:
+        return None
+    try:
+        val = float(matches[-1])
+    except ValueError:
+        return None
+    if 0.0 <= val <= 100.0:
+        return val
+    return None
+
+
+@contextlib.contextmanager
+def capture_stream_progress(
+    callback: Callable[[ToolProgressUpdate], None] | None,
+) -> Iterator[None]:
+    """
+    Bind a thread-local progress callback for the current worker thread so `run_streaming()`,
+    `run_psxpackager()`, and pure-Python converters emit live `ToolProgressUpdate` events
+    without threading callbacks through every converter signature.
+    """
+    prev = getattr(_STREAM_PROGRESS_LOCAL, "callback", None)
+    _STREAM_PROGRESS_LOCAL.callback = callback
+    try:
+        yield
+    finally:
+        _STREAM_PROGRESS_LOCAL.callback = prev
+
+
+def emit_stream_progress(
+    tool_label: str,
+    raw_line: str,
+    percent: float | None = None,
+) -> None:
+    """Emit a `ToolProgressUpdate` to the active thread-local callback, if any."""
+    cb = getattr(_STREAM_PROGRESS_LOCAL, "callback", None)
+    if cb is None:
+        return
+    pct = percent if percent is not None else _parse_tool_percent(raw_line)
+    try:
+        cb(ToolProgressUpdate(tool_label=tool_label, raw_line=raw_line, percent=pct))
+    except Exception:
+        pass
 
 
 _ACTIVE_PROCS_LOCK = threading.Lock()
@@ -219,6 +287,23 @@ def run_streaming(
                 return True
         return False
 
+    tool_name = Path(cmd[0]).stem or status_label
+    last_emit_ts = 0.0
+
+    def _emit_progress(line: str) -> None:
+        nonlocal last_emit_ts
+        cb = getattr(_STREAM_PROGRESS_LOCAL, "callback", None)
+        if cb is None:
+            return
+        pct = _parse_tool_percent(line)
+        now = time.monotonic()
+        if last_emit_ts == 0.0 or (now - last_emit_ts) >= 0.2 or (pct is not None and pct >= 100.0):
+            last_emit_ts = now
+            try:
+                cb(ToolProgressUpdate(tool_label=tool_name, raw_line=line, percent=pct))
+            except Exception:
+                pass
+
     def _consume_stream(update_cb: Callable[[str], None]) -> None:
         assert proc.stdout is not None
         buf = b""
@@ -244,6 +329,7 @@ def run_streaming(
                 if text:
                     tail_lines.append(text)
                     update_cb(text)
+                    _emit_progress(text)
                     if _check_abort(text):
                         return
         if buf:
@@ -251,6 +337,7 @@ def run_streaming(
             if rem:
                 tail_lines.append(rem)
                 update_cb(rem)
+                _emit_progress(rem)
                 _check_abort(rem)
 
     interrupted = False
@@ -324,6 +411,22 @@ def run_psxpackager(
     tail_lines: deque[str] = deque(maxlen=30)
     log_offsets: dict[Path, int] = {}
     use_rich_live = has_rich() and _stdout_is_tty()
+    tool_name = Path(cmd[0]).stem or "psxpackager"
+    last_emit_ts = 0.0
+
+    def _emit_psx_progress(line: str) -> None:
+        nonlocal last_emit_ts
+        cb = getattr(_STREAM_PROGRESS_LOCAL, "callback", None)
+        if cb is None:
+            return
+        pct = _parse_tool_percent(line)
+        now = time.monotonic()
+        if last_emit_ts == 0.0 or (now - last_emit_ts) >= 0.2 or (pct is not None and pct >= 100.0):
+            last_emit_ts = now
+            try:
+                cb(ToolProgressUpdate(tool_label=tool_name, raw_line=line, percent=pct))
+            except Exception:
+                pass
 
     def _drain_logs(update_cb: Callable[[str], None]) -> None:
         for log_file in sorted(work_dir.glob("*.log")):
@@ -342,6 +445,7 @@ def run_psxpackager(
                 if line:
                     tail_lines.append(line)
                     update_cb(line)
+                    _emit_psx_progress(line)
 
     popen_kwargs: dict[str, object] = {
         "cwd": str(work_dir.resolve()),

@@ -326,6 +326,46 @@ code {
 .log-warn { color: #fbbf24; }
 .log-error { color: #f87171; }
 
+/* Custom Forge & Retrofitted Progress / Session Summary */
+.forge-progress-box { margin: 6px 0 8px 0; }
+.session-summary-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-bottom: 10px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+.cf-options-card {
+  margin-top: 10px;
+  padding: 10px 12px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.cf-options-card summary { cursor: pointer; font-weight: 600; color: #cbd5eb; }
+.cf-warn-banner {
+  margin-top: 8px;
+  padding: 8px 12px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  border-radius: 8px;
+  color: #fde68a;
+  font-size: 12.5px;
+}
+.cf-summary-card {
+  margin-top: 10px;
+  padding: 10px 14px;
+  background: rgba(30, 58, 138, 0.22);
+  border: 1px solid rgba(59, 130, 246, 0.45);
+  border-radius: 8px;
+  font-size: 13px;
+}
+
 /* Key Slots Grid */
 .key-grid {
   display: grid;

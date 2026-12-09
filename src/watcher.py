@@ -71,7 +71,7 @@ from src.router import (
     group_ingestion_batches,
     probe_multidisc_source_title,
 )
-from src.runner import terminate_active_subprocesses
+from src.runner import ToolProgressUpdate, capture_stream_progress, terminate_active_subprocesses
 from src.switch_bundler import (
     SwitchContentRole,
     SwitchSourceInfo,
@@ -954,12 +954,14 @@ class PipelineWatcher:
         on_outcome: Callable[[RoutingOutcome], None] | None = None,
         on_error: Callable[[Path, Exception], None] | None = None,
         on_job_start: Callable[[str, str], None] | None = None,
+        on_progress: Callable[[dict[str, object]], None] | None = None,
     ) -> None:
         self.config = config
         self._log = on_event_log or (lambda _msg: None)
         self._on_outcome = on_outcome or (lambda _out: None)
         self._on_error = on_error or (lambda _p, _e: None)
         self._on_job_start = on_job_start or (lambda _src, _detail: None)
+        self._on_progress = on_progress
 
         self.job_queue: queue.Queue[tuple[str, tuple[Path, ...]] | None] = queue.Queue()
         self._lock = threading.Lock()
@@ -1496,7 +1498,44 @@ class PipelineWatcher:
                     self._on_job_start(src_label, "Forging in progress...")
                 except Exception:
                     pass
-                outcome = execute_ingestion_batch(batch_kind, existing, self.config, dry_run=False)
+                pending_after = self.job_queue.qsize()
+                batch_bytes = sum(_batch_path_bytes(p) for p in existing)
+
+                def _emit_watch_progress(
+                    *,
+                    active: bool,
+                    tool_detail: str = "",
+                    tool_percent: float | None = None,
+                    overall_percent: float | None = None,
+                ) -> None:
+                    if self._on_progress is None:
+                        return
+                    try:
+                        self._on_progress({
+                            "active": active,
+                            "mode": "watch",
+                            "current_index": 1,
+                            "total_items": 1 + pending_after,
+                            "pending_count": pending_after,
+                            "bytes_done": 0 if active else batch_bytes,
+                            "bytes_total": batch_bytes,
+                            "current_label": src_label,
+                            "tool_detail": tool_detail,
+                            "tool_percent": tool_percent,
+                            "overall_percent": overall_percent if overall_percent is not None else tool_percent,
+                        })
+                    except Exception:
+                        pass
+
+                _emit_watch_progress(active=True, tool_detail="Forging...", tool_percent=None)
+
+                def _on_tool_tick(upd: ToolProgressUpdate) -> None:
+                    detail = f"{upd.tool_label} {upd.percent:.0f}%" if upd.percent is not None else upd.tool_label
+                    _emit_watch_progress(active=True, tool_detail=detail, tool_percent=upd.percent)
+
+                with capture_stream_progress(_on_tool_tick if self._on_progress is not None else None):
+                    outcome = execute_ingestion_batch(batch_kind, existing, self.config, dry_run=False)
+                _emit_watch_progress(active=False, tool_detail="Done", tool_percent=100.0, overall_percent=100.0)
                 if outcome.keys_installed:
                     try:
                         self.config = load_config(
@@ -1623,6 +1662,24 @@ def wait_until_target_stable(target: Path, config: PipelineConfig, max_wait_seco
     return False
 
 
+def _batch_path_bytes(path: Path) -> int:
+    try:
+        if path.is_file():
+            return path.stat().st_size
+        if path.is_dir():
+            total = 0
+            for root, _dirs, files in os.walk(path):
+                for fname in files:
+                    try:
+                        total += (Path(root) / fname).stat().st_size
+                    except OSError:
+                        pass
+            return total
+    except OSError:
+        pass
+    return 0
+
+
 def scan_watch_dir_once(
     config: PipelineConfig,
     dry_run: bool = False,
@@ -1630,6 +1687,7 @@ def scan_watch_dir_once(
     on_outcome: Callable[[RoutingOutcome], None] | None = None,
     on_error: Callable[[Path, Exception], None] | None = None,
     on_job_start: Callable[[str, str], None] | None = None,
+    on_progress: Callable[[dict[str, object]], None] | None = None,
 ) -> tuple[list[RoutingOutcome], int]:
     """
     One-shot sequential backlog pass over `watch_dir` (`python main.py scan`).
@@ -1665,24 +1723,63 @@ def scan_watch_dir_once(
 
     batches: list[tuple[str, list[Path]]] = [("single", [kp]) for kp in key_candidates]
     batches.extend(group_ingestion_batches(rom_candidates, config))
-    seq_queue: queue.Queue[tuple[str, list[Path]]] = queue.Queue()
-    for b_kind, batch in batches:
-        seq_queue.put((b_kind, batch))
+    batch_sizes = [sum(_batch_path_bytes(p) for p in batch) for _k, batch in batches]
+    bytes_total = sum(batch_sizes)
+    bytes_done = 0
+
+    seq_queue: queue.Queue[tuple[str, list[Path], int]] = queue.Queue()
+    for (b_kind, batch), b_bytes in zip(batches, batch_sizes):
+        seq_queue.put((b_kind, batch, b_bytes))
 
     total_batches = len(batches)
     active_config = config
     outcomes: list[RoutingOutcome] = []
     batch_idx = 0
+
+    def _emit_scan_progress(
+        *,
+        active: bool,
+        cur_idx: int,
+        cur_label: str,
+        cur_done_bytes: float,
+        tool_detail: str = "",
+        tool_percent: float | None = None,
+    ) -> None:
+        if on_progress is None:
+            return
+        if bytes_total > 0:
+            overall = min(100.0, max(0.0, (cur_done_bytes / bytes_total) * 100.0))
+        elif total_batches > 0:
+            overall = min(100.0, max(0.0, (cur_idx / total_batches) * 100.0))
+        else:
+            overall = 100.0
+        try:
+            on_progress({
+                "active": active,
+                "mode": "scan",
+                "current_index": cur_idx,
+                "total_items": total_batches,
+                "pending_count": max(0, total_batches - cur_idx),
+                "bytes_done": int(cur_done_bytes),
+                "bytes_total": bytes_total,
+                "current_label": cur_label,
+                "tool_detail": tool_detail,
+                "tool_percent": tool_percent,
+                "overall_percent": overall,
+            })
+        except Exception:
+            pass
+
     while not seq_queue.empty():
-        b_kind, batch = seq_queue.get()
+        b_kind, batch, b_bytes = seq_queue.get()
         batch_idx += 1
+        src_label = (
+            f"{batch[0].name} (+{len(batch) - 1})"
+            if len(batch) > 1
+            else batch[0].name
+        )
         try:
             if on_job_start:
-                src_label = (
-                    f"{batch[0].name} (+{len(batch) - 1})"
-                    if len(batch) > 1
-                    else batch[0].name
-                )
                 detail = (
                     f"({batch_idx}/{total_batches}) Forging in progress..."
                     if total_batches > 1
@@ -1692,7 +1789,29 @@ def scan_watch_dir_once(
                     on_job_start(src_label, detail)
                 except Exception:
                     pass
-            out = execute_ingestion_batch(b_kind, batch, active_config, dry_run=dry_run)
+            _emit_scan_progress(
+                active=True,
+                cur_idx=batch_idx,
+                cur_label=src_label,
+                cur_done_bytes=float(bytes_done),
+                tool_detail="Forging...",
+                tool_percent=None,
+            )
+
+            def _on_scan_tick(upd: ToolProgressUpdate) -> None:
+                detail = f"{upd.tool_label} {upd.percent:.0f}%" if upd.percent is not None else upd.tool_label
+                partial = (b_bytes * (upd.percent / 100.0)) if upd.percent is not None else 0.0
+                _emit_scan_progress(
+                    active=True,
+                    cur_idx=batch_idx,
+                    cur_label=src_label,
+                    cur_done_bytes=float(bytes_done) + partial,
+                    tool_detail=detail,
+                    tool_percent=upd.percent,
+                )
+
+            with capture_stream_progress(_on_scan_tick if on_progress is not None else None):
+                out = execute_ingestion_batch(b_kind, batch, active_config, dry_run=dry_run)
             if out.keys_installed and not dry_run:
                 try:
                     active_config = load_config(
@@ -1709,6 +1828,15 @@ def scan_watch_dir_once(
             if on_error:
                 on_error(batch[0], exc)
         finally:
+            bytes_done += b_bytes
+            _emit_scan_progress(
+                active=(batch_idx < total_batches),
+                cur_idx=batch_idx,
+                cur_label=src_label,
+                cur_done_bytes=float(bytes_done),
+                tool_detail="Done",
+                tool_percent=100.0,
+            )
             seq_queue.task_done()
 
     return outcomes, errors

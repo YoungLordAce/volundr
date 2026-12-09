@@ -679,6 +679,29 @@ def run_scan(
             console.print(f"[dim]{msg}[/dim]")
         else:
             print(msg)
+    elif outcomes or error_count > 0:
+        from src.library_forge import format_bytes_human
+
+        forged_n = sum(1 for o in outcomes if o.routed_files)
+        quarantined_n = sum(len(o.quarantined_files) for o in outcomes)
+        src_total = sum(o.source_bytes for o in outcomes if o.routed_files)
+        out_total = sum(o.output_bytes for o in outcomes if o.routed_files)
+        saved = max(0, src_total - out_total)
+        pct = ((saved / src_total) * 100.0) if src_total > 0 else 0.0
+        size_part = (
+            f" · {format_bytes_human(src_total)} → {format_bytes_human(out_total)} "
+            f"(Saved {format_bytes_human(saved)} / {pct:.0f}%)"
+            if (src_total > 0 and not dry_run)
+            else ""
+        )
+        summary_line = (
+            f"Forge Summary: {forged_n} forged{size_part} · "
+            f"{quarantined_n} quarantined · {error_count} error(s)"
+        )
+        if console:
+            console.print(f"\n[bold cyan]{summary_line}[/bold cyan]")
+        else:
+            print(f"\n{summary_line}")
 
     return 1 if error_count > 0 else 0
 
@@ -895,6 +918,87 @@ def build_parser() -> argparse.ArgumentParser:
         help="Apply patch even if source/target CRC32 does not match (force)",
     )
 
+    # Custom Forge (In-Place Library Forging)
+    cf_parser = subparsers.add_parser(
+        "custom-forge",
+        help="Scan an existing ROM library and forge selected items in-place (dry-run preview by default; pass --apply to execute)",
+    )
+    cf_parser.add_argument(
+        "target",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="Target ROM folder to scan (default: library_root from config.toml)",
+    )
+    cf_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Execute the planned in-place conversions (omit for read-only dry-run preview)",
+    )
+    cf_parser.add_argument(
+        "--originals",
+        choices=("backup", "delete", "keep"),
+        default="backup",
+        help="Original file policy after verified forge: backup (default), delete, or keep",
+    )
+    cf_parser.add_argument(
+        "--backup-dir",
+        type=Path,
+        default=None,
+        help="Override backup folder root (default: <processed_dir>/custom_forge_backups)",
+    )
+    cf_parser.add_argument(
+        "--systems",
+        default=None,
+        help="Comma-separated system IDs to include (e.g. ps2,gc,wii)",
+    )
+    cf_parser.add_argument(
+        "--no-recursive",
+        action="store_true",
+        help="Scan only the top-level target folder without descending into subfolders",
+    )
+    cf_parser.add_argument(
+        "--clean-filenames",
+        action="store_true",
+        help="Opt out of preserving original filename stems (use Völundr sanitized naming)",
+    )
+    cf_parser.add_argument(
+        "--no-archives",
+        action="store_true",
+        help="Skip .zip/.7z/.rar archives instead of extracting and forging single-game archives",
+    )
+    cf_parser.add_argument(
+        "--include-dlc-updates",
+        action="store_true",
+        help="Opt in to processing DLC/update items (3DS CIA updates, Vita gp/ac, X360 TU/DLC, Switch updates)",
+    )
+    cf_parser.add_argument(
+        "--merge-psx-pbp",
+        action="store_true",
+        help="Opt in to merging same-folder PS1 multi-disc sets into a single .pbp",
+    )
+    cf_parser.add_argument(
+        "--generate-m3u",
+        action="store_true",
+        help="Opt in to generating .m3u playlists for multi-disc optical games",
+    )
+    cf_parser.add_argument(
+        "--merge-switch",
+        action="store_true",
+        help="Opt in to merging same-folder Switch Base + Update + DLC bundles",
+    )
+    cf_parser.add_argument(
+        "--organize-subfolders",
+        action="store_true",
+        help="Opt in to creating _discs/, _updates_dlc/, _cia_install/ subfolders",
+    )
+    cf_parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Skip interactive confirmation prompt when using --originals delete",
+    )
+
     # Multi-System Community Mod Sync (Switch & 3DS)
     mods_parser = subparsers.add_parser(
         "sync-mods",
@@ -1107,6 +1211,188 @@ def run_sync_mods(
     return 1 if res.failed_games else 0
 
 
+def run_custom_forge(
+    config: PipelineConfig,
+    *,
+    target: Path | None = None,
+    apply_changes: bool = False,
+    originals: str = "backup",
+    backup_dir: Path | None = None,
+    systems: str | None = None,
+    recursive: bool = True,
+    clean_filenames: bool = False,
+    process_archives: bool = True,
+    include_dlc_updates: bool = False,
+    merge_psx_pbp: bool = False,
+    generate_m3u: bool = False,
+    merge_switch: bool = False,
+    organize_subfolders: bool = False,
+    assume_yes: bool = False,
+) -> int:
+    """CLI handler for `python main.py custom-forge [target] [--apply ...]`."""
+    from src.library_forge import (
+        CustomForgeOptions,
+        OriginalFilePolicy,
+        execute_custom_forge,
+        format_bytes_human,
+        scan_library,
+    )
+
+    root_dir = target if target is not None else config.paths.library_root
+    sys_filter = tuple(s.strip().lower() for s in (systems or "").split(",") if s.strip())
+    options = CustomForgeOptions(
+        original_policy=OriginalFilePolicy(originals),
+        backup_root=backup_dir,
+        include_subfolders=recursive,
+        preserve_filenames=not clean_filenames,
+        process_archives=process_archives,
+        process_dlc_updates=include_dlc_updates,
+        merge_psx_multidisc=merge_psx_pbp,
+        generate_m3u=generate_m3u,
+        merge_switch_bundles=merge_switch,
+        organize_subfolders=organize_subfolders,
+        systems_filter=sys_filter,
+    )
+
+    try:
+        scan = scan_library(root_dir, config, options)
+    except Exception as exc:
+        print(f"[CUSTOM FORGE ERROR] {exc}", file=sys.stderr)
+        return 1
+
+    actionable = [it for it in scan.items if it.status == "actionable"]
+    use_rich = _has_module("rich")
+
+    if use_rich:
+        from rich.console import Console
+        from rich.table import Table
+
+        console = Console()
+        table = Table(title=f"Custom Forge Preview — {scan.root_dir}", show_lines=False)
+        table.add_column("Folder", style="dim")
+        table.add_column("Source", style="cyan")
+        table.add_column("System", style="magenta")
+        table.add_column("Planned Action", style="green")
+        table.add_column("Size", justify="right")
+        for it in actionable[:200]:
+            table.add_row(
+                it.rel_folder,
+                it.display_name,
+                it.system_id or "?",
+                it.planned_action,
+                format_bytes_human(it.source_size_bytes),
+            )
+        if len(actionable) > 200:
+            table.add_row("...", f"(+{len(actionable) - 200} more actionable items)", "", "", "")
+        console.print(table)
+        console.print(
+            f"[bold]{scan.actionable_count}[/bold] to forge • "
+            f"[green]{scan.optimal_count}[/green] already optimal • "
+            f"[dim]{scan.skipped_count} skipped[/dim]  |  "
+            f"Selected: {format_bytes_human(scan.disk_space.selected_source_bytes)} "
+            f"→ est. {format_bytes_human(scan.disk_space.estimated_output_bytes)}"
+        )
+        if not scan.disk_space.space_ok and scan.disk_space.warning_message:
+            console.print(f"[bold yellow]⚠ Disk Space Warning:[/bold yellow] {scan.disk_space.warning_message}")
+    else:
+        print(f"=== Custom Forge Preview: {scan.root_dir} ===")
+        for it in actionable:
+            print(
+                f"  [{it.system_id or '?':8s}] {it.rel_folder}/{it.display_name} -> "
+                f"{it.planned_action} ({format_bytes_human(it.source_size_bytes)})"
+            )
+        print(
+            f"Summary: {scan.actionable_count} to forge, {scan.optimal_count} already optimal, "
+            f"{scan.skipped_count} skipped."
+        )
+        if not scan.disk_space.space_ok and scan.disk_space.warning_message:
+            print(f"[WARNING] {scan.disk_space.warning_message}")
+
+    if not apply_changes:
+        print("\n[DRY-RUN] Preview only. Pass `--apply` to forge these items in-place.")
+        return 0
+
+    if not actionable:
+        print("Nothing to forge — all scanned items are already optimal or skipped.")
+        return 0
+
+    if options.original_policy == OriginalFilePolicy.DELETE and not assume_yes:
+        ans = input(
+            f"\nDelete {len(actionable)} original ROM(s) after verified conversion? [y/N]: "
+        ).strip().lower()
+        if ans not in ("y", "yes"):
+            print("Cancelled.")
+            return 0
+
+    if use_rich:
+        from rich.console import Console
+        from rich.panel import Panel
+        from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
+
+        console = Console()
+        with Progress(
+            TextColumn("[bold cyan]{task.fields[label]}"),
+            BarColumn(),
+            TextColumn("{task.percentage:>5.1f}%"),
+            TextColumn("[dim]{task.fields[detail]}"),
+            TimeElapsedColumn(),
+            console=console,
+        ) as progress:
+            task_id = progress.add_task(
+                "custom_forge",
+                total=max(1, scan.disk_space.selected_source_bytes),
+                label="Forging...",
+                detail="",
+            )
+
+            def _on_prog(p: dict[str, object]) -> None:
+                done = int(p.get("bytes_done") or 0)
+                cur_idx = int(p.get("current_index") or 0)
+                tot_i = int(p.get("total_items") or len(actionable))
+                lbl = f"{cur_idx}/{tot_i} {p.get('current_label', '')}"
+                det = str(p.get("tool_detail") or "")
+                progress.update(task_id, completed=done, label=lbl[:45], detail=det[:35])
+
+            result = execute_custom_forge(actionable, scan.root_dir, config, options, on_progress=_on_prog)
+
+        sys_chips = " · ".join(f"{k.upper()}: {v}" for k, v in sorted(result.per_system_counts.items()))
+        lines = [
+            f"[bold]Forged:[/bold] {result.forged_count}  |  [bold red]Failed:[/bold red] {result.failed_count}  |  [dim]Cancelled:[/dim] {result.cancelled_count}",
+            f"[bold]Size:[/bold] {format_bytes_human(result.total_source_bytes)} → {format_bytes_human(result.total_output_bytes)}  ([bold green]Saved {format_bytes_human(result.total_bytes_saved)} / {result.percent_saved:.1f}%[/bold green])",
+            f"[bold]Elapsed:[/bold] {result.duration_seconds:.1f}s",
+        ]
+        if sys_chips:
+            lines.append(f"[bold]Systems:[/bold] {sys_chips}")
+        if result.backup_dir is not None:
+            lines.append(f"[bold]Backup:[/bold] {result.backup_dir}")
+        if result.manifest_path is not None:
+            lines.append(f"[bold]Manifest:[/bold] {result.manifest_path}")
+        for fname, ferr in result.failed_items[:10]:
+            lines.append(f"  [red]✖ {fname}:[/red] {ferr}")
+        title = "Forge Complete" if result.failed_count == 0 and not result.cancelled else "Forge Summary"
+        border = "green" if result.failed_count == 0 and not result.cancelled else "yellow"
+        console.print(Panel("\n".join(lines), title=title, border_style=border))
+    else:
+        result = execute_custom_forge(
+            actionable,
+            scan.root_dir,
+            config,
+            options,
+            on_log=lambda m: print(m),
+        )
+        print(
+            f"\n=== Forge Summary ===\n"
+            f"  Forged: {result.forged_count} | Failed: {result.failed_count} | Cancelled: {result.cancelled_count}\n"
+            f"  Size:   {format_bytes_human(result.total_source_bytes)} -> {format_bytes_human(result.total_output_bytes)} "
+            f"(Saved {format_bytes_human(result.total_bytes_saved)} / {result.percent_saved:.1f}%)\n"
+            f"  Time:   {result.duration_seconds:.1f}s"
+        )
+        if result.backup_dir is not None:
+            print(f"  Backup: {result.backup_dir}")
+
+    return 1 if result.failed_count > 0 else 0
+
+
 def run_gui(
     config_path: Path,
     *,
@@ -1252,6 +1538,24 @@ def main(argv: list[str] | None = None) -> int:
             skip_ultrawide=args.skip_ultrawide,
             force=args.force,
             dry_run=args.dry_run,
+        )
+    if command == "custom-forge":
+        return run_custom_forge(
+            config,
+            target=args.target,
+            apply_changes=args.apply,
+            originals=args.originals,
+            backup_dir=args.backup_dir,
+            systems=args.systems,
+            recursive=not args.no_recursive,
+            clean_filenames=args.clean_filenames,
+            process_archives=not args.no_archives,
+            include_dlc_updates=args.include_dlc_updates,
+            merge_psx_pbp=args.merge_psx_pbp,
+            generate_m3u=args.generate_m3u,
+            merge_switch=args.merge_switch,
+            organize_subfolders=args.organize_subfolders,
+            assume_yes=args.yes,
         )
 
     parser.print_help()

@@ -313,8 +313,9 @@ class GuiAndSettingsTests(unittest.TestCase):
                 # Default launch (`auto_watch=None`) must start Paused unless enabled in Settings
                 win = VolundrMainWindow(cfg, auto_watch=None)
                 try:
-                    self.assertEqual(win._tabs.count(), 5)
-                    self.assertEqual(win._tabs.tabText(3), "Tools && Keys")
+                    self.assertEqual(win._tabs.count(), 6)
+                    self.assertEqual(win._tabs.tabText(1), "Custom Forge")
+                    self.assertEqual(win._tabs.tabText(4), "Tools && Keys")
                     self.assertEqual(win._edit_library_root.text(), str(lib_dir))
                     self.assertFalse(win._watching)
                     self.assertFalse(win._chk_auto_watch.isChecked())
@@ -528,6 +529,30 @@ class GuiAndSettingsTests(unittest.TestCase):
                     self.assertEqual(len(kdlg.panel._slot_widgets), 5)
                     self.assertIsInstance(kdlg.panel._slots_scroll, QScrollArea)
                     kdlg.close()
+
+                    # Verify CustomForgeTab, watcher lockout, and Forge & Activity progress + session summary
+                    self.assertIsNotNone(win._custom_forge_tab)
+                    self.assertTrue(win._custom_forge_tab.current_options().preserve_filenames)
+                    win._on_forge_progress_updated({
+                        "active": True,
+                        "current_index": 1,
+                        "total_items": 2,
+                        "current_label": "Demo.iso",
+                        "tool_detail": "chdman 50%",
+                        "overall_percent": 25.0,
+                    })
+                    self.assertFalse(win._forge_progress_wrap.isHidden())
+                    win._on_forge_progress_updated({"active": False})
+                    self.assertTrue(win._forge_progress_wrap.isHidden())
+                    win._on_custom_forge_busy_changed(True)
+                    self.assertTrue(win._custom_forge_busy)
+                    self.assertFalse(win._btn_toggle_watch.isEnabled())
+                    self.assertFalse(win._btn_scan.isEnabled())
+                    win._on_custom_forge_busy_changed(False)
+                    self.assertFalse(win._custom_forge_busy)
+                    self.assertTrue(win._btn_toggle_watch.isEnabled())
+                    win._reset_session_summary()
+                    self.assertIn("0 forged", win._lbl_session_summary.text())
 
                     # Verify fit_window_to_screen clamps window & minimum size on compact/HiDPI-scaled displays
                     class _TinyScreen:

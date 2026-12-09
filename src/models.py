@@ -154,6 +154,8 @@ class RoutingOutcome:
     action_required: bool = False
     keys_installed: tuple[str, ...] = ()
     item_errors: tuple[str, ...] = ()
+    source_bytes: int = 0
+    output_bytes: int = 0
 
 
 @dataclass(frozen=True, slots=True)

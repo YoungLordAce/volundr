@@ -31,6 +31,7 @@ from src.config_loader import (
 from src.constants import PATCH_EXTENSIONS
 from src.converter import ConversionError
 from src.keys_manager import get_key_slot_statuses, import_key_files
+from src.library_forge import CustomForgeOptions, OriginalFilePolicy
 from src.mod_sync import (
     BUILTIN_MOD_REPOS,
     ModSyncError,
@@ -45,7 +46,7 @@ from src.mod_sync import (
 from src.patcher import PatchError, inspect_patch_file, patch_and_route, suggest_patched_output_name
 from src.router import RoutingError
 from src.web.auth import is_auth_enabled, require_web_auth
-from src.web.state import WebForgeRuntime, _ModScanCache
+from src.web.state import CustomForgeConflictError, WebForgeRuntime, _ModScanCache
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -101,7 +102,53 @@ class BasicSettingsPayload(BaseModel):
 
 
 class ForgeUploadedPayload(BaseModel):
-    filenames: list[str] = []
+    filenames: list[str]
+
+
+class CustomForgeOptionsPayload(BaseModel):
+    original_policy: str = "backup"
+    backup_root: str | None = None
+    include_subfolders: bool = True
+    preserve_filenames: bool = True
+    process_archives: bool = True
+    process_dlc_updates: bool = False
+    merge_psx_multidisc: bool = False
+    generate_m3u: bool = False
+    merge_switch_bundles: bool = False
+    organize_subfolders: bool = False
+    systems_filter: list[str] = []
+
+
+class CustomForgeScanPayload(BaseModel):
+    target_dir: str | None = None
+    options: CustomForgeOptionsPayload = CustomForgeOptionsPayload()
+
+
+class CustomForgeStartPayload(BaseModel):
+    item_ids: list[str]
+    options: CustomForgeOptionsPayload = CustomForgeOptionsPayload()
+    confirm_delete: bool = False
+
+
+def _payload_to_cf_options(p: CustomForgeOptionsPayload) -> CustomForgeOptions:
+    try:
+        policy = OriginalFilePolicy(p.original_policy.strip().lower())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid original_policy: {p.original_policy!r}") from exc
+    raw_b = (p.backup_root or "").strip()
+    return CustomForgeOptions(
+        original_policy=policy,
+        backup_root=Path(raw_b) if raw_b else None,
+        include_subfolders=p.include_subfolders,
+        preserve_filenames=p.preserve_filenames,
+        process_archives=p.process_archives,
+        process_dlc_updates=p.process_dlc_updates,
+        merge_psx_multidisc=p.merge_psx_multidisc,
+        generate_m3u=p.generate_m3u,
+        merge_switch_bundles=p.merge_switch_bundles,
+        organize_subfolders=p.organize_subfolders,
+        systems_filter=tuple(p.systems_filter),
+    )
 
 
 class AdvancedSettingsPayload(BaseModel):
@@ -234,6 +281,8 @@ def create_app(config_path: str | Path, *, auto_watch: bool = False) -> FastAPI:
     def start_watch():
         try:
             started = runtime.start_watching()
+        except CustomForgeConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ConfigError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"started": started, "state": runtime.current_status_badge()}
@@ -245,13 +294,100 @@ def create_app(config_path: str | Path, *, auto_watch: bool = False) -> FastAPI:
 
     @app.post("/api/scan", dependencies=auth_dep)
     def trigger_scan(dry_run: bool = False):
-        started = runtime.trigger_scan_async(dry_run=dry_run)
+        try:
+            started = runtime.trigger_scan_async(dry_run=dry_run)
+        except CustomForgeConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"started": started, "state": runtime.current_status_badge()}
+
+    @app.post("/api/summary/reset", dependencies=auth_dep)
+    def reset_session_summary():
+        return {"session_summary": runtime.reset_session_summary()}
 
     @app.post("/api/logs/clear", dependencies=auth_dep)
     def clear_logs():
         runtime.clear_logs()
         return {"cleared": True}
+
+    # ------------------------------------------------------------------
+    # Custom Forge (In-Place Library Forging)
+    # ------------------------------------------------------------------
+    @app.get("/api/custom-forge/status", dependencies=auth_dep)
+    def custom_forge_status():
+        return runtime.custom_forge_snapshot()
+
+    @app.get("/api/custom-forge/browse", dependencies=auth_dep)
+    def custom_forge_browse(path: str = Query(default="")):
+        cfg = runtime.config
+        target = Path(path).expanduser() if path.strip() else cfg.paths.library_root
+        try:
+            resolved = target.resolve()
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not resolved.exists() or not resolved.is_dir():
+            raise HTTPException(status_code=404, detail=f"Directory not found: {resolved}")
+        dirs: list[dict[str, str]] = []
+        try:
+            for entry in sorted(resolved.iterdir(), key=lambda p: p.name.lower()):
+                if entry.is_dir() and not entry.name.startswith("."):
+                    dirs.append({"name": entry.name, "path": str(entry)})
+        except OSError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        parent_str = str(resolved.parent) if resolved.parent != resolved else ""
+        try:
+            free_bytes = shutil.disk_usage(resolved).free
+        except OSError:
+            free_bytes = 0
+        return {
+            "path": str(resolved),
+            "parent": parent_str,
+            "free_bytes": free_bytes,
+            "dirs": dirs,
+        }
+
+    @app.post("/api/custom-forge/scan", dependencies=auth_dep)
+    def custom_forge_scan(payload: CustomForgeScanPayload):
+        cfg = runtime.config
+        target = Path(payload.target_dir).expanduser() if (payload.target_dir and payload.target_dir.strip()) else cfg.paths.library_root
+        if not target.exists() or not target.is_dir():
+            raise HTTPException(status_code=400, detail=f"Target folder does not exist: {target}")
+        opts = _payload_to_cf_options(payload.options)
+        try:
+            started = runtime.start_custom_forge_scan_async(target, opts)
+        except CustomForgeConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"started": started, "phase": "scanning"}
+
+    @app.post("/api/custom-forge/replan", dependencies=auth_dep)
+    def custom_forge_replan(payload: CustomForgeOptionsPayload):
+        opts = _payload_to_cf_options(payload)
+        try:
+            return runtime.replan_custom_forge(opts)
+        except CustomForgeConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/custom-forge/start", dependencies=auth_dep)
+    def custom_forge_start(payload: CustomForgeStartPayload):
+        opts = _payload_to_cf_options(payload.options)
+        if opts.original_policy == OriginalFilePolicy.DELETE and not payload.confirm_delete:
+            raise HTTPException(
+                status_code=400,
+                detail="Explicit `confirm_delete: true` is required when `original_policy` is `delete`.",
+            )
+        try:
+            started = runtime.start_custom_forge_run_async(payload.item_ids, opts)
+        except CustomForgeConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"started": started, "phase": "forging"}
+
+    @app.post("/api/custom-forge/cancel", dependencies=auth_dep)
+    def custom_forge_cancel():
+        runtime.cancel_custom_forge()
+        return {"cancelled": True}
 
     # ------------------------------------------------------------------
     # Drag-and-Drop ROM Upload -> watch_dir (atomic write + immediate forge)
@@ -368,7 +504,10 @@ def create_app(config_path: str | Path, *, auto_watch: bool = False) -> FastAPI:
                 targets.append(cand)
         if not targets:
             return {"forging_started": False, "count": 0}
-        started = runtime.forge_uploaded_files_async(targets)
+        try:
+            started = runtime.forge_uploaded_files_async(targets)
+        except CustomForgeConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"forging_started": started, "count": len(targets)}
 
     # ------------------------------------------------------------------

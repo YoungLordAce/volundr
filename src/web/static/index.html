@@ -31,6 +31,7 @@
 
   <nav class="tab-bar" role="tablist">
     <button class="tab-btn active" data-tab="forge" role="tab">Forge &amp; Activity</button>
+    <button class="tab-btn" data-tab="custom-forge" role="tab">Custom Forge</button>
     <button class="tab-btn" data-tab="patcher" role="tab">ROM Patcher</button>
     <button class="tab-btn" data-tab="mods" role="tab">Mod Sync</button>
     <button class="tab-btn" data-tab="doctor" role="tab">Tools &amp; Keys</button>
@@ -47,6 +48,20 @@
           <button id="btn-dry-scan" class="btn" type="button">Dry-Run Scan</button>
         </div>
         <div id="path-strip" class="info-strip">Drop: <code id="lbl-watch-dir">—</code> &nbsp;|&nbsp; Library: <code id="lbl-lib-dir">—</code></div>
+      </div>
+
+      <div id="forge-lock-banner" class="cf-warn-banner hidden">Auto Forge &amp; drop scanning are paused while Custom Forge is running.</div>
+
+      <div id="forge-progress-wrap" class="forge-progress-box hidden">
+        <div class="progress-wrap">
+          <div id="forge-progress-bar" class="progress-bar"></div>
+          <span id="forge-progress-text" class="progress-text">Forging…</span>
+        </div>
+      </div>
+
+      <div class="session-summary-strip">
+        <span id="session-summary-text" class="muted">Session: 0 forged · 0 quarantined · 0 errors</span>
+        <button id="btn-reset-summary" class="btn btn-sm" type="button">Reset</button>
       </div>
 
       <div id="rom-dropzone" class="dropzone" tabindex="0">
@@ -95,7 +110,103 @@
       </div>
     </section>
 
-    <!-- ==================== TAB 2: ROM PATCHER ==================== -->
+    <!-- ==================== TAB 2: CUSTOM FORGE ==================== -->
+    <section id="tab-custom-forge" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2>Custom Forge (In-Place Library Forging)</h2>
+          <span class="muted">Scan an existing ROM library, preview changes, and forge selected items in-place</span>
+        </div>
+
+        <div class="toolbar">
+          <input id="cf-target-dir" class="input" type="text" placeholder="Target ROM folder..." style="flex:1;min-width:220px">
+          <button id="btn-cf-browse-target" class="btn" type="button">Browse…</button>
+          <label class="check-label"><input id="cf-recursive" type="checkbox" checked> Include subfolders</label>
+          <button id="btn-cf-scan" class="btn btn-primary" type="button">Scan Library</button>
+          <button id="btn-cf-cancel-scan" class="btn hidden" type="button">Cancel Scan</button>
+        </div>
+
+        <div class="toolbar" style="margin-top:8px">
+          <span id="cf-summary-pills" class="muted" style="flex:1">Click Scan Library to preview in-place conversions.</span>
+          <input id="cf-search" class="input" type="text" placeholder="Filter ROMs…" style="max-width:180px">
+          <select id="cf-sys-filter" class="input" style="max-width:140px"><option value="">All Systems</option></select>
+          <select id="cf-group-by" class="input" style="max-width:150px">
+            <option value="folder">Group: Folder</option>
+            <option value="system">Group: System</option>
+          </select>
+          <label class="check-label"><input id="cf-show-all" type="checkbox"> Show optimal/skipped</label>
+          <button id="btn-cf-select-all" class="btn btn-sm" type="button">Select All</button>
+          <button id="btn-cf-select-none" class="btn btn-sm" type="button">Deselect All</button>
+        </div>
+
+        <div class="table-wrap" style="max-height:360px;overflow-y:auto;margin-top:8px">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:36px"></th>
+                <th>Source</th>
+                <th>Folder</th>
+                <th style="width:90px">System</th>
+                <th>Planned Action</th>
+                <th style="width:95px">Size</th>
+                <th style="width:120px">Status</th>
+              </tr>
+            </thead>
+            <tbody id="cf-tbody">
+              <tr><td colspan="7" class="empty-cell">No library scanned yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <details class="cf-options-card" open>
+          <summary>Custom Forge Options (In-Place Safe Defaults)</summary>
+          <div class="form-grid-3" style="margin-top:8px">
+            <div class="field">
+              <label for="cf-policy">Original Files</label>
+              <select id="cf-policy" class="input">
+                <option value="backup">Move to dated backup folder (safest)</option>
+                <option value="delete">Delete after verified forge (saves space)</option>
+                <option value="keep">Keep alongside</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="cf-backup-dir">Backup Folder <span id="cf-backup-free" class="muted"></span></label>
+              <div style="display:flex;gap:6px">
+                <input id="cf-backup-dir" class="input" type="text" placeholder="Default: processed/custom_forge_backups">
+                <button id="btn-cf-browse-backup" class="btn btn-sm" type="button">Browse…</button>
+              </div>
+            </div>
+          </div>
+          <div class="check-grid" style="margin-top:8px">
+            <label class="check-label"><input id="cf-opt-preserve" type="checkbox" checked> Preserve original filenames</label>
+            <label class="check-label"><input id="cf-opt-archives" type="checkbox" checked> Extract &amp; forge archives (.zip/.7z/.rar)</label>
+            <label class="check-label"><input id="cf-opt-dlc" type="checkbox"> Process DLC &amp; updates</label>
+            <label class="check-label"><input id="cf-opt-psx-pbp" type="checkbox"> Merge same-folder PS1 multi-disc → .pbp</label>
+            <label class="check-label"><input id="cf-opt-m3u" type="checkbox"> Generate .m3u for multi-disc games</label>
+            <label class="check-label"><input id="cf-opt-switch" type="checkbox"> Merge same-folder Switch Base + Update + DLC</label>
+            <label class="check-label"><input id="cf-opt-subfolders" type="checkbox"> Organize into subfolders (_discs/, _updates_dlc/, etc.)</label>
+          </div>
+        </details>
+
+        <div id="cf-space-warn" class="cf-warn-banner hidden"></div>
+
+        <div id="cf-summary-card" class="cf-summary-card hidden">
+          <div id="cf-summary-body"></div>
+        </div>
+
+        <div class="toolbar" style="margin-top:10px">
+          <div id="cf-progress-wrap" class="progress-wrap" style="flex:1;margin:0">
+            <div id="cf-progress-bar" class="progress-bar"></div>
+            <span id="cf-progress-text" class="progress-text">Ready.</span>
+          </div>
+          <span id="cf-saved-pill" class="badge badge-ok hidden">Saved 0 B</span>
+          <button id="btn-cf-start" class="btn btn-primary" type="button" disabled>Start Forge</button>
+          <button id="btn-cf-cancel" class="btn hidden" type="button">Cancel</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: ROM PATCHER ==================== -->
     <section id="tab-patcher" class="tab-panel">
       <div class="card">
         <div class="card-header">
@@ -402,6 +513,22 @@
       </div>
     </section>
   </main>
+
+  <!-- Custom Forge Directory Browser Modal -->
+  <div id="cf-browse-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="card-header">
+        <h2>Select Folder</h2>
+        <button id="btn-cf-browse-close" class="btn btn-sm" type="button">Close</button>
+      </div>
+      <div class="toolbar" style="margin-bottom:8px">
+        <button id="btn-cf-browse-up" class="btn btn-sm" type="button">↑ Up</button>
+        <code id="cf-browse-path" style="flex:1;overflow:hidden;text-overflow:ellipsis"></code>
+        <button id="btn-cf-browse-select" class="btn btn-primary btn-sm" type="button">Use This Folder</button>
+      </div>
+      <div id="cf-browse-list" style="max-height:300px;overflow-y:auto"></div>
+    </div>
+  </div>
 
   <!-- Lightweight 3-Step Web Quick Setup Modal -->
   <div id="wizard-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">

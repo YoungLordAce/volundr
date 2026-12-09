@@ -75,3 +75,10 @@ Opens automatically on first launch (or whenever `config.toml` is missing) and c
 
 ### One-Click Updater
 Völundr checks GitHub Releases on startup (toggleable in Settings) and provides a **Check for Updates** dialog with formatted release notes and a safe one-click **Update** button — working for **both Git clones (`git pull --ff-only`) and no-Git ZIP installs** (downloading and safely overlaying the official GitHub Release `.zip` while preserving `config.toml`, `.venv/`, `tools/`, keys, and ROM folders), followed by a dependency refresh and clean app restart. Uses `ETag` conditional caching and an automatic `releases.atom` fallback so update checks remain reliable even when GitHub's unauthenticated API rate limit is hit.
+
+### Custom Forge (In-Place Library Forging)
+Available as the **Custom Forge** tab in both the Desktop GUI and Web UI (as well as `python main.py custom-forge [target] [--apply]` on the CLI):
+- **Read-only preview first:** Point Völundr at any existing ROM library folder to scan and group items by folder or system, skipping saves (`.srm`, `.sav`), artwork (`media/`, `images/`), metadata (`gamelist.xml`, `.m3u`), and multi-ROM archives automatically.
+- **"Leave It As You Found It" safe defaults:** Preserves original filename stems and leaves outputs in the exact folder where each ROM was found; structural moves (`_discs/`, `_updates_dlc/`), PS1 `.pbp` merging, Switch merging, `.m3u` generation, and DLC/Update processing are opt-in toggles with instant in-memory preview updates.
+- **Original-file policies & rollback manifest:** Defaults to moving originals into a dated backup folder (`<backup_root>/<YYYY-MM-DD_HHMMSS>_<job_id>/`) with an incremental `manifest.json` rollback ledger; also supports verified post-forge deletion (with explicit confirmation) or keeping originals alongside.
+- **Mutual exclusion & Forge Summaries:** Automatically pauses **Auto Forge** while Custom Forge runs (resuming on finish/cancel) and displays a post-run **Forge Summary** card (forged/failed counts, per-system breakdown, before → after size, space saved, and elapsed time).

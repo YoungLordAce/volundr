@@ -74,6 +74,7 @@
       if (target === "doctor") loadDoctor();
       if (target === "settings") loadSettings();
       if (target === "mods" && !Object.keys(modPresets).length) loadModPresets();
+      if (target === "custom-forge") loadCustomForgeStatus();
     });
   });
 
@@ -101,12 +102,63 @@
     }
 
     const label = currentWatching ? "Pause Forge" : "Auto Forge";
+    const locked = Boolean(st.custom_forge_locked);
     $("btn-header-toggle").textContent = label;
     $("btn-header-toggle").className = currentWatching ? "btn" : "btn btn-primary";
+    $("btn-header-toggle").disabled = locked;
     $("btn-watch-toggle").textContent = currentWatching ? "Pause Auto Forge" : "Start Auto Forge";
     $("btn-watch-toggle").className = currentWatching ? "btn" : "btn btn-primary";
+    $("btn-watch-toggle").disabled = locked;
+    $("btn-forge-now").disabled = locked;
+    $("btn-dry-scan").disabled = locked;
+    $("forge-lock-banner").classList.toggle("hidden", !locked);
     $("active-job-label").textContent = st.active_job || "";
+    if (st.session_summary) renderSessionSummary(st.session_summary);
+    if (st.forge_progress !== undefined) renderForgeProgress(st.forge_progress);
   }
+
+  function formatBytes(n) {
+    let val = Math.max(0, Number(n || 0));
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let idx = 0;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx++;
+    }
+    return idx === 0 ? `${Math.round(val)} B` : `${val.toFixed(val >= 100 ? 1 : 2)} ${units[idx]}`;
+  }
+
+  function renderForgeProgress(p) {
+    const wrap = $("forge-progress-wrap");
+    if (!p || !p.active) {
+      wrap.classList.add("hidden");
+      return;
+    }
+    wrap.classList.remove("hidden");
+    const pct = p.overall_percent != null ? Math.min(100, Math.max(0, Number(p.overall_percent))) : 0;
+    $("forge-progress-bar").style.width = `${pct.toFixed(1)}%`;
+    const det = p.tool_detail ? ` (${p.tool_detail})` : "";
+    $("forge-progress-text").textContent = `[${p.current_index || 1}/${p.total_items || 1}] ${p.current_label || ""}${det}`;
+  }
+
+  function renderSessionSummary(s) {
+    if (!s) return;
+    const sizePart =
+      s.source_bytes > 0
+        ? ` · ${formatBytes(s.source_bytes)} → ${formatBytes(s.output_bytes)} · Saved ${formatBytes(s.bytes_saved)} (${s.percent_saved}%)`
+        : "";
+    $("session-summary-text").textContent =
+      `Session: ${s.forged_count} forged${sizePart} · ${s.quarantined_count} quarantined · ${s.error_count} errors`;
+  }
+
+  $("btn-reset-summary").addEventListener("click", async () => {
+    try {
+      const data = await apiJson("/api/summary/reset", { method: "POST" });
+      renderSessionSummary(data.session_summary);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
 
   function statusBadgeClass(status) {
     const s = (status || "").toUpperCase();
@@ -884,6 +936,285 @@
   });
 
   // ------------------------------------------------------------------
+  // Custom Forge Tab
+  // ------------------------------------------------------------------
+  let cfScanData = null;
+  let cfSelectedIds = new Set();
+  let cfBrowseTargetInput = null;
+  let cfBrowseCurrentPath = "";
+
+  function readCfOptions() {
+    return {
+      original_policy: $("cf-policy").value,
+      backup_root: $("cf-backup-dir").value.trim() || null,
+      include_subfolders: $("cf-recursive").checked,
+      preserve_filenames: $("cf-opt-preserve").checked,
+      process_archives: $("cf-opt-archives").checked,
+      process_dlc_updates: $("cf-opt-dlc").checked,
+      merge_psx_multidisc: $("cf-opt-psx-pbp").checked,
+      generate_m3u: $("cf-opt-m3u").checked,
+      merge_switch_bundles: $("cf-opt-switch").checked,
+      organize_subfolders: $("cf-opt-subfolders").checked,
+      systems_filter: [],
+    };
+  }
+
+  function renderCfSummaryCard(res) {
+    const card = $("cf-summary-card");
+    if (!res) {
+      card.classList.add("hidden");
+      return;
+    }
+    if (res.error) {
+      $("cf-summary-body").innerHTML = `<strong>Custom Forge Error:</strong> ${escapeHtml(res.error)}`;
+      card.classList.remove("hidden");
+      return;
+    }
+    const badge = res.cancelled ? "Cancelled" : res.failed_count > 0 ? "Completed with Errors" : "Forge Complete";
+    const sysChips = Object.entries(res.per_system_counts || {})
+      .map(([k, v]) => `<span class="badge badge-blue">${escapeHtml(k.toUpperCase())}: ${v}</span>`)
+      .join(" ");
+    const failedHtml = (res.failed_items || []).length
+      ? `<details style="margin-top:6px"><summary>${res.failed_items.length} failed item(s)</summary><ul>${res.failed_items
+          .map((f) => `<li><code>${escapeHtml(f.name)}</code>: ${escapeHtml(f.error)}</li>`)
+          .join("")}</ul></details>`
+      : "";
+    $("cf-summary-body").innerHTML =
+      `<div><strong>${badge}</strong> — ${res.forged_count} forged · ${res.failed_count} failed · ${res.cancelled_count} cancelled (${res.duration_seconds}s)</div>` +
+      `<div style="margin-top:4px">${formatBytes(res.total_source_bytes)} → ${formatBytes(res.total_output_bytes)} · <strong>Saved ${formatBytes(res.total_bytes_saved)} (${res.percent_saved}%)</strong></div>` +
+      (sysChips ? `<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">${sysChips}</div>` : "") +
+      (res.backup_dir ? `<div class="muted" style="margin-top:4px">Backup: <code>${escapeHtml(res.backup_dir)}</code></div>` : "") +
+      failedHtml;
+    card.classList.remove("hidden");
+  }
+
+  function renderCfTable() {
+    const tbody = $("cf-tbody");
+    if (!cfScanData) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty-cell">No library scanned yet.</td></tr>';
+      $("btn-cf-start").disabled = true;
+      return;
+    }
+    $("cf-summary-pills").textContent =
+      `${cfScanData.actionable_count} to forge • ${cfScanData.optimal_count} already optimal • ${cfScanData.skipped_count} skipped`;
+
+    const selSys = $("cf-sys-filter");
+    const curSys = selSys.value;
+    const optsHtml = ['<option value="">All Systems</option>'].concat(
+      (cfScanData.systems_present || []).map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s.toUpperCase())}</option>`)
+    );
+    selSys.innerHTML = optsHtml.join("");
+    selSys.value = curSys;
+
+    const est = cfScanData.disk_space || {};
+    const warnEl = $("cf-space-warn");
+    if (est.warning_message && !est.space_ok) {
+      warnEl.textContent = `⚠ Disk Space Warning: ${est.warning_message}`;
+      warnEl.classList.remove("hidden");
+    } else {
+      warnEl.classList.add("hidden");
+    }
+    if (est.backup_free_bytes) {
+      $("cf-backup-free").textContent = `(${formatBytes(est.backup_free_bytes)} free)`;
+    }
+
+    const q = $("cf-search").value.trim().toLowerCase();
+    const sysFlt = selSys.value.toLowerCase();
+    const showAll = $("cf-show-all").checked;
+    const filtered = (cfScanData.items || []).filter((it) => {
+      if (!showAll && it.status !== "actionable") return false;
+      if (sysFlt && (it.system_id || "").toLowerCase() !== sysFlt) return false;
+      if (q && !it.display_name.toLowerCase().includes(q) && !it.rel_folder.toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    if (!filtered.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty-cell">No items match the current filter.</td></tr>';
+    } else {
+      tbody.innerHTML = filtered
+        .map((it) => {
+          const isAct = it.status === "actionable";
+          const checked = isAct && cfSelectedIds.has(it.item_id) ? "checked" : "";
+          const chkHtml = isAct
+            ? `<input type="checkbox" class="cf-item-chk" data-id="${escapeHtml(it.item_id)}" ${checked}>`
+            : "";
+          const badge = it.status === "actionable" ? "badge-blue" : it.status === "optimal" ? "badge-ok" : "badge-muted";
+          const actionText = it.status === "skipped" ? it.skip_reason : it.planned_action;
+          return (
+            `<tr data-cf-row="${escapeHtml(it.item_id)}">` +
+            `<td>${chkHtml}</td>` +
+            `<td>${escapeHtml(it.display_name)}</td>` +
+            `<td class="muted">${escapeHtml(it.rel_folder)}</td>` +
+            `<td>${escapeHtml((it.system_id || "—").toUpperCase())}</td>` +
+            `<td>${escapeHtml(actionText)}</td>` +
+            `<td>${formatBytes(it.source_size_bytes)}</td>` +
+            `<td class="cf-status-cell"><span class="badge ${badge}">${escapeHtml(it.status)}</span></td>` +
+            `</tr>`
+          );
+        })
+        .join("");
+
+      tbody.querySelectorAll(".cf-item-chk").forEach((el) => {
+        el.addEventListener("change", () => {
+          const id = el.dataset.id;
+          if (el.checked) cfSelectedIds.add(id);
+          else cfSelectedIds.delete(id);
+          $("btn-cf-start").disabled = cfSelectedIds.size === 0;
+          $("btn-cf-start").textContent = cfSelectedIds.size ? `Start Forge (${cfSelectedIds.size})` : "Start Forge";
+        });
+      });
+    }
+    $("btn-cf-start").disabled = cfSelectedIds.size === 0;
+    $("btn-cf-start").textContent = cfSelectedIds.size ? `Start Forge (${cfSelectedIds.size})` : "Start Forge";
+  }
+
+  async function loadCustomForgeStatus() {
+    try {
+      const st = await apiJson("/api/custom-forge/status");
+      if (!$("cf-target-dir").value.trim() && st.default_target) {
+        $("cf-target-dir").value = st.default_target;
+      }
+      if (st.scan) {
+        cfScanData = st.scan;
+        cfSelectedIds = new Set((st.scan.items || []).filter((i) => i.status === "actionable").map((i) => i.item_id));
+        renderCfTable();
+      }
+      if (st.last_result) renderCfSummaryCard(st.last_result);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
+  async function replanCustomForge() {
+    if (!cfScanData) return;
+    try {
+      const updated = await apiJson("/api/custom-forge/replan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(readCfOptions()),
+      });
+      cfScanData = updated;
+      cfSelectedIds = new Set((updated.items || []).filter((i) => i.status === "actionable").map((i) => i.item_id));
+      renderCfTable();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
+  async function openCfBrowser(inputEl) {
+    cfBrowseTargetInput = inputEl;
+    $("cf-browse-modal").classList.remove("hidden");
+    await loadCfBrowseDir(inputEl.value.trim());
+  }
+
+  async function loadCfBrowseDir(dirPath) {
+    try {
+      const qs = dirPath ? `?path=${encodeURIComponent(dirPath)}` : "";
+      const data = await apiJson(`/api/custom-forge/browse${qs}`);
+      cfBrowseCurrentPath = data.path;
+      $("cf-browse-path").textContent = data.path;
+      $("btn-cf-browse-up").dataset.parent = data.parent || "";
+      $("btn-cf-browse-up").disabled = !data.parent;
+      const list = $("cf-browse-list");
+      list.innerHTML = (data.dirs || []).length
+        ? data.dirs
+            .map(
+              (d) =>
+                `<div class="cf-dir-row" data-path="${escapeHtml(d.path)}" style="padding:6px 8px;cursor:pointer;border-bottom:1px solid var(--border)">📁 ${escapeHtml(d.name)}</div>`
+            )
+            .join("")
+        : '<div class="muted" style="padding:8px">No subdirectories.</div>';
+      list.querySelectorAll(".cf-dir-row").forEach((row) => {
+        row.addEventListener("click", () => loadCfBrowseDir(row.dataset.path));
+      });
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
+  $("btn-cf-browse-target").addEventListener("click", () => openCfBrowser($("cf-target-dir")));
+  $("btn-cf-browse-backup").addEventListener("click", () => openCfBrowser($("cf-backup-dir")));
+  $("btn-cf-browse-close").addEventListener("click", () => $("cf-browse-modal").classList.add("hidden"));
+  $("btn-cf-browse-up").addEventListener("click", () => {
+    const p = $("btn-cf-browse-up").dataset.parent;
+    if (p) loadCfBrowseDir(p);
+  });
+  $("btn-cf-browse-select").addEventListener("click", () => {
+    if (cfBrowseTargetInput && cfBrowseCurrentPath) {
+      cfBrowseTargetInput.value = cfBrowseCurrentPath;
+      if (cfBrowseTargetInput === $("cf-backup-dir")) replanCustomForge();
+    }
+    $("cf-browse-modal").classList.add("hidden");
+  });
+
+  $("btn-cf-scan").addEventListener("click", async () => {
+    $("btn-cf-scan").disabled = true;
+    $("btn-cf-cancel-scan").classList.remove("hidden");
+    $("cf-progress-text").textContent = "Scanning library…";
+    try {
+      await apiJson("/api/custom-forge/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_dir: $("cf-target-dir").value.trim() || null,
+          options: readCfOptions(),
+        }),
+      });
+    } catch (err) {
+      $("btn-cf-scan").disabled = false;
+      $("btn-cf-cancel-scan").classList.add("hidden");
+      toast(err.message, "err");
+    }
+  });
+
+  $("btn-cf-cancel-scan").addEventListener("click", () => apiJson("/api/custom-forge/cancel", { method: "POST" }).catch(() => {}));
+  $("btn-cf-cancel").addEventListener("click", () => apiJson("/api/custom-forge/cancel", { method: "POST" }).catch(() => {}));
+
+  $("btn-cf-select-all").addEventListener("click", () => {
+    if (!cfScanData) return;
+    cfSelectedIds = new Set((cfScanData.items || []).filter((i) => i.status === "actionable").map((i) => i.item_id));
+    renderCfTable();
+  });
+  $("btn-cf-select-none").addEventListener("click", () => {
+    cfSelectedIds.clear();
+    renderCfTable();
+  });
+  ["cf-search", "cf-sys-filter", "cf-group-by", "cf-show-all"].forEach((id) => {
+    $(id).addEventListener("input", renderCfTable);
+    $(id).addEventListener("change", renderCfTable);
+  });
+  ["cf-policy", "cf-backup-dir", "cf-opt-preserve", "cf-opt-archives", "cf-opt-dlc", "cf-opt-psx-pbp", "cf-opt-m3u", "cf-opt-switch", "cf-opt-subfolders"].forEach((id) => {
+    $(id).addEventListener("change", replanCustomForge);
+  });
+
+  $("btn-cf-start").addEventListener("click", async () => {
+    const ids = Array.from(cfSelectedIds);
+    if (!ids.length) return;
+    const opts = readCfOptions();
+    let confirmDelete = false;
+    if (opts.original_policy === "delete") {
+      if (!window.confirm(`Permanently delete ${ids.length} original ROM(s) after verified conversion?`)) return;
+      confirmDelete = true;
+    }
+    $("btn-cf-start").disabled = true;
+    $("btn-cf-scan").disabled = true;
+    $("btn-cf-cancel").classList.remove("hidden");
+    $("cf-summary-card").classList.add("hidden");
+    try {
+      await apiJson("/api/custom-forge/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ item_ids: ids, options: opts, confirm_delete: confirmDelete }),
+      });
+    } catch (err) {
+      $("btn-cf-start").disabled = false;
+      $("btn-cf-scan").disabled = false;
+      $("btn-cf-cancel").classList.add("hidden");
+      toast(err.message, "err");
+    }
+  });
+
+  // ------------------------------------------------------------------
   // Bootstrap & SSE Connection
   // ------------------------------------------------------------------
   let sseHadError = false;
@@ -910,6 +1241,54 @@
       }
     };
     es.addEventListener("state", (ev) => renderStatus(JSON.parse(ev.data)));
+    es.addEventListener("forge_progress", (ev) => renderForgeProgress(JSON.parse(ev.data)));
+    es.addEventListener("custom_forge_scan_progress", (ev) => {
+      const p = JSON.parse(ev.data);
+      $("cf-progress-text").textContent = `Scanning… ${p.files_scanned || 0} file(s) (${p.current_file || ""})`;
+    });
+    es.addEventListener("custom_forge_scan_done", (ev) => {
+      const data = JSON.parse(ev.data);
+      $("btn-cf-scan").disabled = false;
+      $("btn-cf-cancel-scan").classList.add("hidden");
+      if (data.error) {
+        $("cf-progress-text").textContent = `Scan failed: ${data.error}`;
+        toast(data.error, "err");
+        return;
+      }
+      cfScanData = data;
+      cfSelectedIds = new Set((data.items || []).filter((i) => i.status === "actionable").map((i) => i.item_id));
+      renderCfTable();
+      $("cf-progress-text").textContent = `Scan complete — ${data.actionable_count} item(s) ready to forge.`;
+    });
+    es.addEventListener("custom_forge_progress", (ev) => {
+      const p = JSON.parse(ev.data);
+      const pct = Math.min(100, Math.max(0, Number(p.overall_percent || 0)));
+      $("cf-progress-bar").style.width = `${pct.toFixed(1)}%`;
+      const det = p.tool_detail ? ` (${p.tool_detail})` : "";
+      $("cf-progress-text").textContent = `${p.current_index || 0}/${p.total_items || 0} · ${p.current_label || ""}${det}`;
+      if (p.bytes_saved > 0) {
+        $("cf-saved-pill").textContent = `Saved ${formatBytes(p.bytes_saved)}`;
+        $("cf-saved-pill").classList.remove("hidden");
+      }
+    });
+    es.addEventListener("custom_forge_item", (ev) => {
+      const r = JSON.parse(ev.data);
+      const row = document.querySelector(`tr[data-cf-row="${CSS.escape(r.item_id)}"] .cf-status-cell`);
+      if (row) {
+        const cls = r.status === "forged" ? "badge-ok" : r.status === "failed" ? "badge-err" : "badge-warn";
+        const extra = r.status === "forged" && r.bytes_saved > 0 ? ` (-${formatBytes(r.bytes_saved)})` : "";
+        row.innerHTML = `<span class="badge ${cls}" title="${escapeHtml(r.error || r.message || "")}">${escapeHtml(r.status + extra)}</span>`;
+      }
+    });
+    es.addEventListener("custom_forge_done", (ev) => {
+      const res = JSON.parse(ev.data);
+      $("btn-cf-scan").disabled = false;
+      $("btn-cf-start").disabled = cfSelectedIds.size === 0;
+      $("btn-cf-cancel").classList.add("hidden");
+      $("cf-progress-bar").style.width = res.cancelled ? $("cf-progress-bar").style.width : "100%";
+      $("cf-progress-text").textContent = res.error ? `Error: ${res.error}` : "Custom Forge finished.";
+      renderCfSummaryCard(res);
+    });
     es.addEventListener("log", (ev) => appendLog(JSON.parse(ev.data)));
     es.addEventListener("logs_cleared", () => { $("live-log").innerHTML = ""; });
     es.addEventListener("activity", (ev) => {

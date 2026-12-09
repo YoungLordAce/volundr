@@ -16,9 +16,24 @@ from src.config_loader import (
     load_config,
 )
 from src.keys_manager import is_recognized_key_or_tsv_drop
+from src.library_forge import (
+    CustomForgeOptions,
+    CustomForgeScanResult,
+    OriginalFilePolicy,
+    execute_custom_forge,
+    replan_items,
+    run_result_to_dict,
+    scan_library,
+    scan_result_to_dict,
+)
 from src.models import PipelineConfig, RoutingOutcome
 from src.router import execute_ingestion_batch, group_ingestion_batches
+from src.runner import ToolProgressUpdate, capture_stream_progress
 from src.watcher import PipelineWatcher, scan_watch_dir_once
+
+
+class CustomForgeConflictError(RuntimeError):
+    """Raised when an operation conflicts with an active Custom Forge or Drop Scan job (HTTP 409)."""
 
 MAX_LOG_ENTRIES = 2000
 MAX_ACTIVITY_ROWS = 200
@@ -121,6 +136,24 @@ class WebForgeRuntime:
         self._subscribers: set[queue.Queue[dict[str, Any]]] = set()
         self._mod_cache: _ModScanCache | None = None
 
+        # Retrofitted Forge & Activity progress + Session Summary
+        self._forge_progress: dict[str, Any] | None = None
+        self._session_forged: int = 0
+        self._session_quarantined: int = 0
+        self._session_action_needed: int = 0
+        self._session_errors: int = 0
+        self._session_source_bytes: int = 0
+        self._session_output_bytes: int = 0
+
+        # Custom Forge runtime state
+        self._custom_forge_active: bool = False
+        self._custom_forge_phase: str = "idle"  # "idle" | "scanning" | "forging"
+        self._resume_watch_after_custom_forge: bool = False
+        self._custom_forge_cancel = threading.Event()
+        self._custom_forge_scan: CustomForgeScanResult | None = None
+        self._custom_forge_progress: dict[str, Any] | None = None
+        self._custom_forge_last_result: dict[str, Any] | None = None
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -133,6 +166,7 @@ class WebForgeRuntime:
                 self._set_error(f"Auto Forge failed to start: {exc}")
 
     def shutdown(self) -> None:
+        self._custom_forge_cancel.set()
         self.pause_watching()
         with self._lock:
             subs = list(self._subscribers)
@@ -175,11 +209,37 @@ class WebForgeRuntime:
         with self._lock:
             if self._last_error:
                 return "error"
-            if self._busy_job or self._scan_in_progress:
+            if self._busy_job or self._scan_in_progress or self._custom_forge_active:
                 return "forging"
             if self._watching:
                 return "watching"
             return "paused"
+
+    def _session_summary_dict(self) -> dict[str, Any]:
+        saved = max(0, self._session_source_bytes - self._session_output_bytes)
+        pct = ((saved / self._session_source_bytes) * 100.0) if self._session_source_bytes > 0 else 0.0
+        return {
+            "forged_count": self._session_forged,
+            "quarantined_count": self._session_quarantined,
+            "action_needed_count": self._session_action_needed,
+            "error_count": self._session_errors,
+            "source_bytes": self._session_source_bytes,
+            "output_bytes": self._session_output_bytes,
+            "bytes_saved": saved,
+            "percent_saved": round(pct, 1),
+        }
+
+    def reset_session_summary(self) -> dict[str, Any]:
+        with self._lock:
+            self._session_forged = 0
+            self._session_quarantined = 0
+            self._session_action_needed = 0
+            self._session_errors = 0
+            self._session_source_bytes = 0
+            self._session_output_bytes = 0
+            summary = self._session_summary_dict()
+        self._broadcast_state()
+        return summary
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -190,6 +250,9 @@ class WebForgeRuntime:
                 "scanning": self._scan_in_progress,
                 "active_job": self._busy_job,
                 "last_error": self._last_error,
+                "custom_forge_locked": self._custom_forge_active,
+                "forge_progress": self._forge_progress,
+                "session_summary": self._session_summary_dict(),
                 "config_path": str(cfg.config_path),
                 "platform_key": cfg.platform_key,
                 "paths": {
@@ -238,8 +301,17 @@ class WebForgeRuntime:
                 "scanning": self._scan_in_progress,
                 "active_job": self._busy_job,
                 "last_error": self._last_error,
+                "custom_forge_locked": self._custom_forge_active,
+                "forge_progress": self._forge_progress,
+                "session_summary": self._session_summary_dict(),
             }
         self._emit("state", data)
+
+    def _on_forge_progress(self, payload: dict[str, Any]) -> None:
+        active = bool(payload.get("active"))
+        with self._lock:
+            self._forge_progress = dict(payload) if active else None
+        self._emit("forge_progress", payload)
 
     def log(self, message: str, *, level: str | None = None) -> None:
         entry = {
@@ -305,6 +377,17 @@ class WebForgeRuntime:
         self._broadcast_state()
 
     def _on_outcome(self, outcome: RoutingOutcome) -> None:
+        with self._lock:
+            if outcome.routed_files:
+                self._session_forged += len(outcome.routed_files)
+                self._session_source_bytes += outcome.source_bytes
+                self._session_output_bytes += outcome.output_bytes
+            if outcome.quarantined_files:
+                self._session_quarantined += len(outcome.quarantined_files)
+            if outcome.action_required:
+                self._session_action_needed += 1
+            if outcome.item_errors:
+                self._session_errors += len(outcome.item_errors)
         row = summarize_outcome(outcome)
         self._finalize_active_row(row)
         if outcome.keys_installed:
@@ -326,6 +409,8 @@ class WebForgeRuntime:
             self.log(f"✖ Item error: {err}", level="error")
 
     def _on_error(self, path: Path, exc: Exception) -> None:
+        with self._lock:
+            self._session_errors += 1
         row = {
             "time": _now_hms(),
             "source": path.name,
@@ -342,6 +427,8 @@ class WebForgeRuntime:
     # ------------------------------------------------------------------
     def start_watching(self) -> bool:
         with self._lock:
+            if self._custom_forge_active:
+                raise CustomForgeConflictError("Auto Forge cannot start while Custom Forge is running.")
             if self._watching and self._watcher is not None:
                 return False
             cfg = load_config(self.config_path)
@@ -354,6 +441,7 @@ class WebForgeRuntime:
                 on_outcome=self._on_outcome,
                 on_error=self._on_error,
                 on_job_start=self._on_job_start,
+                on_progress=self._on_forge_progress,
             )
             watcher.start_background(scan_existing=True)
             self._watcher = watcher
@@ -378,6 +466,8 @@ class WebForgeRuntime:
 
     def trigger_scan_async(self, *, dry_run: bool = False) -> bool:
         with self._lock:
+            if self._custom_forge_active:
+                raise CustomForgeConflictError("Forge Now cannot start while Custom Forge is running.")
             if self._scan_in_progress:
                 return False
             self._scan_in_progress = True
@@ -394,6 +484,7 @@ class WebForgeRuntime:
                     on_outcome=self._on_outcome,
                     on_error=self._on_error,
                     on_job_start=self._on_job_start,
+                    on_progress=self._on_forge_progress,
                 )
                 self.log(
                     f"Forge Now complete: {len(outcomes)} item(s) processed, {errors} error(s).",
@@ -405,6 +496,8 @@ class WebForgeRuntime:
                 with self._lock:
                     self._scan_in_progress = False
                     self._busy_job = None
+                    self._forge_progress = None
+                self._emit("forge_progress", {"active": False})
                 self._broadcast_state()
 
         t = threading.Thread(target=_worker, name="volundr-web-scan", daemon=True)
@@ -420,6 +513,8 @@ class WebForgeRuntime:
         if not paths:
             return False
         with self._lock:
+            if self._custom_forge_active:
+                raise CustomForgeConflictError("Upload forging is paused while Custom Forge is running.")
             if self._watching:
                 return True
             if self._scan_in_progress:
@@ -448,8 +543,33 @@ class WebForgeRuntime:
                         else "Forging uploaded file..."
                     )
                     self._on_job_start(src_label, detail)
+                    self._on_forge_progress({
+                        "active": True,
+                        "mode": "upload",
+                        "current_index": idx,
+                        "total_items": total,
+                        "current_label": src_label,
+                        "tool_detail": "Forging...",
+                        "tool_percent": None,
+                        "overall_percent": ((idx - 1) / max(1, total)) * 100.0,
+                    })
+
+                    def _on_up_tick(upd: ToolProgressUpdate, _i=idx, _t=total, _lbl=src_label) -> None:
+                        tdet = f"{upd.tool_label} {upd.percent:.0f}%" if upd.percent is not None else upd.tool_label
+                        self._on_forge_progress({
+                            "active": True,
+                            "mode": "upload",
+                            "current_index": _i,
+                            "total_items": _t,
+                            "current_label": _lbl,
+                            "tool_detail": tdet,
+                            "tool_percent": upd.percent,
+                            "overall_percent": (((_i - 1) + ((upd.percent or 0.0) / 100.0)) / max(1, _t)) * 100.0,
+                        })
+
                     try:
-                        outcome = execute_ingestion_batch(b_kind, batch, active_cfg, dry_run=False)
+                        with capture_stream_progress(_on_up_tick):
+                            outcome = execute_ingestion_batch(b_kind, batch, active_cfg, dry_run=False)
                         if outcome.keys_installed:
                             try:
                                 active_cfg = load_config(
@@ -467,10 +587,156 @@ class WebForgeRuntime:
                 with self._lock:
                     self._scan_in_progress = False
                     self._busy_job = None
+                    self._forge_progress = None
+                self._emit("forge_progress", {"active": False})
                 self._broadcast_state()
 
         t = threading.Thread(target=_worker, name="volundr-web-upload-forge", daemon=True)
         t.start()
+        return True
+
+    # ------------------------------------------------------------------
+    # Custom Forge (In-Place Library Forging)
+    # ------------------------------------------------------------------
+    def custom_forge_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "active": self._custom_forge_active,
+                "phase": self._custom_forge_phase,
+                "scan": scan_result_to_dict(self._custom_forge_scan) if self._custom_forge_scan else None,
+                "progress": self._custom_forge_progress,
+                "last_result": self._custom_forge_last_result,
+                "default_target": str(self._config.paths.library_root),
+                "default_backup": str(self._config.paths.processed_dir / "custom_forge_backups"),
+            }
+
+    def start_custom_forge_scan_async(
+        self,
+        target_dir: Path,
+        options: CustomForgeOptions,
+    ) -> bool:
+        with self._lock:
+            if self._custom_forge_phase != "idle":
+                raise CustomForgeConflictError(f"Custom Forge is already {self._custom_forge_phase}.")
+            self._custom_forge_phase = "scanning"
+            self._custom_forge_cancel.clear()
+            self._custom_forge_progress = {"phase": "scanning", "files_scanned": 0}
+            cfg = self._config
+
+        def _worker() -> None:
+            try:
+                res = scan_library(
+                    target_dir,
+                    cfg,
+                    options,
+                    on_progress=lambda p: self._emit("custom_forge_scan_progress", p),
+                    cancel_event=self._custom_forge_cancel,
+                )
+                with self._lock:
+                    self._custom_forge_scan = res
+                    self._custom_forge_phase = "idle"
+                    self._custom_forge_progress = None
+                self._emit("custom_forge_scan_done", scan_result_to_dict(res))
+            except Exception as exc:
+                with self._lock:
+                    self._custom_forge_phase = "idle"
+                    self._custom_forge_progress = None
+                self.log(f"✖ Custom Forge scan failed: {exc}", level="error")
+                self._emit("custom_forge_scan_done", {"error": str(exc)})
+
+        threading.Thread(target=_worker, name="volundr-web-cf-scan", daemon=True).start()
+        return True
+
+    def replan_custom_forge(self, options: CustomForgeOptions) -> dict[str, Any]:
+        with self._lock:
+            if self._custom_forge_scan is None:
+                raise ValueError("No Custom Forge scan cached yet — run a scan first.")
+            if self._custom_forge_phase != "idle":
+                raise CustomForgeConflictError(f"Cannot replan while Custom Forge is {self._custom_forge_phase}.")
+            updated = replan_items(self._custom_forge_scan, self._config, options)
+            self._custom_forge_scan = updated
+            return scan_result_to_dict(updated)
+
+    def start_custom_forge_run_async(
+        self,
+        item_ids: list[str],
+        options: CustomForgeOptions,
+    ) -> bool:
+        with self._lock:
+            if self._custom_forge_phase != "idle":
+                raise CustomForgeConflictError(f"Custom Forge is already {self._custom_forge_phase}.")
+            if self._scan_in_progress or self._busy_job is not None:
+                raise CustomForgeConflictError("Cannot start Custom Forge while a drop-folder scan/job is active.")
+            if self._custom_forge_scan is None:
+                raise ValueError("No Custom Forge scan cached yet — run a scan first.")
+            by_id = {it.item_id: it for it in self._custom_forge_scan.items}
+            selected = [by_id[iid] for iid in item_ids if iid in by_id and by_id[iid].status == "actionable"]
+            if not selected:
+                raise ValueError("No actionable items selected to forge.")
+            root_dir = self._custom_forge_scan.root_dir
+            cfg = self._config
+            self._custom_forge_active = True
+            self._custom_forge_phase = "forging"
+            self._custom_forge_cancel.clear()
+            self._custom_forge_progress = {"active": True, "overall_percent": 0.0}
+            was_watching = self._watching
+            self._resume_watch_after_custom_forge = was_watching
+
+        if was_watching:
+            self.pause_watching()
+        self._broadcast_state()
+
+        def _worker() -> None:
+            try:
+                res = execute_custom_forge(
+                    selected,
+                    root_dir,
+                    cfg,
+                    options,
+                    on_progress=self._on_cf_progress,
+                    on_item_update=lambda r: self._emit("custom_forge_item", {
+                        "item_id": r.item_id,
+                        "display_name": r.display_name,
+                        "status": r.status,
+                        "bytes_saved": r.bytes_saved,
+                        "message": r.message,
+                        "error": r.error,
+                    }),
+                    on_log=lambda m: self.log(f"[Custom Forge] {m}"),
+                    cancel_event=self._custom_forge_cancel,
+                )
+                res_dict = run_result_to_dict(res)
+                with self._lock:
+                    self._custom_forge_last_result = res_dict
+                self._emit("custom_forge_done", res_dict)
+            except Exception as exc:
+                self.log(f"✖ Custom Forge failed: {exc}", level="error")
+                self._emit("custom_forge_done", {"error": str(exc)})
+            finally:
+                resume_watch = False
+                with self._lock:
+                    self._custom_forge_active = False
+                    self._custom_forge_phase = "idle"
+                    self._custom_forge_progress = None
+                    resume_watch = self._resume_watch_after_custom_forge
+                    self._resume_watch_after_custom_forge = False
+                self._broadcast_state()
+                if resume_watch:
+                    try:
+                        self.start_watching()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_worker, name="volundr-web-cf-run", daemon=True).start()
+        return True
+
+    def _on_cf_progress(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            self._custom_forge_progress = dict(payload)
+        self._emit("custom_forge_progress", payload)
+
+    def cancel_custom_forge(self) -> bool:
+        self._custom_forge_cancel.set()
         return True
 
     # ------------------------------------------------------------------

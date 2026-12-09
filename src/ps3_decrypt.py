@@ -14,7 +14,7 @@ from typing import BinaryIO, Callable, Protocol
 from src.binary_headers import _parse_iso9660_dir_records, read_iso9660_file
 from src.constants import PS3_DKEY_EXTENSIONS
 from src.models import PipelineConfig
-from src.runner import has_module, run_capture, run_streaming
+from src.runner import emit_stream_progress, has_module, run_capture, run_streaming
 
 SECTOR_SIZE = 2048
 _DKEY_HEX_RE = re.compile(r"^[0-9a-fA-F]{32}$")
@@ -527,11 +527,14 @@ class PurePythonPs3DecBackend:
                         dst_fh.write(out_buf)
                         sector_num += actual_sectors
 
-                    if on_progress is not None and total_sectors > 0:
+                    if total_sectors > 0:
                         pct = int((sector_num * 100) / total_sectors)
                         if pct >= last_reported_pct + 5 or pct == 100:
                             last_reported_pct = pct
-                            on_progress(f"PS3Decrypt (python): {pct}% complete")
+                            msg = f"PS3Decrypt (python): {pct}% complete"
+                            emit_stream_progress("PS3Decrypt", msg, float(pct))
+                            if on_progress is not None:
+                                on_progress(msg)
 
                 # Preserve any trailing sub-sector bytes if present
                 trailing = src_fh.read()

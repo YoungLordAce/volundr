@@ -162,6 +162,70 @@ SIBLING_TEMP_MARKER_SUFFIXES: tuple[str, ...] = (
 # Syncthing temporary file prefixes
 SYNCTHING_TEMP_PREFIXES: tuple[str, ...] = ("~syncthing~", ".syncthing.")
 
+# Conservative ignore sets used by Custom Forge (`src/library_forge.py`) when walking live
+# emulator ROM libraries (ES-DE, RetroArch, Daijisho, LaunchBox, Batocera, OnionOS, etc.)
+LIBRARY_IGNORED_DIR_NAMES: frozenset[str] = frozenset({
+    "media",
+    "images",
+    "videos",
+    "manuals",
+    "marquees",
+    "miximages",
+    "screenshots",
+    "covers",
+    "boxart",
+    "wheel",
+    "downloaded_images",
+    "downloaded_media",
+    "saves",
+    "states",
+    "savestates",
+    "cheats",
+    "bios",
+    "shaders",
+    "overlays",
+    "_mods",
+    "subchannels",
+    "custom_forge_backups",
+    ".git",
+    "@eadir",
+    "#recycle",
+})
+
+LIBRARY_IGNORED_EXTENSIONS: frozenset[str] = (
+    frozenset({
+        ".srm", ".sav", ".state",
+        ".st0", ".st1", ".st2", ".st3", ".st4", ".st5", ".st6", ".st7", ".st8", ".st9",
+        ".mcr", ".mcd", ".ps2", ".vmp", ".eep", ".fla", ".rtc",
+        ".cht", ".m3u", ".xml", ".cfg", ".opt", ".slp", ".dpt",
+        ".bak", ".orig", ".log", ".savestate",
+    })
+    | PATCH_EXTENSIONS
+    | NON_ROM_SIDECAR_EXTENSIONS
+    | TEMP_DOWNLOAD_SUFFIXES
+)
+
+
+def is_library_ignored_dir(path) -> bool:
+    """Return True if directory `path` should be pruned during a Custom Forge library scan."""
+    name = path.name
+    low = name.lower()
+    if not name or name.startswith(".") or is_syncthing_temp(name):
+        return True
+    return low in LIBRARY_IGNORED_DIR_NAMES
+
+
+def is_library_ignored_file(path) -> bool:
+    """Return True if file `path` is emulator save/metadata/artwork/patch/sidecar and should be skipped."""
+    if is_ignored_metadata_file(path) or is_syncthing_temp(path.name):
+        return True
+    ext = path.suffix.lower()
+    if ext in LIBRARY_IGNORED_EXTENSIONS:
+        return True
+    if ext == ".md":
+        return is_ignored_sidecar_file(path)
+    return False
+
 # Default relative candidate paths for Nintendo 3DS decryption keys & eShop seed database
 DEFAULT_CTR_KEY_RELPATHS: tuple[str, ...] = (
     "./tools/3ds/aes_keys.txt",
