@@ -369,6 +369,21 @@ def _count_archive_roms(inspection: ArchiveInspection) -> tuple[int, list[str]]:
     return len(sig_files), [e.path for e in sig_files]
 
 
+def _is_optimal_vita3k_zip(archive_path: Path, inspection: ArchiveInspection) -> bool:
+    """
+    Return True if `archive_path` is already a clean Vita3K-installable NoNpDrm `.zip`
+    (contains `sce_sys/param.sfo` and no raw `.pkg` installer inside).
+    """
+    if archive_path.suffix.lower() != ".zip":
+        return False
+    lower_paths = [e.path.lower() for e in inspection.file_entries if not e.path.startswith("__MACOSX/")]
+    if not lower_paths:
+        return False
+    if any(p.endswith(".pkg") for p in lower_paths):
+        return False
+    return any(p == "sce_sys/param.sfo" or p.endswith("/sce_sys/param.sfo") for p in lower_paths)
+
+
 def _inspect_single_game_archive(
     archive_path: Path,
     inspection: ArchiveInspection,
@@ -384,11 +399,6 @@ def _inspect_single_game_archive(
     ]
     if not files:
         return None
-
-    # Prefer descriptor (.cue/.gdi) or largest binary payload for preview sniffing
-    chosen = next((e for e in files if e.suffix in (".cue", ".gdi")), None)
-    if chosen is None:
-        chosen = max(files, key=lambda e: e.size)
 
     # Try preview extraction into a tiny temp dir for binary magic sniffing
     with StagingJobDir(config, prefix="_cf_peek_", create=True) as peek_dir:
@@ -410,15 +420,6 @@ def _inspect_single_game_archive(
         except Exception:
             pass
 
-    # Fallback: synthetic filename extension identification when preview wasn't possible
-    if platform_hint and platform_hint in config.systems:
-        return IdentificationResult(
-            system_id=platform_hint,
-            method=ident.method if "ident" in locals() else identify_single_file(archive_path).method,
-            confidence="medium",
-            reason=f"Archive `{archive_path.name}` matched folder hint `{platform_hint}`",
-            primary_file=archive_path,
-        )
     return None
 
 
@@ -657,6 +658,25 @@ def scan_library(
                             archive_inspection=insp,
                             status="optimal",
                             planned_action="Arcade set (passthrough)",
+                        )
+                    )
+                    continue
+
+                if _is_optimal_vita3k_zip(f, insp):
+                    raw_items.append(
+                        CustomForgeItem(
+                            item_id=_make_item_id(f, target_root),
+                            primary_path=f,
+                            companion_paths=comps,
+                            parent_dir=cur_dir,
+                            rel_folder=rel_folder,
+                            display_name=f.name,
+                            system_id="psvita",
+                            source_size_bytes=total_sz,
+                            is_archive=True,
+                            archive_inspection=insp,
+                            status="optimal",
+                            planned_action="Already optimal (Vita3K .zip)",
                         )
                     )
                     continue
@@ -926,6 +946,9 @@ def replan_items(
             continue
         if item.archive_inspection is not None and item.archive_inspection.is_arcade:
             planned.append(replace(item, status="optimal", planned_action="Arcade set (passthrough)"))
+            continue
+        if item.archive_inspection is not None and _is_optimal_vita3k_zip(item.primary_path, item.archive_inspection):
+            planned.append(replace(item, status="optimal", planned_action="Already optimal (Vita3K .zip)"))
             continue
 
         if item.is_archive and not options.process_archives:

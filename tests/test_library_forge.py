@@ -114,13 +114,29 @@ class TestLibraryForge(unittest.TestCase):
             with zipfile.ZipFile(single_zip, "w") as zf:
                 zf.writestr("Metroid (USA).gba", _make_valid_gba_rom("METROID"))
 
+            # Already-forged Vita3K .zip (contains <TitleID>/sce_sys/param.sfo) -> must be optimal!
+            vita_dir = lib / "psvita"
+            vita_dir.mkdir()
+            vita_zip = vita_dir / "Borderlands 2 [PCSE00383] [v01.00].zip"
+            with zipfile.ZipFile(vita_zip, "w") as zf:
+                zf.writestr("PCSE00383/sce_sys/param.sfo", b"\x00PSF" + b"\x00" * 32)
+                zf.writestr("PCSE00383/eboot.bin", b"SCE\x00" + b"\x00" * 32)
+
+            # Switch Mods/exefs folder with mod zips -> must be pruned / ignored!
+            sw_mods = lib / "switch" / "Mods" / "exefs"
+            sw_mods.mkdir(parents=True)
+            with zipfile.ZipFile(sw_mods / "stable-60fps-v2.zip", "w") as zf:
+                zf.writestr("exefs/1234.pchtxt", b"@nsobid-1234\n")
+
             scan = scan_library(lib, cfg, CustomForgeOptions())
             by_name = {it.display_name: it for it in scan.items}
 
             self.assertNotIn("cover.png", by_name)
             self.assertNotIn("game.srm", by_name)
             self.assertNotIn("gamelist.xml", by_name)
+            self.assertNotIn("stable-60fps-v2.zip", by_name)
 
+            self.assertEqual(by_name["Borderlands 2 [PCSE00383] [v01.00].zip"].status, "optimal")
             self.assertEqual(by_name["Sonic (USA).smd"].status, "actionable")
             self.assertEqual(by_name["Sonic (USA).smd"].planned_output_names, ("Sonic (USA).md",))
             self.assertEqual(by_name["TwoGames.zip"].status, "skipped")
