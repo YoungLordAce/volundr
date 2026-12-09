@@ -3,7 +3,7 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
-## [Unreleased]
+## [0.8.2] - 2026-12-09
 
 ### Fixed
 - **Standalone Switch Update `.nsp` Misclassified as Base Game When `prod.keys` Is Installed (`src/switch_bundler.py`, `tests/test_switch_bundler.py`, `tests/test_phase2b_binary_first_and_xci.py`):**
