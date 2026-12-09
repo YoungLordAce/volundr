@@ -173,7 +173,7 @@ class WebServerApiTests(unittest.TestCase):
                     # 3. Doctor returns checks & 4 key slots
                     doc = client.get("/api/doctor")
                     self.assertEqual(doc.status_code, 200)
-                    self.assertEqual(len(doc.json()["key_slots"]), 4)
+                    self.assertEqual(len(doc.json()["key_slots"]), 5)
                     self.assertTrue(any(c["item"] == "Python 3.11+" for c in doc.json()["checks"]))
 
                     # 4. Settings reports env_locked and persists advanced updates

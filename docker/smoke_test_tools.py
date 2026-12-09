@@ -338,11 +338,16 @@ def main() -> int:
         assert xd_restored.read_bytes() == mod_bytes
         print("[OK] 9/10 xdelta3 (encode + decode byte-for-byte round-trip)")
 
-        # 10. Built-in 3DS pycryptodome runtime check
+        # 10. Built-in 3DS & PS3 pycryptodome runtime check (+ optional native PS3Dec)
         from Crypto.Cipher import AES
         ct = AES.new(b"\x00" * 16, AES.MODE_ECB).encrypt(b"\x00" * 16)
         assert len(ct) == 16
-        print("[OK] 10/10 built-in 3DS AES crypto (pycryptodome)")
+        if cfg.binaries.ps3dec is not None and cfg.binaries.ps3dec.is_file():
+            ps3_proc = _run([str(cfg.binaries.ps3dec)], check=False)
+            assert ps3_proc.returncode >= 0
+            print("[OK] 10/10 built-in 3DS/PS3 AES crypto + native PS3Dec")
+        else:
+            print("[OK] 10/10 built-in 3DS/PS3 AES crypto (pycryptodome)")
 
     print("ALL 9 EXTERNAL TOOLS + BUILT-IN 3DS CRYPTO PASSED FUNCTIONAL CONTAINER SMOKE TESTS!")
     return 0

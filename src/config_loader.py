@@ -86,6 +86,7 @@ DEFAULT_PATH_LOOKUP_NAMES: dict[str, tuple[str, ...]] = {
     "cdecrypt": ("cdecrypt", "CDecrypt"),
     "pkg2zip": ("pkg2zip",),
     "xdelta3": ("xdelta3",),
+    "ps3dec": ("PS3Dec", "ps3dec"),
 }
 
 
@@ -450,6 +451,8 @@ ENV_OVERRIDE_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("conversion", "xbox360_format", "VOLUNDR_XBOX360_FORMAT", "str"),
     ("conversion", "xbox360_strip_system_update", "VOLUNDR_XBOX360_STRIP_SYSTEM_UPDATE", "bool"),
     ("conversion", "xbox360_filter_tu_by_media_id", "VOLUNDR_XBOX360_FILTER_TU_BY_MEDIA_ID", "bool"),
+    ("conversion", "ps3_format", "VOLUNDR_PS3_FORMAT", "str"),
+    ("conversion", "ps3_decrypt_backend", "VOLUNDR_PS3_DECRYPT_BACKEND", "str"),
 )
 
 
@@ -681,6 +684,7 @@ def load_config(
         cdecrypt=resolve_binary("cdecrypt", _tool_candidates("cdecrypt"), project_root),
         pkg2zip=resolve_binary("pkg2zip", _tool_candidates("pkg2zip"), project_root),
         xdelta3=resolve_binary("xdelta3", _tool_candidates("xdelta3"), project_root),
+        ps3dec=resolve_binary("ps3dec", _tool_candidates("ps3dec"), project_root),
     )
 
     # 4. [conversion]
@@ -696,6 +700,14 @@ def load_config(
     xbox360_fmt = str(conv_raw.get("xbox360_format", "iso")).strip().lower()
     if xbox360_fmt not in ("iso", "xex"):
         raise ConfigError("`conversion.xbox360_format` must be 'iso' or 'xex'.")
+
+    ps3_fmt = str(conv_raw.get("ps3_format", "iso")).strip().lower()
+    if ps3_fmt not in ("iso", "jb", "chd"):
+        raise ConfigError("`conversion.ps3_format` must be 'iso', 'jb', or 'chd'.")
+
+    ps3_backend = str(conv_raw.get("ps3_decrypt_backend", "auto")).strip().lower()
+    if ps3_backend not in ("auto", "tonyp7", "redrrx", "python"):
+        raise ConfigError("`conversion.ps3_decrypt_backend` must be 'auto', 'tonyp7', 'redrrx', or 'python'.")
 
     conversion = ConversionSettings(
         psp_to_chd=bool(conv_raw.get("psp_to_chd", True)),
@@ -720,6 +732,8 @@ def load_config(
         xbox360_format=xbox360_fmt,
         xbox360_strip_system_update=bool(conv_raw.get("xbox360_strip_system_update", True)),
         xbox360_filter_tu_by_media_id=bool(conv_raw.get("xbox360_filter_tu_by_media_id", True)),
+        ps3_format=ps3_fmt,
+        ps3_decrypt_backend=ps3_backend,
     )
 
     # 5. [systems] — seed built-in defaults first when `auto_register_builtin_systems = true`,

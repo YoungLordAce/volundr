@@ -498,6 +498,8 @@ def create_app(config_path: str | Path, *, auto_watch: bool = False) -> FastAPI:
                 "xbox360_format": c.xbox360_format,
                 "xbox360_strip_system_update": c.xbox360_strip_system_update,
                 "xbox360_filter_tu_by_media_id": c.xbox360_filter_tu_by_media_id,
+                "ps3_format": c.ps3_format,
+                "ps3_decrypt_backend": c.ps3_decrypt_backend,
                 "deinterleave_smd": c.deinterleave_smd,
                 "strip_pce_header": c.strip_pce_header,
             },

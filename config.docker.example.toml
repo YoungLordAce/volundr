@@ -83,6 +83,7 @@ zarchive = ["/usr/local/bin/zarchive", "/usr/bin/zarchive", "zarchive"]
 cdecrypt = ["/usr/local/bin/cdecrypt", "/usr/bin/cdecrypt", "cdecrypt"]
 pkg2zip = ["/usr/local/bin/pkg2zip", "/usr/bin/pkg2zip", "pkg2zip"]
 xdelta3 = ["/usr/local/bin/xdelta3", "/usr/bin/xdelta3", "xdelta3"]
+ps3dec = ["/usr/local/bin/PS3Dec", "/opt/volundr-tools/ps3/PS3Dec", "./tools/ps3/PS3Dec", "PS3Dec", "ps3dec"]
 
 [conversion]
 psx_multidisc_pbp = true
@@ -107,6 +108,8 @@ strip_pce_header = false
 xbox360_format = "iso"
 xbox360_strip_system_update = true
 xbox360_filter_tu_by_media_id = true
+ps3_format = "iso"
+ps3_decrypt_backend = "auto"
 
 [systems.cps1]
 folder = "cps1"

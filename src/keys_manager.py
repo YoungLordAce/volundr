@@ -22,8 +22,9 @@ import tempfile
 import zipfile
 
 from src.archive_handler import ArchiveEntry, ArchiveError, validate_safe_entries
-from src.constants import is_ignored_metadata_file, is_ignored_metadata_name
+from src.constants import PS3_DKEY_EXTENSIONS, is_ignored_metadata_file, is_ignored_metadata_name
 from src.models import PipelineConfig
+from src.ps3_decrypt import is_valid_dkey_file
 
 # Canonical destinations inside `<project_root>/tools/`
 SWITCH_KEYS_RELPATH = Path("tools/nscb/ztools/prod.keys")
@@ -32,6 +33,7 @@ CTR_AES_KEYS_RELPATH = Path("tools/3ds/aes_keys.txt")
 CTR_BOOT9_RELPATH = Path("tools/3ds/boot9.bin")
 CTR_SEEDDB_RELPATH = Path("tools/3ds/seeddb.bin")
 PSVITA_TOOLS_RELDIR = Path("tools/psvita")
+PS3_DKEYS_RELDIR = Path("tools/ps3/dkeys")
 
 _SWITCH_KEY_LINE_RE = re.compile(r"^\s*[a-z0-9_]+\s*=\s*[0-9a-fA-F]{16,}\s*$", re.MULTILINE)
 _CTR_KEY_LINE_RE = re.compile(r"^\s*(?:slot0x[0-9a-fA-F]{2}Key[XYN]?|common\d+|generator)\s*=", re.MULTILINE | re.IGNORECASE)
@@ -41,6 +43,7 @@ KEY_KIND_SWITCH = "switch_keys"
 KEY_KIND_CTR_KEYS = "ctr_keys"
 KEY_KIND_CTR_SEEDDB = "ctr_seeddb"
 KEY_KIND_PSVITA_TSV = "psvita_tsv"
+KEY_KIND_PS3_DKEY = "ps3_dkey"
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,6 +222,16 @@ def classify_key_or_tsv_file(file_path: Path) -> ClassifiedKeyFile | None:
             label=f"PS Vita License DB ({dest_name})",
         )
 
+    # 5. PlayStation 3 Redump `.dkey` disc keys (16 raw bytes or 32 hex chars)
+    if file_path.suffix.lower() == ".dkey" and is_valid_dkey_file(file_path):
+        dest_name = file_path.name
+        return ClassifiedKeyFile(
+            kind=KEY_KIND_PS3_DKEY,
+            source_path=file_path,
+            dest_relpath=PS3_DKEYS_RELDIR / dest_name,
+            label=f"PS3 Disc Key ({dest_name})",
+        )
+
     return None
 
 
@@ -250,7 +263,7 @@ def _is_key_only_zip(zip_path: Path) -> bool:
     found_key_like = False
     for info in file_infos:
         leaf = PurePosixPath(info.filename).name.lower()
-        if leaf in recognized_names or leaf.endswith(".tsv"):
+        if leaf in recognized_names or leaf.endswith((".tsv", ".dkey")):
             found_key_like = True
         elif leaf.endswith((".txt", ".md", ".url", ".nfo")):
             continue  # Readme/notes alongside keys are fine
@@ -560,6 +573,32 @@ def get_key_slot_statuses(config: PipelineConfig) -> tuple[KeySlotStatus, ...]:
         vita_detail = "Not imported yet"
         vita_installed = False
 
+    ps3_dkeys_dir = root / PS3_DKEYS_RELDIR
+    ps3_dkey_files = (
+        [p for p in ps3_dkeys_dir.iterdir() if p.is_file() and p.suffix.lower() in PS3_DKEY_EXTENSIONS]
+        if ps3_dkeys_dir.is_dir()
+        else []
+    )
+    ps3_index_exists = (root / "tools" / "ps3" / "dkeys.txt").is_file() or (ps3_dkeys_dir / "dkeys.txt").is_file()
+    ps3_key_count = len(ps3_dkey_files)
+    if ps3_key_count > 0 or ps3_index_exists:
+        ps3_installed = True
+        ps3_state = "ready"
+        if ps3_key_count > 0 and ps3_index_exists:
+            ps3_badge = f"Ready ({ps3_key_count} keys + index) ✓"
+            ps3_detail = f"{ps3_key_count} .dkey file(s) + dkeys.txt in tools/ps3/dkeys/"
+        elif ps3_key_count > 0:
+            ps3_badge = f"Ready ({ps3_key_count} {'key' if ps3_key_count == 1 else 'keys'}) ✓"
+            ps3_detail = f"{ps3_key_count} .dkey file(s) installed in tools/ps3/dkeys/"
+        else:
+            ps3_badge = "Ready (dkeys.txt) ✓"
+            ps3_detail = "Consolidated dkeys.txt key index installed"
+    else:
+        ps3_installed = False
+        ps3_state = "optional"
+        ps3_badge = "Optional"
+        ps3_detail = "Not imported yet (drop .dkey files alongside ISOs or import here)"
+
     return (
         KeySlotStatus(
             slot_id=KEY_KIND_SWITCH,
@@ -604,5 +643,16 @@ def get_key_slot_statuses(config: PipelineConfig) -> tuple[KeySlotStatus, ...]:
             file_filter="PS Vita License DB (*.tsv *.zip);;All Files (*)",
             state=vita_state,
             badge_text=vita_badge,
+        ),
+        KeySlotStatus(
+            slot_id=KEY_KIND_PS3_DKEY,
+            console="PlayStation 3",
+            file_hint="*.dkey (Redump disc keys)",
+            installed=ps3_installed,
+            detail=ps3_detail,
+            benefit="Decrypts encrypted Redump PS3 .iso images into emulator-ready .iso, JB folder, or .chd (decrypted ISOs & JB folders work without keys).",
+            file_filter="PS3 Disc Keys (*.dkey *.zip);;All Files (*)",
+            state=ps3_state,
+            badge_text=ps3_badge,
         ),
     )

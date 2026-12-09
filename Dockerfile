@@ -50,8 +50,8 @@ RUN dnf install -y --setopt=install_weak_deps=False \
 
 WORKDIR /app
 
-# 2. Fetch & SHA-256 verify all 7 prebuilt Linux tools from `volundr-tools`:
-#    7zz, psxpackager, squirrel (standalone PyInstaller), zarchive, cdecrypt, pkg2zip, xdelta3
+# 2. Fetch & SHA-256 verify prebuilt Linux tools from `volundr-tools`:
+#    7zz, psxpackager, squirrel (standalone PyInstaller), zarchive, cdecrypt, pkg2zip, xdelta3, ps3dec
 ARG VOLUNDR_TOOLS_BUILD_ID=""
 COPY docker/install_tools.py /app/docker/install_tools.py
 RUN echo "volundr-tools build: ${VOLUNDR_TOOLS_BUILD_ID:-latest}" \

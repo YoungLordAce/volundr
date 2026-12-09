@@ -36,6 +36,11 @@ REQUIRED_LINUX_TOOLS: tuple[str, ...] = (
     "xdelta3",
 )
 
+# Optional tools installed when present in the volundr-tools manifest
+OPTIONAL_LINUX_TOOLS: tuple[str, ...] = (
+    "ps3dec",
+)
+
 # Single-binary tools that should also be symlinked onto PATH under `/usr/local/bin/`
 PATH_SYMLINK_TOOLS: frozenset[str] = frozenset({
     "7z",
@@ -43,6 +48,7 @@ PATH_SYMLINK_TOOLS: frozenset[str] = frozenset({
     "cdecrypt",
     "pkg2zip",
     "xdelta3",
+    "ps3dec",
 })
 
 
@@ -136,6 +142,7 @@ def install_tools_from_manifest(
     bin_dir: Path,
     arch: str = "x64",
     tool_keys: tuple[str, ...] = REQUIRED_LINUX_TOOLS,
+    optional_tool_keys: tuple[str, ...] = OPTIONAL_LINUX_TOOLS,
     downloader=_download_file,
 ) -> dict[str, Path]:
     """Download, SHA-256 verify, extract, and wire up all requested Linux tools."""
@@ -144,11 +151,16 @@ def install_tools_from_manifest(
     bin_dir.mkdir(parents=True, exist_ok=True)
 
     installed: dict[str, Path] = {}
+    all_keys = list(tool_keys) + [k for k in optional_tool_keys if k not in tool_keys]
+    optional_set = set(optional_tool_keys)
     with tempfile.TemporaryDirectory(prefix="volundr_docker_tools_") as tmp:
         tmp_path = Path(tmp)
-        for key in tool_keys:
+        for key in all_keys:
             entry = arch_tools.get(key)
             if not isinstance(entry, dict):
+                if key in optional_set:
+                    print(f"[volundr-tools] Optional tool `{key}` not present in manifest (`linux/{arch}`) — skipping.")
+                    continue
                 raise RuntimeError(f"Required tool `{key}` missing from manifest (`linux/{arch}`).")
 
             url = str(entry["url"])

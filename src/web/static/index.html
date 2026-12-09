@@ -372,6 +372,23 @@
               <option value="xex">xex (extract default.xex folder for Recomp/RGH)</option>
             </select>
           </div>
+          <div class="field">
+            <label for="adv-ps3-fmt">PS3 ISO Output <span class="env-badge" data-env-key="conversion.ps3_format"></span></label>
+            <select id="adv-ps3-fmt" class="input">
+              <option value="iso">Decrypted .iso (ARMSX3 / RPCS3)</option>
+              <option value="jb">PS3_GAME JB Folder (RPCS3)</option>
+              <option value="chd">Compressed .chd (ARMSX3 Mobile)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="adv-ps3-backend">PS3 Decrypt Backend <span class="env-badge" data-env-key="conversion.ps3_decrypt_backend"></span></label>
+            <select id="adv-ps3-backend" class="input">
+              <option value="auto">Auto (PS3Dec → Python)</option>
+              <option value="tonyp7">tonyp7/PS3Dec</option>
+              <option value="redrrx">Redrrx/ps3dec</option>
+              <option value="python">Pure Python (built-in)</option>
+            </select>
+          </div>
         </div>
         <div class="check-grid">
           <label class="check-label"><input id="adv-xbox360-strip-update" type="checkbox"> Skip $SystemUpdate when extracting Xbox 360 XEX folders <span class="env-badge" data-env-key="conversion.xbox360_strip_system_update"></span></label>

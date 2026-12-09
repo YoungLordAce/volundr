@@ -104,6 +104,8 @@ class IdentificationResult:
     vita_zrif: str | None = None
     xbox360_stfs_category: str | None = None  # "title_update", "dlc", "xbla", "god", "other"
     xbox360_media_id: str | None = None
+    is_encrypted_ps3: bool = False
+    ps3_dkey_file: Path | None = None
     internal_title: str | None = None
     product_serial: str | None = None
     binary_disc_number: int | None = None
@@ -127,6 +129,7 @@ class ConversionArtifact:
     is_installable_cia: bool = False
     is_vita_addon: bool = False
     is_xbox360_addon: bool = False
+    is_ps3_encrypted: bool = False
     is_directory: bool = False
     summary: str = ""
     canonical_stem: str | None = None
@@ -178,6 +181,7 @@ class BinaryPaths:
     cdecrypt: Path | None = None
     pkg2zip: Path | None = None
     xdelta3: Path | None = None
+    ps3dec: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +210,8 @@ class ConversionSettings:
     xbox360_format: str = "iso"
     xbox360_strip_system_update: bool = True
     xbox360_filter_tu_by_media_id: bool = True
+    ps3_format: str = "iso"
+    ps3_decrypt_backend: str = "auto"
 
 
 @dataclass(frozen=True, slots=True)

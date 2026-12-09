@@ -17,6 +17,7 @@ tools/*
 **/prod.keys
 **/title.keys
 **/PSV_*.tsv
+**/*.dkey
 
 # Local-only AI agent rules, skills, & implementation plans
 AGENTS.md

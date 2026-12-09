@@ -201,6 +201,9 @@ DEFAULT_XDELTA3_RELPATHS: tuple[str, ...] = (
     "./tools/xdelta3/xdelta3",
 )
 
+# PS3 Redump disc key extensions
+PS3_DKEY_EXTENSIONS: frozenset[str] = frozenset({".dkey", ".key"})
+
 # Built-in default relative tool paths merged into `config_loader.load_config()` so
 # existing user `config.toml` files automatically discover tools installed into `./tools/`.
 DEFAULT_TOOL_RELPATHS: dict[str, dict[str, tuple[str, ...]]] = {
@@ -214,6 +217,7 @@ DEFAULT_TOOL_RELPATHS: dict[str, dict[str, tuple[str, ...]]] = {
         "cdecrypt": ("./tools/wiiu/cdecrypt.exe",),
         "pkg2zip": ("./tools/psvita/pkg2zip.exe",),
         "xdelta3": ("./tools/xdelta3/xdelta3.exe",),
+        "ps3dec": ("./tools/ps3/PS3Dec.exe", "./tools/ps3/ps3dec.exe"),
     },
     "linux": {
         "seven_zip": ("./tools/7z/7zz",),
@@ -229,6 +233,7 @@ DEFAULT_TOOL_RELPATHS: dict[str, dict[str, tuple[str, ...]]] = {
         "cdecrypt": ("./tools/wiiu/cdecrypt",),
         "pkg2zip": ("./tools/psvita/pkg2zip",),
         "xdelta3": ("./tools/xdelta3/xdelta3",),
+        "ps3dec": ("./tools/ps3/PS3Dec", "./tools/ps3/ps3dec"),
     },
 }
 
