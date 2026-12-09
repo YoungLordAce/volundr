@@ -3,6 +3,13 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [Unreleased]
+
+### Fixed
+- **Standalone Switch Update `.nsp` Misclassified as Base Game When `prod.keys` Is Installed (`src/switch_bundler.py`, `tests/test_switch_bundler.py`, `tests/test_phase2b_binary_first_and_xci.py`):**
+  - Updated `_scan_container_entries_for_tids()` / `_scan_nca_entry()` to check NCA header byte `0x205` (`ContentType`) and restrict key-assisted NCA TitleID discovery to **`ContentType == 0x01` (Meta / CNMT)** NCAs (sorting non-`.cnmt.nca` entries smallest-first so tiny Meta NCAs in retail Deluxe `.xci`/`.xcz` carts are found immediately, and falling back to non-Meta NCAs only when a container has zero `.tik`, `.xml`, and Meta NCAs).
+  - Prevents Control (`0x02`), Manual/Legal (`0x03`), and BKTR Patch Program (`0x00`) NCAs inside standalone Switch Update `.nsp` files—which carry the Base game's `...000` `ProgramId` at `0x210`—from falsely flagging the update as containing a Base game and routing the update `.nsp` directly into `library/switch/` without waiting for or merging with the Base donor.
+
 ## [0.8.1] - 2026-12-08
 
 ### Fixed

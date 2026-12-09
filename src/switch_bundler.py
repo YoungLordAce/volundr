@@ -502,10 +502,14 @@ def _scan_container_entries_for_tids(
 
     # 3. Optional Key-Assisted NCA XTS Fallback (`header_key` in prod.keys)
     # Also runs when `.tik`/`.xml` only listed bundled Update/DLC content so a
-    # ticketless Base NCA inside a Deluxe or externally-merged XCI/NSP is never missed.
+    # ticketless Base Meta NCA inside a Deluxe or externally-merged XCI/NSP is never missed.
+    # IMPORTANT: Only `ContentType == 0x01` (Meta / CNMT) NCAs authoritatively declare which
+    # titles are packaged in a container. Non-Meta NCAs (`0x00` Program/BKTR Patch, `0x02`
+    # Control, `0x03` Manual/Legal) inside a standalone Update NSP carry the Base game's
+    # `ProgramId` (`...000`) at `0x210` and MUST NOT be treated as a Base game!
     header_key = _load_switch_header_key(keys_path)
     if header_key is not None:
-        def _scan_nca_entry(rel_off: int) -> str | None:
+        def _scan_nca_entry(rel_off: int) -> tuple[str, int] | None:
             sec1_abs = data_start + rel_off + 0x200
             if file_size is not None and sec1_abs + 0x200 > file_size:
                 return None
@@ -519,9 +523,10 @@ def _scan_container_entries_for_tids(
             dec = _decrypt_nca_xts_sector(sec1, header_key, sector_index=1)
             if dec is None or dec[0:4] not in (b"NCA3", b"NCA2", b"NCA0"):
                 return None
+            content_type = dec[0x05]
             prog_id = int.from_bytes(dec[0x10:0x18], "little")
             tid = f"{prog_id:016X}"
-            return tid if tid.startswith("01") else None
+            return (tid, content_type) if tid.startswith("01") else None
 
         cnmt_ncas = sorted(
             (
@@ -532,13 +537,17 @@ def _scan_container_entries_for_tids(
             key=lambda item: item[2],
         )
         for _name, rel_off, _sz in cnmt_ncas[:512]:
-            tid = _scan_nca_entry(rel_off)
-            if tid is not None and tid not in found:
-                found.append(tid)
+            res = _scan_nca_entry(rel_off)
+            if res is not None:
+                tid, ctype = res
+                if ctype == 0x01 and tid not in found:
+                    found.append(tid)
 
         if not _has_base_tid(found):
-            # Inspect largest NCAs first (Program NCAs) so Deluxe/Rev carts and merged
-            # packages with many tiny DLC/Update NCAs immediately discover the Base NCA.
+            # Retail GameCard `.xci`/`.xcz` containers often omit the `.cnmt.nca` suffix on
+            # Meta NCAs (naming them `<hash>.nca`). Sort smallest-first so tiny Meta NCAs
+            # (`ContentType == 0x01`, typically 1-16 KiB) are discovered immediately even in
+            # Deluxe/Rev carts with many DLCs.
             # Include `.ncz` because `.xcz`/`.nsz` keep NCA headers (`0x000..0x4000`) uncompressed.
             other_ncas = sorted(
                 (
@@ -549,14 +558,25 @@ def _scan_container_entries_for_tids(
                     and sz >= 0x400
                 ),
                 key=lambda item: item[2],
-                reverse=True,
             )
+            non_meta_fallback: list[str] = []
             for _name, rel_off, _sz in other_ncas[:512]:
-                tid = _scan_nca_entry(rel_off)
-                if tid is not None and tid not in found:
-                    found.append(tid)
-                    if classify_switch_title_id(tid)[1] == SwitchContentRole.BASE:
-                        break
+                res = _scan_nca_entry(rel_off)
+                if res is None:
+                    continue
+                tid, ctype = res
+                if ctype == 0x01:
+                    if tid not in found:
+                        found.append(tid)
+                        if classify_switch_title_id(tid)[1] == SwitchContentRole.BASE:
+                            break
+                elif not found and tid not in non_meta_fallback:
+                    non_meta_fallback.append(tid)
+
+            # Only if the container had zero `.tik`, zero `.xml`, AND zero `ContentType == 0x01`
+            # Meta NCAs (e.g. a stripped/synthetic stub), fall back to non-Meta NCA IDs.
+            if not found and non_meta_fallback:
+                found.extend(non_meta_fallback)
 
     return tuple(found)
 

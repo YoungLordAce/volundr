@@ -838,6 +838,150 @@ class SwitchBundlerTests(unittest.TestCase):
             )
             self.assertFalse(ext_merged_nas.exists())
 
+    def test_update_nsp_with_base_program_id_in_non_meta_ncas_not_misclassified_as_base(self) -> None:
+        """
+        Regression test: real Horizon OS Update/Patch `.nsp` packages contain Control (`0x02`),
+        Manual/Legal (`0x03`), and BKTR Patch Program (`0x00`) NCAs whose NCA header `ProgramId`
+        (`0x210`) is the Base game's TitleID (`...000`), while only the Meta NCA (`0x01`) and
+        `.tik`/`.xml` carry `...800`. With `prod.keys` present, `_scan_container_entries_for_tids`
+        must NOT treat those non-Meta NCAs as a Base game and route the Update `.nsp` standalone.
+        """
+        try:
+            from Crypto.Cipher import AES  # noqa: F401
+        except ImportError:
+            try:
+                from Cryptodome.Cipher import AES  # noqa: F401
+            except ImportError:
+                self.skipTest("Requires pycryptodome")
+
+        import struct
+        from src.switch_bundler import extract_title_ids_from_pfs0
+        from tests.test_phase2b_binary_first_and_xci import _build_encrypted_cnmt_nca
+
+        def _build_pfs0(entries: list[tuple[str, bytes]]) -> bytes:
+            str_table = bytearray()
+            str_offsets: list[int] = []
+            for name, _payload in entries:
+                str_offsets.append(len(str_table))
+                str_table.extend(name.encode("ascii") + b"\x00")
+            while len(str_table) % 16 != 0:
+                str_table.append(0)
+            entry_table = bytearray()
+            data_blob = bytearray()
+            for idx, (_name, payload) in enumerate(entries):
+                rel_off = len(data_blob)
+                entry = bytearray(24)
+                struct.pack_into("<Q", entry, 0, rel_off)
+                struct.pack_into("<Q", entry, 8, len(payload))
+                struct.pack_into("<I", entry, 16, str_offsets[idx])
+                entry_table.extend(entry)
+                data_blob.extend(payload)
+            hdr = struct.pack("<4sIII", b"PFS0", len(entries), len(str_table), 0)
+            return hdr + bytes(entry_table) + bytes(str_table) + bytes(data_blob)
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            root = Path(tmp_root)
+            header_key = bytes.fromhex(
+                "0123456789ABCDEF0123456789ABCDEF"
+                "FEDCBA9876543210FEDCBA9876543210"
+            )
+            keys_file = root / "prod.keys"
+            keys_file.write_text(f"header_key = {header_key.hex()}\n", encoding="utf-8")
+
+            cfg = replace(
+                self._make_isolated_config(root),
+                binaries=replace(self.base_config.binaries, squirrel_keys=keys_file),
+            )
+            drop = cfg.paths.watch_dir
+            nas_switch = cfg.paths.library_root / "switch"
+            nas_switch.mkdir(parents=True, exist_ok=True)
+
+            base_tid = 0x010066101A55A000
+            upd_tid = 0x010066101A55A800
+
+            upd_meta_nca = _build_encrypted_cnmt_nca(upd_tid, header_key, content_type=1)
+            patch_prog_nca = _build_encrypted_cnmt_nca(base_tid, header_key, content_type=0) + (b"\x00" * 0x2000)
+            control_nca = _build_encrypted_cnmt_nca(base_tid, header_key, content_type=2) + (b"\x00" * 0x800)
+            manual_nca = _build_encrypted_cnmt_nca(base_tid, header_key, content_type=3) + (b"\x00" * 0x400)
+
+            # 1. Realistic ticketed Update NSP (like Little Nightmares III Update 1.2.2)
+            upd_nsp = drop / "Little Nightmares III [010066101A55A800] [v589824] [Update 1.2.2].nsp"
+            upd_nsp.write_bytes(
+                _build_pfs0(
+                    [
+                        ("010066101a55a800000000000000000f.tik", b"\x00" * 32),
+                        ("11111111111111111111111111111111.cnmt.nca", upd_meta_nca),
+                        ("22222222222222222222222222222222.nca", patch_prog_nca),
+                        ("33333333333333333333333333333333.nca", control_nca),
+                        ("44444444444444444444444444444444.nca", manual_nca),
+                    ]
+                )
+            )
+
+            self.assertEqual(
+                extract_title_ids_from_pfs0(upd_nsp, keys_path=keys_file),
+                ("010066101A55A800",),
+            )
+            info = probe_switch_source(upd_nsp, cfg)
+            self.assertIsNotNone(info)
+            assert info is not None
+            self.assertEqual(info.primary_family_id, "010066101A55A000")
+            self.assertFalse(info.has_base)
+            self.assertTrue(info.is_addon_only)
+            self.assertEqual(info.roles, frozenset({SwitchContentRole.UPDATE}))
+
+            # 2. Ticketless Update NSP (only `.cnmt.nca` + non-Meta NCAs carrying Base ProgramId)
+            ticketless_upd = drop / "Little Nightmares III Ticketless Update.nsp"
+            ticketless_upd.write_bytes(
+                _build_pfs0(
+                    [
+                        ("11111111111111111111111111111111.cnmt.nca", upd_meta_nca),
+                        ("22222222222222222222222222222222.nca", patch_prog_nca),
+                        ("33333333333333333333333333333333.nca", control_nca),
+                    ]
+                )
+            )
+            info_tl = probe_switch_source(ticketless_upd, cfg)
+            self.assertIsNotNone(info_tl)
+            assert info_tl is not None
+            self.assertFalse(info_tl.has_base)
+            self.assertEqual(info_tl.roles, frozenset({SwitchContentRole.UPDATE}))
+
+            # 3. Without a Base game in library/switch/, ingest_switch_bundle MUST defer (not route standalone!)
+            deferred = ingest_switch_bundle([upd_nsp], cfg, dry_run=False)
+            self.assertEqual(deferred.routed_files, ())
+            self.assertIn("deferred", deferred.post_action_taken.lower())
+            self.assertFalse((nas_switch / upd_nsp.name).exists())
+
+            # 4. With Base game present in library/switch/, ingest_switch_bundle MUST merge with NAS donor!
+            base_nas = nas_switch / "Little Nightmares III [010066101A55A000] [v0].nsp"
+            base_nas.write_bytes(_build_minimal_pfs0_with_tik("010066101a55a0000000000000000000"))
+
+            merged_items = []
+
+            def _fake_merge(item, job_dir: Path, _config):
+                merged_items.append(item)
+                out_xci = job_dir / "Little Nightmares III [010066101A55A000] [v589824] (1G+1U).xci"
+                out_xci.write_bytes(b"MERGED_LN3_XCI" * 256)
+                return ConversionArtifact(
+                    system_id="switch",
+                    output_files=(out_xci,),
+                    converted=True,
+                    tool_used="squirrel",
+                )
+
+            with patch("src.router.convert_identified_item", side_effect=_fake_merge):
+                out = ingest_switch_bundle([upd_nsp], cfg, dry_run=False)
+
+            self.assertEqual(len(merged_items), 1)
+            self.assertTrue(merged_items[0].is_multifile_switch)
+            self.assertEqual(len(merged_items[0].companion_files), 1)
+            self.assertTrue(
+                (nas_switch / "Little Nightmares III [010066101A55A000] [v589824] (1G+1U).xci").is_file()
+            )
+            self.assertFalse((nas_switch / upd_nsp.name).exists())
+            self.assertFalse(base_nas.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

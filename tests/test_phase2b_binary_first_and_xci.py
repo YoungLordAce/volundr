@@ -112,13 +112,19 @@ def _encrypt_nca_xts_sector(plain: bytes, header_key: bytes, sector_index: int) 
     return bytes(out)
 
 
-def _build_encrypted_cnmt_nca(program_id: int, header_key: bytes, *, magic: bytes = b"NCA3") -> bytes:
-    """Build a minimal 0x400-byte encrypted Switch `.cnmt.nca` with Sector 1 encrypted via Nintendo XTS."""
+def _build_encrypted_cnmt_nca(
+    program_id: int,
+    header_key: bytes,
+    *,
+    magic: bytes = b"NCA3",
+    content_type: int = 1,
+) -> bytes:
+    """Build a minimal 0x400-byte encrypted Switch NCA with Sector 1 encrypted via Nintendo XTS."""
     sec0 = b"\xAA" * 0x200
     sec1_plain = bytearray(0x200)
     sec1_plain[0x00:0x04] = magic
     sec1_plain[0x04] = 1  # GameCard distribution
-    sec1_plain[0x05] = 1  # Meta content type
+    sec1_plain[0x05] = content_type  # 0=Program, 1=Meta(CNMT), 2=Control, 3=Manual
     struct.pack_into("<Q", sec1_plain, 0x10, program_id)  # Offset 0x210 in NCA
     sec1_enc = _encrypt_nca_xts_sector(bytes(sec1_plain), header_key, sector_index=1)
     return sec0 + sec1_enc
