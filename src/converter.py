@@ -1070,6 +1070,86 @@ def _format_squirrel_tail(output_lines: tuple[str, ...]) -> str:
     return "\n  ".join(output_lines[-20:])
 
 
+def strip_switch_updates_from_donor(
+    donor_path: Path,
+    job_dir: Path,
+    config: PipelineConfig,
+) -> list[Path]:
+    """
+    Split a merged Switch NAS donor (`.xci`/`.nsp`) via `squirrel -dspl` and discard any
+    `SwitchContentRole.UPDATE` packages while preserving the Base game (`1G`) and all DLCs (`*D`).
+
+    Used when a user explicitly confirms downgrading an existing Switch game to an older Update:
+    without stripping the higher update first, `squirrel -dmul` would retain the newer update.
+    """
+    from src.switch_bundler import (
+        SwitchContentRole,
+        classify_switch_title_id,
+        extract_switch_title_ids_from_file,
+    )
+
+    base_cmd, sq_cwd = _resolve_squirrel_invocation(config)
+    sq_name = Path(base_cmd[-1]).stem.lower()
+    if sq_name == "nsz":
+        raise MissingToolError(
+            "Downgrading a merged Switch ROM requires NSC_Builder (`squirrel`), not standalone `nsz`."
+        )
+    ensure_squirrel_keys_txt(config)
+
+    norm_dir = job_dir / "_switch_split_in"
+    norm_donor = _normalize_switch_input_ext_for_squirrel(donor_path, norm_dir)
+    split_out = job_dir / "_switch_split_out"
+    split_out.mkdir(parents=True, exist_ok=True)
+    splist_file = job_dir / "splist.txt"
+    splist_file.write_text(f"{norm_donor.resolve()}\n", encoding="utf-8")
+
+    cmd = [
+        *base_cmd,
+        "-b", "65536",
+        "-o", str(split_out.resolve()),
+        "-fat", "exfat",
+        "-fx", "files",
+        "-t", "nsp",
+        "-dspl", str(norm_donor.resolve()),
+        "-tfile", str(splist_file.resolve()),
+    ]
+    output_lines = _run_streaming_subprocess(
+        cmd,
+        status_label=f"Squirrel Split Donor ({donor_path.name})",
+        cwd=sq_cwd,
+    )
+
+    produced = sorted(
+        p for p in split_out.rglob("*")
+        if p.is_file() and p.suffix.lower() in (".nsp", ".xci")
+    )
+    if not produced:
+        raise ConversionError(
+            f"`squirrel -dspl` exited 0, but produced no split `.nsp`/`.xci` files from `{donor_path.name}`:\n  "
+            + _format_squirrel_tail(output_lines)
+        )
+
+    sw_keys = config.binaries.squirrel_keys
+    kept_base_and_dlc: list[Path] = []
+    has_base = False
+    for part in produced:
+        _verify_nonzero_output(part, "squirrel")
+        tids = extract_switch_title_ids_from_file(part, keys_path=sw_keys)
+        roles = {classify_switch_title_id(t)[1] for t in tids}
+        if roles == {SwitchContentRole.UPDATE}:
+            continue
+        if SwitchContentRole.BASE in roles or not roles:
+            has_base = True
+        kept_base_and_dlc.append(part)
+
+    if not kept_base_and_dlc or not has_base:
+        raise ConversionError(
+            f"Stripping existing update from `{donor_path.name}` did not yield a Base game package — "
+            "aborting downgrade to keep your existing library file intact."
+        )
+    return kept_base_and_dlc
+
+
 def _merge_switch_bundle(
     item: IdentificationResult,
     job_dir: Path,

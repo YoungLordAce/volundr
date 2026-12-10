@@ -982,6 +982,107 @@ class SwitchBundlerTests(unittest.TestCase):
             self.assertFalse((nas_switch / upd_nsp.name).exists())
             self.assertFalse(base_nas.exists())
 
+    def test_switch_older_update_downgrade_prompt_strip_and_merge(self) -> None:
+        """
+        Verify:
+          1. Exact duplicate Switch update (`v2031616 == v2031616`) still skips silently even when
+             `hold_on_switch_downgrade=True`.
+          2. Strictly older Switch update (`v1966080 < v2031616`) with `hold_on_switch_downgrade=True`
+             holds safely in `drop/` and emits a structured `SwitchDowngradePrompt`.
+          3. Confirming (`allow_switch_downgrade=True`) runs `strip_switch_updates_from_donor()`
+             (keeping Base + DLC, dropping the higher update) and merges with the older update.
+        """
+        from src.converter import strip_switch_updates_from_donor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._make_isolated_config(root)
+            drop = cfg.paths.watch_dir
+            nas_switch = cfg.paths.library_root / "switch"
+            drop.mkdir(parents=True, exist_ok=True)
+            nas_switch.mkdir(parents=True, exist_ok=True)
+
+            keys_file = root / "prod.keys"
+            keys_file.write_text("header_key = " + ("00" * 32) + "\n", encoding="utf-8")
+            fake_sq = root / "squirrel.exe"
+            fake_sq.write_bytes(b"FAKE_SQ")
+            cfg = replace(cfg, binaries=replace(cfg.binaries, squirrel=fake_sq, squirrel_keys=keys_file))
+
+            existing_xci = nas_switch / "Cult of the Lamb [01002E7016C46000] [v2031616] (1G+1U+5D).xci"
+            existing_xci.write_bytes(b"EXISTING_MERGED_XCI" * 64)
+
+            # 1. Exact duplicate version -> silently skipped (NO downgrade_prompts)
+            same_upd = drop / "Cult of the Lamb [01002E7016C46800] [v2031616].nsp"
+            same_upd.write_bytes(_build_minimal_pfs0_with_tik("01002e7016c468000000000000000000"))
+            out_same = ingest_switch_bundle([same_upd], cfg, hold_on_switch_downgrade=True)
+            self.assertEqual(out_same.downgrade_prompts, ())
+            self.assertEqual(out_same.routed_files, ())
+            self.assertIn("skipped duplicate/older", out_same.post_action_taken.lower())
+
+            # 2. Strictly older update with hold_on_switch_downgrade=True -> HELD with prompt
+            older_upd = drop / "Cult of the Lamb [01002E7016C46800] [v1966080].nsp"
+            older_upd.write_bytes(_build_minimal_pfs0_with_tik("01002e7016c468000000000000000000"))
+            out_hold = ingest_switch_bundle([older_upd], cfg, hold_on_switch_downgrade=True)
+            self.assertEqual(out_hold.routed_files, ())
+            self.assertTrue(out_hold.action_required)
+            self.assertEqual(len(out_hold.downgrade_prompts), 1)
+            self.assertEqual(out_hold.downgrade_prompts[0].incoming_version, 1966080)
+            self.assertEqual(out_hold.downgrade_prompts[0].nas_version, 2031616)
+            self.assertTrue(older_upd.is_file(), "Held older update must stay untouched in drop/")
+
+            # 3. strip_switch_updates_from_donor() drops Update and preserves Base + DLC
+            split_job = root / "split_job"
+            split_job.mkdir()
+
+            def _fake_dspl(cmd, **_kwargs):
+                out_idx = cmd.index("-o") + 1
+                out_dir = Path(cmd[out_idx])
+                (out_dir / "Cult of the Lamb [01002E7016C46000][v0].nsp").write_bytes(
+                    _build_minimal_pfs0_with_tik("01002e7016c460000000000000000000")
+                )
+                (out_dir / "Cult of the Lamb [01002E7016C46800][v2031616].nsp").write_bytes(
+                    _build_minimal_pfs0_with_tik("01002e7016c468000000000000000000")
+                )
+                (out_dir / "Cult of the Lamb DLC [01002E7016C47001][v0].nsp").write_bytes(
+                    _build_minimal_pfs0_with_tik("01002e7016c470010000000000000000")
+                )
+                return ("split ok",)
+
+            with patch("src.converter._run_streaming_subprocess", side_effect=_fake_dspl):
+                kept = strip_switch_updates_from_donor(existing_xci, split_job, cfg)
+            kept_names = [p.name for p in kept]
+            self.assertEqual(len(kept_names), 2)
+            self.assertTrue(any("01002E7016C46000" in n for n in kept_names))
+            self.assertTrue(any("01002E7016C47001" in n for n in kept_names))
+            self.assertFalse(any("01002E7016C46800" in n for n in kept_names))
+
+            # 4. allow_switch_downgrade=True -> strips donor update, merges Base + DLC + older update
+            merged_inputs: list[list[str]] = []
+
+            def _fake_downgrade_merge(item, job_dir: Path, _config):
+                merged_inputs.append([item.primary_file.name, *(c.name for c in item.companion_files)])
+                out_xci = job_dir / "Cult of the Lamb [01002E7016C46000] [v1966080] (1G+1U+1D).xci"
+                out_xci.write_bytes(b"DOWNGRADED_XCI" * 256)
+                return ConversionArtifact(
+                    system_id="switch",
+                    output_files=(out_xci,),
+                    converted=True,
+                    tool_used="squirrel",
+                )
+
+            with (
+                patch("src.converter._run_streaming_subprocess", side_effect=_fake_dspl),
+                patch("src.router.convert_identified_item", side_effect=_fake_downgrade_merge),
+            ):
+                out_dg = ingest_switch_bundle([older_upd], cfg, allow_switch_downgrade=True)
+
+            self.assertEqual(len(merged_inputs), 1)
+            self.assertEqual(len(merged_inputs[0]), 3)  # Base + DLC + older update
+            self.assertTrue(
+                (nas_switch / "Cult of the Lamb [01002E7016C46000] [v1966080] (1G+1U+1D).xci").is_file()
+            )
+            self.assertFalse(existing_xci.exists(), "Superseded higher-version XCI should be cleaned up")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -82,6 +82,22 @@
         <div id="held-keys-list" class="held-keys-list"></div>
       </div>
 
+      <div id="held-downgrades-banner" class="held-keys-banner hidden">
+        <div class="held-keys-header">
+          <div>
+            <strong>⚠ Older Switch Update Detected</strong>
+            <div class="muted" style="font-size:12px;margin-top:2px;">
+              This update is older than your installed library version. Click <strong>Downgrade Anyway</strong> to strip the newer update (keeping Base game &amp; DLCs) and merge the older build.
+            </div>
+          </div>
+          <div class="held-keys-actions">
+            <button id="btn-held-dg-confirm" class="btn btn-primary btn-sm" type="button">Downgrade Anyway</button>
+            <button id="btn-held-dg-dismiss" class="btn btn-sm" type="button">Skip (Keep Existing)</button>
+          </div>
+        </div>
+        <div id="held-downgrades-list" class="held-keys-list"></div>
+      </div>
+
       <div id="rom-dropzone" class="dropzone" tabindex="0">
         <input id="rom-file-input" type="file" multiple hidden>
       <div class="dropzone-title">Drop ROMs, Archives, Multi-Disc Sets, or Console Keys Here</div>

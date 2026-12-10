@@ -65,7 +65,7 @@ from src.config_loader import (
     save_basic_settings,
 )
 from src.gui.custom_forge_tab import CustomForgeTab
-from src.gui.dialogs import AdvancedSettingsDialog, MissingKeyDialog, UpdateDialog
+from src.gui.dialogs import AdvancedSettingsDialog, MissingKeyDialog, SwitchDowngradeDialog, UpdateDialog
 from src.gui.keys_panel import KeysManagerDialog
 from src.gui.mod_sync_tab import ModSyncTab
 from src.gui.patcher_tab import PatcherTab
@@ -250,6 +250,8 @@ class VolundrMainWindow(QMainWindow):
         self._custom_forge_busy = False
         self._resume_watch_after_custom_forge = False
         self._missing_key_dialog: MissingKeyDialog | None = None
+        self._switch_downgrade_dialog: SwitchDowngradeDialog | None = None
+        self._allow_downgrade_drop_paths: set[Path] = set()
         self._session_forged = 0
         self._session_quarantined = 0
         self._session_errors = 0
@@ -843,6 +845,7 @@ class VolundrMainWindow(QMainWindow):
                     on_job_start=lambda src, det: self._signals.job_started.emit(src, det),
                     on_progress=lambda p: self._signals.progress_updated.emit(p),
                     hold_on_missing_key=True,
+                    hold_on_switch_downgrade=True,
                 )
                 self._signals.scan_finished.emit(len(outcomes), errs)
             except Exception as exc:
@@ -1020,6 +1023,10 @@ class VolundrMainWindow(QMainWindow):
                             "tool_percent": None,
                             "overall_percent": ((idx - 1) / max(1, total_jobs)) * 100.0,
                         })
+                        allow_dg = any(p.resolve() in self._allow_downgrade_drop_paths for p in existing)
+                        if allow_dg:
+                            for p in existing:
+                                self._allow_downgrade_drop_paths.discard(p.resolve())
                         with capture_stream_progress(_on_drop_tick):
                             outcome = execute_ingestion_batch(
                                 batch_kind,
@@ -1029,6 +1036,8 @@ class VolundrMainWindow(QMainWindow):
                                 keep_source=keep_source,
                                 platform_hint=platform_hint,
                                 hold_on_missing_key=True,
+                                hold_on_switch_downgrade=not allow_dg,
+                                allow_switch_downgrade=allow_dg,
                             )
                         if outcome.keys_installed:
                             try:
@@ -1196,6 +1205,14 @@ class VolundrMainWindow(QMainWindow):
                 self._append_log(f"⏸ Held {src_label}: {mk.reason}")
             self._notify("Völundr — Missing Key", f"{src_label}\nNeeds: {needed}", warning=True)
             self._show_missing_key_prompt(outcome.source_path, outcome.missing_keys)
+        elif outcome.downgrade_prompts and not outcome.routed_files and not outcome.quarantined_files:
+            dp0 = outcome.downgrade_prompts[0]
+            detail = f"Older Switch update v{dp0.incoming_version} < installed v{dp0.nas_version}"
+            self._add_result_row(src_label, "DOWNGRADE?", detail, "#fbbf24")
+            for dp in outcome.downgrade_prompts:
+                self._append_log(f"⏸ Held {src_label}: {dp.reason}")
+            self._notify("Völundr — Older Switch Update", f"{src_label}\n{detail}", warning=True)
+            self._show_switch_downgrade_prompt(outcome.source_path, outcome.downgrade_prompts)
         elif outcome.routed_files and outcome.item_errors:
             dest_names = ", ".join(str(p) for p in outcome.routed_files)
             err_summary = f"{len(outcome.routed_files)} forged, {len(outcome.item_errors)} error(s): {outcome.item_errors[0]}"
@@ -1283,6 +1300,35 @@ class VolundrMainWindow(QMainWindow):
         if self._watcher is not None:
             paths_set = {p for p in held_paths if isinstance(p, Path)}
             self._watcher.dismiss_held_batches(paths_set or None)
+
+    def _show_switch_downgrade_prompt(self, source_path: Path, prompts: tuple) -> None:
+        """Show or update the non-blocking Older Switch Update dialog."""
+        if self._switch_downgrade_dialog is None:
+            dlg = SwitchDowngradeDialog(parent=self)
+            dlg.downgrade_confirmed.connect(self._on_switch_downgrade_confirmed)
+            dlg.dismiss_requested.connect(self._on_switch_downgrade_dismissed)
+            self._switch_downgrade_dialog = dlg
+        self._switch_downgrade_dialog.add_held_item(source_path, prompts)
+        self._switch_downgrade_dialog.show()
+        self._switch_downgrade_dialog.raise_()
+        self._switch_downgrade_dialog.activateWindow()
+
+    def _on_switch_downgrade_confirmed(self, held_paths: list) -> None:
+        existing = [p for p in held_paths if isinstance(p, Path) and p.exists()]
+        self._append_log(f"Confirmed Switch downgrade for {len(existing)} item(s) — stripping & re-merging...")
+        requeued = 0
+        if self._watching and self._watcher is not None:
+            requeued = self._watcher.confirm_downgrade_batches({p.resolve() for p in existing} or None)
+        if requeued == 0 and existing:
+            for p in existing:
+                self._allow_downgrade_drop_paths.add(p.resolve())
+            self.handle_dropped_paths(existing)
+
+    def _on_switch_downgrade_dismissed(self, held_paths: list) -> None:
+        if self._watcher is not None:
+            paths_set = {p.resolve() for p in held_paths if isinstance(p, Path)}
+            self._watcher.dismiss_downgrade_batches(paths_set or None)
+        self._append_log("Skipped older Switch update — keeping existing library version.")
 
     # --------------------------------------------------------------------------
     # Doctor Diagnostics Tab

@@ -64,7 +64,7 @@ from src.identifier import (
     sanitize_rom_stem,
 )
 from src.keys_manager import is_recognized_key_or_tsv_drop
-from src.models import MissingKeyRequirement, PipelineConfig, RoutingOutcome
+from src.models import MissingKeyRequirement, PipelineConfig, RoutingOutcome, SwitchDowngradePrompt
 from src.router import (
     RoutingError,
     execute_ingestion_batch,
@@ -956,6 +956,7 @@ class PipelineWatcher:
         on_job_start: Callable[[str, str], None] | None = None,
         on_progress: Callable[[dict[str, object]], None] | None = None,
         hold_on_missing_key: bool = True,
+        hold_on_switch_downgrade: bool = True,
     ) -> None:
         self.config = config
         self._log = on_event_log or (lambda _msg: None)
@@ -964,6 +965,7 @@ class PipelineWatcher:
         self._on_job_start = on_job_start or (lambda _src, _detail: None)
         self._on_progress = on_progress
         self._hold_on_missing_key = hold_on_missing_key
+        self._hold_on_switch_downgrade = hold_on_switch_downgrade
 
         self.job_queue: queue.Queue[tuple[str, tuple[Path, ...]] | None] = queue.Queue()
         self._lock = threading.Lock()
@@ -975,6 +977,9 @@ class PipelineWatcher:
         self._held_for_key: dict[tuple[Path, ...], tuple[str, tuple[MissingKeyRequirement, ...]]] = {}
         self._held_key_paths: set[Path] = set()
         self._force_no_hold_batches: set[tuple[Path, ...]] = set()
+        self._held_for_downgrade: dict[tuple[Path, ...], tuple[str, tuple[SwitchDowngradePrompt, ...]]] = {}
+        self._held_downgrade_paths: set[Path] = set()
+        self._allow_downgrade_batches: set[tuple[Path, ...]] = set()
 
         self._stop_event = threading.Event()
         self._observer: Observer | None = None
@@ -1025,7 +1030,11 @@ class PipelineWatcher:
         needs_recheck = False
         prev_sig: tuple[int, int] | None = None
         with self._lock:
-            if resolved in self._queued_or_active or resolved in self._held_key_paths:
+            if (
+                resolved in self._queued_or_active
+                or resolved in self._held_key_paths
+                or resolved in self._held_downgrade_paths
+            ):
                 return
             if resolved in self._ready_buffer:
                 needs_recheck = True
@@ -1541,6 +1550,8 @@ class PipelineWatcher:
                 with self._lock:
                     force_bypass = batch in self._force_no_hold_batches
                     self._force_no_hold_batches.discard(batch)
+                    allow_dg = batch in self._allow_downgrade_batches
+                    self._allow_downgrade_batches.discard(batch)
                 with capture_stream_progress(_on_tool_tick if self._on_progress is not None else None):
                     outcome = execute_ingestion_batch(
                         batch_kind,
@@ -1548,6 +1559,8 @@ class PipelineWatcher:
                         self.config,
                         dry_run=False,
                         hold_on_missing_key=(self._hold_on_missing_key and not force_bypass),
+                        hold_on_switch_downgrade=(self._hold_on_switch_downgrade and not allow_dg),
+                        allow_switch_downgrade=allow_dg,
                     )
                 _emit_watch_progress(active=False, tool_detail="Done", tool_percent=100.0, overall_percent=100.0)
                 if outcome.missing_keys and not outcome.routed_files and not outcome.quarantined_files:
@@ -1557,6 +1570,16 @@ class PipelineWatcher:
                             self._held_key_paths.add(p)
                     needed_str = ", ".join(dict.fromkeys(mk.required_files for mk in outcome.missing_keys))
                     self._log(f"⏸ Held {src_label} (missing required key: {needed_str}) — left safely in drop/.")
+                if outcome.downgrade_prompts and not outcome.routed_files and not outcome.quarantined_files:
+                    with self._lock:
+                        self._held_for_downgrade[batch] = (batch_kind, outcome.downgrade_prompts)
+                        for p in batch:
+                            self._held_downgrade_paths.add(p)
+                    dp0 = outcome.downgrade_prompts[0]
+                    self._log(
+                        f"⏸ Held {src_label} (older Switch update v{dp0.incoming_version} < v{dp0.nas_version}) "
+                        "— awaiting downgrade confirmation."
+                    )
                 if outcome.keys_installed:
                     try:
                         self.config = load_config(
@@ -1638,6 +1661,40 @@ class PipelineWatcher:
                 if source_paths is not None and not any(p in source_paths for p in batch):
                     continue
                 self._held_for_key.pop(batch, None)
+                removed += 1
+        return removed
+
+    def confirm_downgrade_batches(self, source_paths: set[Path] | None = None) -> int:
+        """Re-queue held older Switch updates with `allow_switch_downgrade=True`."""
+        to_requeue: list[tuple[str, tuple[Path, ...]]] = []
+        with self._lock:
+            for batch, (b_kind, _prompts) in list(self._held_for_downgrade.items()):
+                if source_paths is not None and not any(p in source_paths for p in batch):
+                    continue
+                self._held_for_downgrade.pop(batch, None)
+                for p in batch:
+                    self._held_downgrade_paths.discard(p)
+                existing = tuple(p for p in batch if p.exists())
+                if not existing:
+                    continue
+                self._allow_downgrade_batches.add(existing)
+                for p in existing:
+                    self._queued_or_active.add(p)
+                to_requeue.append((b_kind, existing))
+        for b_kind, existing in to_requeue:
+            self.job_queue.put((b_kind, existing))
+        if to_requeue:
+            self._log(f"Confirmed Switch downgrade for {len(to_requeue)} held update(s) — forging now...")
+        return len(to_requeue)
+
+    def dismiss_downgrade_batches(self, source_paths: set[Path] | None = None) -> int:
+        """Dismiss held Switch downgrade prompts while keeping the files untouched in `drop/`."""
+        removed = 0
+        with self._lock:
+            for batch in list(self._held_for_downgrade.keys()):
+                if source_paths is not None and not any(p in source_paths for p in batch):
+                    continue
+                self._held_for_downgrade.pop(batch, None)
                 removed += 1
         return removed
 
@@ -1761,6 +1818,7 @@ def scan_watch_dir_once(
     on_job_start: Callable[[str, str], None] | None = None,
     on_progress: Callable[[dict[str, object]], None] | None = None,
     hold_on_missing_key: bool = False,
+    hold_on_switch_downgrade: bool = False,
 ) -> tuple[list[RoutingOutcome], int]:
     """
     One-shot sequential backlog pass over `watch_dir` (`python main.py scan`).
@@ -1890,6 +1948,7 @@ def scan_watch_dir_once(
                     active_config,
                     dry_run=dry_run,
                     hold_on_missing_key=hold_on_missing_key,
+                    hold_on_switch_downgrade=hold_on_switch_downgrade,
                 )
             if out.keys_installed and not dry_run:
                 try:

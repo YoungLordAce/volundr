@@ -149,6 +149,18 @@ class MissingKeyRequirement:
 
 
 @dataclass(frozen=True, slots=True)
+class SwitchDowngradePrompt:
+    """Structured prompt when an incoming Switch Update is strictly older than the installed NAS version."""
+
+    family_id: str
+    incoming_version: int
+    nas_version: int
+    nas_donor_name: str
+    source_name: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class RoutingOutcome:
     """Final ledger of an ingested job after atomic NAS routing and cleanup."""
 
@@ -168,6 +180,7 @@ class RoutingOutcome:
     source_bytes: int = 0
     output_bytes: int = 0
     missing_keys: tuple[MissingKeyRequirement, ...] = ()
+    downgrade_prompts: tuple[SwitchDowngradePrompt, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

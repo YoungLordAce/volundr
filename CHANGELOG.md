@@ -3,6 +3,13 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [Unreleased]
+
+### Added
+- **Older Switch Update Downgrade Prompt & 2-Step Strip/Re-Merge (`src/models.py`, `src/converter.py`, `src/router.py`, `src/watcher.py`, `src/gui/dialogs.py`, `src/gui/app.py`, `src/web/`):**
+  - Added structured `SwitchDowngradePrompt` (`RoutingOutcome.downgrade_prompts`) and non-blocking confirmation prompts in the Desktop GUI (`SwitchDowngradeDialog`) and Web UI (`/api/held-downgrades/confirm`, `/api/held-downgrades/dismiss`) when an incoming Switch Update is strictly older than the version already merged in the library (while exact duplicate versions continue to skip silently).
+  - Added `strip_switch_updates_from_donor()` using `squirrel -dspl` to strip the higher update out of the staged NAS donor while preserving the Base game (`1G`) and all DLCs (`*D`), then re-merging with the confirmed older update and atomically replacing the library `.xci`/`.nsp`.
+
 ## [1.0.2] - 2026-12-10
 
 ### Fixed

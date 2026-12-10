@@ -46,7 +46,7 @@ from src.gui.updater import (
     perform_update,
 )
 from src.keys_manager import import_key_files
-from src.models import MissingKeyRequirement, PipelineConfig
+from src.models import MissingKeyRequirement, PipelineConfig, SwitchDowngradePrompt
 
 
 class AdvancedSettingsDialog(QDialog):
@@ -722,6 +722,110 @@ class MissingKeyDialog(QDialog):
         self.hide()
 
     def _on_dismiss_clicked(self) -> None:
+        held_paths = list(self._held_items.keys())
+        self._held_items.clear()
+        self.dismiss_requested.emit(held_paths)
+        self.hide()
+
+
+class SwitchDowngradeDialog(QDialog):
+    """
+    Non-blocking dialog shown when an incoming Switch Update is strictly older than the
+    version already merged in the library. Lets the user confirm a 2-step downgrade
+    (strip existing update from donor while keeping Base + DLC, then merge older update)
+    or skip and keep their existing version.
+    """
+
+    downgrade_confirmed = Signal(list)  # list[Path] of held source paths to downgrade
+    dismiss_requested = Signal(list)    # list[Path] of held source paths skipped
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._held_items: dict[Path, tuple[SwitchDowngradePrompt, ...]] = {}
+
+        self.setWindowTitle("Völundr — Older Switch Update Detected")
+        self.setModal(False)
+        fit_window_to_screen(self, 580, 340, min_w=460, min_h=260)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(12)
+
+        hdr = QLabel("⚠ Older Switch Update Detected")
+        hdr.setStyleSheet("font-size: 15px; font-weight: 700; color: #fbbf24;")
+        root.addWidget(hdr)
+
+        sub = QLabel(
+            "This Switch update is older than the version already merged in your library. "
+            "If you're intentionally downgrading (for mod or build compatibility), click "
+            "<b>Downgrade Anyway</b> — Völundr will strip the newer update while keeping your "
+            "Base game and DLCs intact, then merge the older update."
+        )
+        sub.setWordWrap(True)
+        sub.setStyleSheet("color: #cbd5e1;")
+        root.addWidget(sub)
+
+        self._items_view = QTextBrowser()
+        self._items_view.setOpenExternalLinks(False)
+        self._items_view.setMinimumHeight(100)
+        self._items_view.setMaximumHeight(160)
+        self._items_view.setStyleSheet(
+            "QTextBrowser { background: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 8px; }"
+        )
+        root.addWidget(self._items_view)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_row.addStretch(1)
+        self._btn_downgrade = QPushButton("Downgrade Anyway")
+        self._btn_downgrade.setProperty("accent", True)
+        self._btn_downgrade.clicked.connect(self._on_downgrade_clicked)
+        self._btn_skip = QPushButton("Skip (Keep Existing)")
+        self._btn_skip.clicked.connect(self._on_skip_clicked)
+        btn_row.addWidget(self._btn_downgrade)
+        btn_row.addWidget(self._btn_skip)
+        root.addLayout(btn_row)
+
+    def add_held_item(
+        self,
+        source_path: Path,
+        prompts: tuple[SwitchDowngradePrompt, ...],
+    ) -> None:
+        self._held_items[source_path] = prompts
+        self._render_items()
+
+    def clear_held_items(self) -> None:
+        self._held_items.clear()
+        self._render_items()
+
+    def _render_items(self) -> None:
+        import html as _html
+
+        blocks: list[str] = []
+        for src_path, prompts in self._held_items.items():
+            src_esc = _html.escape(src_path.name)
+            for dp in prompts:
+                donor_esc = _html.escape(dp.nas_donor_name)
+                blocks.append(
+                    f"<p style='margin:0 0 8px 0;'>"
+                    f"<b style='color:#fbbf24;'>[Switch]</b> "
+                    f"<b style='color:#f8fafc;'>{src_esc}</b><br/>"
+                    f"<span style='color:#94a3b8;'>Incoming: </span>"
+                    f"<code style='font-family:Consolas,monospace;color:#7dd3fc;'>v{dp.incoming_version}</code>"
+                    f"<span style='color:#94a3b8;'>  →  Installed: </span>"
+                    f"<code style='font-family:Consolas,monospace;color:#fbbf24;'>v{dp.nas_version}</code><br/>"
+                    f"<span style='color:#cbd5e1;font-size:11px;'>Library file: {donor_esc}</span>"
+                    f"</p>"
+                )
+        self._items_view.setHtml("".join(blocks) if blocks else "<p style='color:#94a3b8;'>No pending downgrades.</p>")
+
+    def _on_downgrade_clicked(self) -> None:
+        held_paths = list(self._held_items.keys())
+        self._held_items.clear()
+        self.downgrade_confirmed.emit(held_paths)
+        self.hide()
+
+    def _on_skip_clicked(self) -> None:
         held_paths = list(self._held_items.keys())
         self._held_items.clear()
         self.dismiss_requested.emit(held_paths)
