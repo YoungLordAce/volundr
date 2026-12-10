@@ -141,7 +141,7 @@ class Phase2BSwitchXciTests(unittest.TestCase):
         return replace(
             self.base_config,
             paths=replace(self.base_config.paths, library_root=lib, raw_library_root=str(lib)),
-            binaries=replace(self.base_config.binaries, squirrel_keys=keys_path),
+            binaries=replace(self.base_config.binaries, squirrel=root / "fake_squirrel.exe", squirrel_keys=keys_path),
         )
 
     def test_xci_hfs0_seeks_past_large_update_partition_for_tik_and_cnmt_xml(self) -> None:

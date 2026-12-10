@@ -678,7 +678,7 @@ class SwitchBundlerTests(unittest.TestCase):
 
             cfg = replace(
                 self._make_isolated_config(root),
-                binaries=replace(self.base_config.binaries, squirrel_keys=keys_file),
+                binaries=replace(self.base_config.binaries, squirrel=root / "fake_squirrel.exe", squirrel_keys=keys_file),
             )
             external_dir = root / "external_downloads"
             external_dir.mkdir(parents=True, exist_ok=True)
@@ -791,7 +791,7 @@ class SwitchBundlerTests(unittest.TestCase):
 
             cfg = replace(
                 self._make_isolated_config(root),
-                binaries=replace(self.base_config.binaries, squirrel_keys=keys_file),
+                binaries=replace(self.base_config.binaries, squirrel=root / "fake_squirrel.exe", squirrel_keys=keys_file),
             )
             drop = cfg.paths.watch_dir
             nas_switch = cfg.paths.library_root / "switch"
@@ -890,7 +890,7 @@ class SwitchBundlerTests(unittest.TestCase):
 
             cfg = replace(
                 self._make_isolated_config(root),
-                binaries=replace(self.base_config.binaries, squirrel_keys=keys_file),
+                binaries=replace(self.base_config.binaries, squirrel=root / "fake_squirrel.exe", squirrel_keys=keys_file),
             )
             drop = cfg.paths.watch_dir
             nas_switch = cfg.paths.library_root / "switch"
