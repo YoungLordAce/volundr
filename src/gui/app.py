@@ -1256,7 +1256,7 @@ class VolundrMainWindow(QMainWindow):
         self._missing_key_dialog.raise_()
         self._missing_key_dialog.activateWindow()
 
-    def _on_missing_key_imported(self, _imported_kinds: list) -> None:
+    def _on_missing_key_imported(self, imported_labels: list) -> None:
         try:
             reloaded = load_config(self.config.config_path, platform_override=self.config.platform_key)
             self.config = reloaded
@@ -1265,7 +1265,8 @@ class VolundrMainWindow(QMainWindow):
             self._mod_sync_tab.set_config(self.config)
             if self._watcher is not None:
                 self._watcher.update_config(self.config)
-            self._append_log("🔑 Console key/license imported — retrying held ROM(s)...")
+            summary = ", ".join(str(x) for x in imported_labels) if imported_labels else "console key/license"
+            self._append_log(f"🔑 Imported {summary} — retrying held ROM(s)...")
             self.refresh_doctor()
         except ConfigError as exc:
             self._append_log(f"⚠ Config reload after key import failed: {exc}")

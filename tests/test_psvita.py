@@ -529,14 +529,28 @@ class PsVitaTests(unittest.TestCase):
             binaries=replace(self.config.binaries, pkg2zip=mock_pkg2zip),
         )
 
-        # 1. With hold_on_missing_key=True: held safely in drop/, structured missing_keys emitted
+        # 1. With hold_on_missing_key=True and NO PSV_GAMES.tsv: asks specifically for PSV_GAMES.tsv
         held_out = ingest_target(pkg_path, cfg, hold_on_missing_key=True)
         self.assertEqual(held_out.routed_files, ())
         self.assertTrue(held_out.action_required)
         self.assertEqual(len(held_out.missing_keys), 1)
         self.assertEqual(held_out.missing_keys[0].key_kind, "psvita_tsv")
-        self.assertIn("PSV_UPDATES.tsv", held_out.missing_keys[0].required_files)
+        self.assertEqual(held_out.missing_keys[0].required_files, "PSV_GAMES.tsv (or work.bin / .zrif)")
         self.assertTrue(pkg_path.is_file(), "Held .pkg must stay untouched in drop/")
+
+        # 1b. With a partial/older PSV_GAMES.tsv installed that lacks PCSE00383: explicitly says so!
+        vita_tools = empty_proj / "tools" / "psvita"
+        vita_tools.mkdir(parents=True, exist_ok=True)
+        (vita_tools / "PSV_GAMES.tsv").write_text(
+            "\ufeffTitle ID\tRegion\tName\tPKG direct link\tzRIF\tContent ID\n"
+            "PCSA00001\tUS\tOther Game\tMISSING\tMISSING\tUP0000-PCSA00001_00-OTHERGAME0000000\n",
+            encoding="utf-8",
+        )
+        held_partial = ingest_target(pkg_path, cfg, hold_on_missing_key=True)
+        self.assertEqual(len(held_partial.missing_keys), 1)
+        self.assertIn("Updated PSV_GAMES.tsv", held_partial.missing_keys[0].required_files)
+        self.assertIn("PCSE00383", held_partial.missing_keys[0].reason)
+        self.assertIn("no matching zRIF in your installed PSV_GAMES.tsv", held_partial.missing_keys[0].reason)
 
         # 2. With hold_on_missing_key=False: kept as .pkg (NOT broken .zip) with action_required notice
         routed_out = ingest_target(pkg_path, cfg, hold_on_missing_key=False)

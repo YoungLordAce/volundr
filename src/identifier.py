@@ -2572,7 +2572,7 @@ def _parse_vita_tsv_file(
     by_tid: dict[str, tuple[str, str]] = {}
     tsv_path = Path(tsv_path_str)
     try:
-        lines = tsv_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = tsv_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
     except OSError:
         return by_cid, by_tid
 

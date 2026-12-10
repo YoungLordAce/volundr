@@ -3,6 +3,14 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [1.0.2] - 2026-12-10
+
+### Fixed
+- **PS Vita Missing-Key Prompt Precision & Partial TSV Detection (`src/router.py`, `src/identifier.py`, `src/gui/dialogs.py`, `src/gui/app.py`, `tests/test_psvita.py`):**
+  - Tailored `_detect_missing_required_key()` to request only `PSV_GAMES.tsv (or work.bin / .zrif)` for PS Vita base games and `PSV_DLCS.tsv (or work.bin / .zrif)` for PS Vita DLC rather than listing all three `.tsv` files.
+  - Added installed-TSV awareness so when `PSV_GAMES.tsv` / `PSV_DLCS.tsv` is already installed in `tools/psvita/` (e.g. a partial or outdated TSV) but lacks a zRIF entry for that Title ID, the prompt clearly explains that the installed TSV has no matching entry instead of asking to import it again.
+  - Switched `_parse_vita_tsv_file()` to `utf-8-sig` to prevent UTF-8 BOMs from corrupting the first header column, and updated the Desktop GUI Missing Key log message to display the exact imported key/TSV filename(s).
+
 ## [1.0.1] - 2026-12-10
 
 ### Added

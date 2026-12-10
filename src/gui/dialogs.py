@@ -697,10 +697,10 @@ class MissingKeyDialog(QDialog):
             self._lbl_feedback.setText(f"✓ Imported {labels} — retrying forge now...")
             self._lbl_feedback.setStyleSheet("color: #4ade80; font-weight: 600;")
             self._lbl_feedback.setVisible(True)
-            imported_kinds = list(dict.fromkeys(item.kind for item in res.imported))
+            imported_labels = [item.label for item in res.imported]
             held_paths = list(self._held_items.keys())
             self._held_items.clear()
-            self.keys_imported.emit(imported_kinds)
+            self.keys_imported.emit(imported_labels)
             self.retry_requested.emit(held_paths)
             self.hide()
             return

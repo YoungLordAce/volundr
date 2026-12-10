@@ -1042,14 +1042,35 @@ def _detect_missing_required_key(
                     except OSError:
                         pass
         if not has_license:
+            needed_tsv = "PSV_DLCS.tsv" if item.vita_category == "ac" else "PSV_GAMES.tsv"
+            vita_tools_dir = config.paths.project_root / "tools" / "psvita"
+            tsv_installed = False
+            if vita_tools_dir.is_dir():
+                try:
+                    tsv_installed = any(
+                        p.is_file() and p.name.lower() == needed_tsv.lower()
+                        for p in vita_tools_dir.iterdir()
+                    )
+                except OSError:
+                    tsv_installed = False
+            tid_tag = f" [{item.vita_title_id}]" if item.vita_title_id else ""
+            if tsv_installed:
+                req_files = f"Updated {needed_tsv} (or work.bin / .zrif)"
+                reason = (
+                    f"{primary.name}{tid_tag} has no matching zRIF in your installed {needed_tsv} — "
+                    f"drop a full/updated {needed_tsv} or a companion work.bin / .zrif."
+                )
+            else:
+                req_files = f"{needed_tsv} (or work.bin / .zrif)"
+                reason = (
+                    f"{primary.name} requires a PS Vita zRIF license ({needed_tsv} or a companion "
+                    "work.bin / .zrif) so Vita3K can decrypt and install it."
+                )
             return MissingKeyRequirement(
                 key_kind=KEY_KIND_PSVITA_TSV,
                 console="PS Vita",
-                required_files="PSV_GAMES.tsv, PSV_UPDATES.tsv, PSV_DLCS.tsv (or work.bin / .zrif)",
-                reason=(
-                    f"{primary.name} requires a PS Vita zRIF license (PSV_GAMES.tsv / PSV_UPDATES.tsv / "
-                    "PSV_DLCS.tsv, or a companion work.bin) so Vita3K can decrypt and install it."
-                ),
+                required_files=req_files,
+                reason=reason,
                 item_name=primary.name,
             )
 
