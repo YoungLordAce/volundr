@@ -1135,6 +1135,15 @@ class PipelineWatcher:
         # inside `.7z`) with any TitleID-bearing sibling bucket sharing the same clean game title.
         remaining_untagged_switch: list[tuple[Path, SwitchSourceInfo]] = []
         for u_path, u_info in untagged_switch_items:
+            # Multi-family DLC/bonus archive (e.g. game DLCs + standalone Digital Art Book app):
+            # if exactly one of its known families matches an active bucket, coalesce into that bucket!
+            if len(u_info.family_ids) > 1:
+                matching_fams = [f for f in u_info.family_ids if f in switch_buckets]
+                if len(matching_fams) == 1:
+                    switch_buckets[matching_fams[0]].append((u_path, u_info))
+                    continue
+                remaining_untagged_switch.append((u_path, u_info))
+                continue
             # Hard veto: NEVER title-match a Switch source that already carries known family_ids!
             if u_info.family_ids:
                 remaining_untagged_switch.append((u_path, u_info))

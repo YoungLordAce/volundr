@@ -10,6 +10,11 @@ Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATC
   - Added structured `SwitchDowngradePrompt` (`RoutingOutcome.downgrade_prompts`) and non-blocking confirmation prompts in the Desktop GUI (`SwitchDowngradeDialog`) and Web UI (`/api/held-downgrades/confirm`, `/api/held-downgrades/dismiss`) when an incoming Switch Update is strictly older than the version already merged in the library (while exact duplicate versions continue to skip silently).
   - Added `strip_switch_updates_from_donor()` using `squirrel -dspl` to strip the higher update out of the staged NAS donor while preserving the Base game (`1G`) and all DLCs (`*D`), then re-merging with the confirmed older update and atomically replacing the library `.xci`/`.nsp`.
 
+### Fixed
+- **Multi-Family Switch DLC + Standalone Bonus App Archives (`src/switch_bundler.py`, `src/watcher.py`, `src/router.py`, `tests/test_switch_bundler.py`):**
+  - Updated `group_candidates_with_switch_families()` and `PipelineWatcher._flush_ready_buffer()` to coalesce multi-family Switch DLC archives (e.g. a DLC pack bundling game DLCs alongside a separate-TitleID standalone Digital Art Book / Soundtrack app) with their matching Base + Update family in a single merge pass.
+  - Updated `_finalize_sources()` so a multi-family archive whose standalone bonus app routes while its game DLCs are still deferred waiting for a Base game is kept safely in `drop/` with an `action_required` notice instead of being moved to `processed/`.
+
 ## [1.0.2] - 2026-12-10
 
 ### Fixed

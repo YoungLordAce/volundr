@@ -1083,6 +1083,58 @@ class SwitchBundlerTests(unittest.TestCase):
             )
             self.assertFalse(existing_xci.exists(), "Superseded higher-version XCI should be cleaned up")
 
+    def test_multifamily_dlc_bonus_archive_coalesces_with_base_and_never_drops_deferred_dlcs(self) -> None:
+        """
+        Regression test (Sonic X Shadow Generations 5-DLC pack with standalone Digital Art Book):
+          1. When a DLC archive contains BOTH game DLCs (`01005EA01C0FD001..`) AND a standalone
+             bonus app (`010021301E9A4000`), `group_candidates_with_switch_families()` must coalesce
+             it with Base + Update (`01005EA01C0FC000`) in one batch!
+          2. If that multi-family archive is ingested alone before Base arrives, routing the
+             standalone bonus app must NOT move/delete the archive while the game DLCs are deferred.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._make_isolated_config(root)
+            drop = cfg.paths.watch_dir
+            nas_switch = cfg.paths.library_root / "switch"
+            drop.mkdir(parents=True, exist_ok=True)
+            nas_switch.mkdir(parents=True, exist_ok=True)
+
+            base_zip = drop / "Sonic X Shadow Generations BASE.zip"
+            with zipfile.ZipFile(base_zip, "w") as zf:
+                zf.writestr(
+                    "Sonic X Shadow Generations [01005EA01C0FC000][v0].nsp",
+                    _build_minimal_pfs0_with_tik("01005ea01c0fc0000000000000000000"),
+                )
+            upd_zip = drop / "Sonic X Shadow Generations Update 1.10.zip"
+            with zipfile.ZipFile(upd_zip, "w") as zf:
+                zf.writestr(
+                    "Sonic X Shadow Generations [01005EA01C0FC800][v131072].nsp",
+                    _build_minimal_pfs0_with_tik("01005ea01c0fc8000000000000000000"),
+                )
+            dlc_bonus_zip = drop / "Sonic X Shadow Generations (5 DLC).zip"
+            with zipfile.ZipFile(dlc_bonus_zip, "w") as zf:
+                zf.writestr(
+                    "Sonic x Shadow Generation [Standalone DLC Digital Art Book][010021301E9A4000][v0].nsp",
+                    _build_minimal_pfs0_with_tik("010021301e9a40000000000000000000"),
+                )
+                zf.writestr(
+                    "Sonic X Shadow Generations DLC1 [01005EA01C0FD001][v0].nsp",
+                    _build_minimal_pfs0_with_tik("01005ea01c0fd0010000000000000000"),
+                )
+
+            # 1. Grouping all 3 together must coalesce into ONE 3-item batch
+            batches = group_candidates_with_switch_families([dlc_bonus_zip, upd_zip, base_zip], cfg)
+            self.assertEqual(len(batches), 1)
+            self.assertEqual({p.name for p in batches[0]}, {base_zip.name, upd_zip.name, dlc_bonus_zip.name})
+
+            # 2. Ingesting `dlc_bonus_zip` alone before Base arrives must route Art Book AND keep archive intact!
+            out_partial = ingest_switch_bundle([dlc_bonus_zip], cfg, dry_run=False)
+            self.assertEqual(len(out_partial.routed_files), 1)
+            self.assertIn("010021301E9A4000", out_partial.routed_files[0].name)
+            self.assertTrue(out_partial.action_required)
+            self.assertTrue(dlc_bonus_zip.is_file(), "Archive with deferred DLCs must stay in drop/!")
+
 
 if __name__ == "__main__":
     unittest.main()

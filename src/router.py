@@ -1905,6 +1905,8 @@ def _finalize_sources(
         return "kept source (--keep-source)"
     if deferred_notes and not has_routed and not has_quarantined:
         return "; ".join(deferred_notes)
+    if deferred_notes and has_routed:
+        return f"partially forged ({'; '.join(deferred_notes)} — source kept in drop/)"
     if skipped_notes and not has_routed and not has_quarantined:
         notes = [
             _finalize_source_item(s, config, had_quarantine=has_errors)
@@ -1991,6 +1993,9 @@ def _build_routing_outcome(
         downgrade_prompts=dprompts,
     )
     notices, action_required = _derive_user_notices(routed_files, config)
+    if deferred_notes and routed_files:
+        action_required = True
+        notices = (*notices, *tuple(dict.fromkeys(deferred_notes)))
     if skipped_notes and routed_files:
         notices = (*notices, *tuple(dict.fromkeys(skipped_notes)))
     if mkeys:
