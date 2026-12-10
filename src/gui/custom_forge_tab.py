@@ -155,18 +155,33 @@ class CustomForgeTab(QWidget):
         top_row.addWidget(self._btn_cancel_scan)
         layout.addLayout(top_row)
 
-        # 2. Summary & Filter Bar
-        flt_row = QHBoxLayout()
-        flt_row.setSpacing(6)
+        # 2a. Summary & Selection Bar
+        sum_row = QHBoxLayout()
+        sum_row.setSpacing(6)
         self._lbl_summary = QLabel("Point at any ROM folder and click Scan Library to preview in-place conversions.")
         self._lbl_summary.setStyleSheet("color: #cbd5eb; font-weight: 600;")
-        flt_row.addWidget(self._lbl_summary, stretch=1)
+        sum_row.addWidget(self._lbl_summary, stretch=1)
 
+        self._btn_sel_all = QPushButton("Select All")
+        self._btn_sel_all.setObjectName("CompactBtn")
+        self._btn_sel_all.clicked.connect(lambda: self._set_all_checked(True))
+        sum_row.addWidget(self._btn_sel_all)
+
+        self._btn_sel_none = QPushButton("Deselect All")
+        self._btn_sel_none.setObjectName("CompactBtn")
+        self._btn_sel_none.clicked.connect(lambda: self._set_all_checked(False))
+        sum_row.addWidget(self._btn_sel_none)
+        layout.addLayout(sum_row)
+
+        # 2b. Filter Controls Bar (spacious search box + dropdowns)
+        flt_row = QHBoxLayout()
+        flt_row.setSpacing(8)
         self._edit_search = QLineEdit()
-        self._edit_search.setPlaceholderText("Filter ROMs...")
-        self._edit_search.setMaximumWidth(180)
+        self._edit_search.setPlaceholderText("Filter ROMs by name or folder...")
+        self._edit_search.setMinimumWidth(180)
+        self._edit_search.setClearButtonEnabled(True)
         self._edit_search.textChanged.connect(self._rebuild_tree)
-        flt_row.addWidget(self._edit_search)
+        flt_row.addWidget(self._edit_search, stretch=1)
 
         self._combo_sys_filter = QComboBox()
         self._combo_sys_filter.addItem("All Systems", "")
@@ -182,16 +197,6 @@ class CustomForgeTab(QWidget):
         self._chk_show_all = QCheckBox("Show optimal/skipped")
         self._chk_show_all.toggled.connect(self._rebuild_tree)
         flt_row.addWidget(self._chk_show_all)
-
-        self._btn_sel_all = QPushButton("Select All")
-        self._btn_sel_all.setObjectName("CompactBtn")
-        self._btn_sel_all.clicked.connect(lambda: self._set_all_checked(True))
-        flt_row.addWidget(self._btn_sel_all)
-
-        self._btn_sel_none = QPushButton("Deselect All")
-        self._btn_sel_none.setObjectName("CompactBtn")
-        self._btn_sel_none.clicked.connect(lambda: self._set_all_checked(False))
-        flt_row.addWidget(self._btn_sel_none)
         layout.addLayout(flt_row)
 
         # 3. Grouped Preview Tree
