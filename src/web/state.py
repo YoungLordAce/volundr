@@ -65,6 +65,10 @@ def summarize_outcome(outcome: RoutingOutcome) -> dict[str, Any]:
     if outcome.keys_installed:
         status = "KEYS"
         detail = ", ".join(outcome.keys_installed)
+    elif outcome.missing_keys and not outcome.routed_files and not outcome.quarantined_files:
+        status = "NEEDS KEY"
+        needed = ", ".join(dict.fromkeys(mk.required_files for mk in outcome.missing_keys))
+        detail = f"Missing: {needed}"
     elif outcome.routed_files and outcome.item_errors:
         status = "PARTIAL"
         detail = f"{len(outcome.routed_files)} forged, {len(outcome.item_errors)} error(s)"
@@ -144,6 +148,7 @@ class WebForgeRuntime:
         self._session_errors: int = 0
         self._session_source_bytes: int = 0
         self._session_output_bytes: int = 0
+        self._held_missing_keys: dict[str, dict[str, Any]] = {}
 
         # Custom Forge runtime state
         self._custom_forge_active: bool = False
@@ -197,6 +202,8 @@ class WebForgeRuntime:
         with self._lock:
             self._config = fresh
             self._last_error = None
+            if not restart_watcher_if_running and self._watcher is not None:
+                self._watcher.update_config(fresh)
 
         self.log("Configuration reloaded cleanly.")
         self._broadcast_state()
@@ -253,6 +260,7 @@ class WebForgeRuntime:
                 "custom_forge_locked": self._custom_forge_active,
                 "forge_progress": self._forge_progress,
                 "session_summary": self._session_summary_dict(),
+                "held_missing_keys": list(self._held_missing_keys.values()),
                 "config_path": str(cfg.config_path),
                 "platform_key": cfg.platform_key,
                 "paths": {
@@ -377,13 +385,31 @@ class WebForgeRuntime:
         self._broadcast_state()
 
     def _on_outcome(self, outcome: RoutingOutcome) -> None:
+        src_key = str(outcome.source_path)
         with self._lock:
             if outcome.routed_files:
                 self._session_forged += len(outcome.routed_files)
                 self._session_source_bytes += outcome.source_bytes
                 self._session_output_bytes += outcome.output_bytes
+                self._held_missing_keys.pop(src_key, None)
             if outcome.quarantined_files:
                 self._session_quarantined += len(outcome.quarantined_files)
+                self._held_missing_keys.pop(src_key, None)
+            if outcome.missing_keys and not outcome.routed_files and not outcome.quarantined_files:
+                self._held_missing_keys[src_key] = {
+                    "source_path": src_key,
+                    "source_name": outcome.source_path.name,
+                    "requirements": [
+                        {
+                            "key_kind": mk.key_kind,
+                            "console": mk.console,
+                            "required_files": mk.required_files,
+                            "reason": mk.reason,
+                            "item_name": mk.item_name or outcome.source_path.name,
+                        }
+                        for mk in outcome.missing_keys
+                    ],
+                }
             if outcome.action_required:
                 self._session_action_needed += 1
             if outcome.item_errors:
@@ -396,6 +422,11 @@ class WebForgeRuntime:
                 self.reload_config(restart_watcher_if_running=False)
             except ConfigError:
                 pass
+            self.retry_held_missing_keys()
+        elif outcome.missing_keys and not outcome.routed_files and not outcome.quarantined_files:
+            for mk in outcome.missing_keys:
+                self.log(f"⏸ Held {row['source']}: {mk.reason}", level="warn")
+            self._broadcast_state()
         elif outcome.routed_files:
             names = ", ".join(p.name for p in outcome.routed_files[:3])
             self.log(f"✔ Forged {row['source']} -> {names}", level="success")
@@ -404,9 +435,40 @@ class WebForgeRuntime:
         elif outcome.action_required:
             self.log(f"⚠ Action Needed for {row['source']}: {row['detail']}", level="warn")
         for notice in outcome.user_notices:
-            self.log(f"ℹ Tip: {notice}", level="info")
+            if not (outcome.missing_keys and not outcome.routed_files and not outcome.quarantined_files):
+                self.log(f"ℹ Tip: {notice}", level="info")
         for err in outcome.item_errors:
             self.log(f"✖ Item error: {err}", level="error")
+
+    def retry_held_missing_keys(self) -> int:
+        """Retry forging any ROMs currently held for missing keys/licenses."""
+        with self._lock:
+            held_entries = list(self._held_missing_keys.values())
+            self._held_missing_keys.clear()
+            watcher = self._watcher if self._watching else None
+        self._broadcast_state()
+        requeued = 0
+        if watcher is not None:
+            requeued = watcher.retry_held_batches()
+        if requeued > 0:
+            return requeued
+        existing = [Path(e["source_path"]) for e in held_entries if Path(e["source_path"]).exists()]
+        if existing:
+            self.forge_uploaded_files_async(existing)
+            return len(existing)
+        return 0
+
+    def dismiss_held_missing_keys(self) -> int:
+        """Dismiss the Missing Key banner while leaving held files untouched in `drop/`."""
+        with self._lock:
+            count = len(self._held_missing_keys)
+            paths = {Path(k) for k in self._held_missing_keys}
+            self._held_missing_keys.clear()
+            watcher = self._watcher
+        if watcher is not None and paths:
+            watcher.dismiss_held_batches(paths)
+        self._broadcast_state()
+        return count
 
     def _on_error(self, path: Path, exc: Exception) -> None:
         with self._lock:
@@ -485,6 +547,7 @@ class WebForgeRuntime:
                     on_error=self._on_error,
                     on_job_start=self._on_job_start,
                     on_progress=self._on_forge_progress,
+                    hold_on_missing_key=not dry_run,
                 )
                 self.log(
                     f"Forge Now complete: {len(outcomes)} item(s) processed, {errors} error(s).",
@@ -569,7 +632,13 @@ class WebForgeRuntime:
 
                     try:
                         with capture_stream_progress(_on_up_tick):
-                            outcome = execute_ingestion_batch(b_kind, batch, active_cfg, dry_run=False)
+                            outcome = execute_ingestion_batch(
+                                b_kind,
+                                batch,
+                                active_cfg,
+                                dry_run=False,
+                                hold_on_missing_key=True,
+                            )
                         if outcome.keys_installed:
                             try:
                                 active_cfg = load_config(

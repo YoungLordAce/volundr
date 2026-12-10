@@ -357,6 +357,61 @@ class KeysManagerTests(unittest.TestCase):
                 f"{label} expected suffix {suffix}, got {by_label[label]}",
             )
 
+    def test_missing_key_hold_for_3ds_cia_and_switch_and_watcher_retry(self) -> None:
+        """
+        Verify `hold_on_missing_key=True` holds encrypted 3DS Base `.cia` and multi-file Switch bundles
+        safely in `drop/` (without routing or quarantining), while standalone Switch `.nsp` still routes,
+        and `PipelineWatcher.retry_held_batches()` re-queues held jobs cleanly.
+        """
+        from src.keys_manager import KEY_KIND_CTR_KEYS, KEY_KIND_SWITCH
+        from src.router import ingest_switch_bundle
+        from src.watcher import PipelineWatcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._make_isolated_config(root)
+            cfg.paths.watch_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. Encrypted 3DS Base Game .cia without boot9.bin/aes_keys.txt -> HELD
+            cia_path = root / "drop" / "Kirby (USA).cia"
+            cia_path.write_bytes(_make_encrypted_3ds_base_cia("0004000000194400"))
+            out_3ds = ingest_target(cia_path, cfg, hold_on_missing_key=True)
+            self.assertEqual(out_3ds.routed_files, ())
+            self.assertEqual(out_3ds.quarantined_files, ())
+            self.assertTrue(out_3ds.action_required)
+            self.assertEqual(len(out_3ds.missing_keys), 1)
+            self.assertEqual(out_3ds.missing_keys[0].key_kind, KEY_KIND_CTR_KEYS)
+            self.assertTrue(cia_path.is_file(), "Held 3DS .cia must remain untouched in drop/")
+
+            # 2. Switch Base + Update bundle without prod.keys -> HELD
+            sw_base = root / "drop" / "Celeste [01002B30028F6000][v0].nsp"
+            sw_upd = root / "drop" / "Celeste [01002B30028F6800][v65536].nsp"
+            sw_base.write_bytes(b"PFS0" + b"\x00" * 64)
+            sw_upd.write_bytes(b"PFS0" + b"\x00" * 64)
+            out_sw = ingest_switch_bundle([sw_base, sw_upd], cfg, hold_on_missing_key=True)
+            self.assertEqual(out_sw.routed_files, ())
+            self.assertTrue(out_sw.action_required)
+            self.assertEqual(len(out_sw.missing_keys), 1)
+            self.assertEqual(out_sw.missing_keys[0].key_kind, KEY_KIND_SWITCH)
+            self.assertTrue(sw_base.is_file() and sw_upd.is_file())
+
+            # 3. Standalone Switch .nsp without prod.keys -> NOT held (still routes as-is)
+            sw_solo = root / "drop" / "Hades [0100535012974000][v0].nsp"
+            sw_solo.write_bytes(b"PFS0" + b"\x00" * 64)
+            out_solo = ingest_target(sw_solo, cfg, hold_on_missing_key=True)
+            self.assertEqual(out_solo.missing_keys, ())
+            self.assertEqual(len(out_solo.routed_files), 1)
+
+            # 4. PipelineWatcher held tracking + retry_held_batches()
+            watcher = PipelineWatcher(cfg)
+            batch = (cia_path.resolve(),)
+            watcher._held_for_key[batch] = ("single", out_3ds.missing_keys)
+            watcher._held_key_paths.add(cia_path.resolve())
+            requeued = watcher.retry_held_batches(key_kinds={KEY_KIND_CTR_KEYS})
+            self.assertEqual(requeued, 1)
+            self.assertEqual(watcher.job_queue.qsize(), 1)
+            self.assertNotIn(cia_path.resolve(), watcher._held_key_paths)
+
 
 if __name__ == "__main__":
     unittest.main()

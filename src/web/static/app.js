@@ -115,6 +115,7 @@
     $("active-job-label").textContent = st.active_job || "";
     if (st.session_summary) renderSessionSummary(st.session_summary);
     if (st.forge_progress !== undefined) renderForgeProgress(st.forge_progress);
+    if (st.held_missing_keys !== undefined) renderHeldMissingKeys(st.held_missing_keys);
   }
 
   function formatBytes(n) {
@@ -159,6 +160,89 @@
       toast(err.message, "err");
     }
   });
+
+  function renderHeldMissingKeys(items) {
+    const banner = $("held-keys-banner");
+    const list = $("held-keys-list");
+    if (!banner || !list) return;
+    if (!Array.isArray(items) || !items.length) {
+      banner.classList.add("hidden");
+      list.innerHTML = "";
+      return;
+    }
+    banner.classList.remove("hidden");
+    list.innerHTML = items
+      .map((entry) => {
+        const reqs = Array.isArray(entry.requirements) ? entry.requirements : [];
+        return reqs
+          .map(
+            (r) =>
+              `<div class="held-key-item">` +
+              `<span class="badge badge-warn">${esc(r.console)}</span> ` +
+              `<strong>${esc(entry.source_name || r.item_name)}</strong> — ` +
+              `<span class="muted">Needs</span> <code>${esc(r.required_files)}</code>` +
+              `</div>`
+          )
+          .join("");
+      })
+      .join("");
+  }
+
+  async function uploadHeldKeyFiles(fileList) {
+    if (!fileList || !fileList.length) return;
+    const fd = new FormData();
+    for (const f of fileList) fd.append("files", f, f.name);
+    try {
+      const res = await fetch("/api/keys/upload", { method: "POST", body: fd });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      if (data.imported && data.imported.length) {
+        const labels = data.imported.map((i) => i.label).join(", ");
+        toast(`Imported ${labels} — retrying held ROM(s)…`, "ok");
+      } else {
+        const msg = (data.skipped && data.skipped[0] && data.skipped[0].reason) || "No recognized key or .tsv file found.";
+        toast(msg, "warn");
+      }
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
+  if ($("btn-held-keys-upload")) {
+    $("btn-held-keys-upload").addEventListener("click", () => $("held-keys-file-input").click());
+    $("held-keys-file-input").addEventListener("change", (ev) => {
+      uploadHeldKeyFiles(ev.target.files);
+      ev.target.value = "";
+    });
+    $("btn-held-keys-retry").addEventListener("click", async () => {
+      try {
+        await apiJson("/api/held-keys/retry", { method: "POST" });
+        toast("Retrying held ROM(s)…", "ok");
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+    $("btn-held-keys-dismiss").addEventListener("click", async () => {
+      try {
+        await apiJson("/api/held-keys/dismiss", { method: "POST" });
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+    const hkBanner = $("held-keys-banner");
+    hkBanner.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      hkBanner.classList.add("drag-over");
+    });
+    hkBanner.addEventListener("dragleave", () => hkBanner.classList.remove("drag-over"));
+    hkBanner.addEventListener("drop", (e) => {
+      e.preventDefault();
+      hkBanner.classList.remove("drag-over");
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        uploadHeldKeyFiles(e.dataTransfer.files);
+      }
+    });
+  }
 
   function statusBadgeClass(status) {
     const s = (status || "").toUpperCase();

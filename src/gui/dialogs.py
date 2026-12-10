@@ -6,14 +6,24 @@ from pathlib import Path
 import shutil
 import threading
 
-from PySide6.QtCore import QObject, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QTextCharFormat, QTextCursor
+from PySide6.QtCore import QObject, Qt, QUrl, Signal
+from PySide6.QtGui import (
+    QColor,
+    QDesktopServices,
+    QDragEnterEvent,
+    QDropEvent,
+    QFont,
+    QTextCharFormat,
+    QTextCursor,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -35,7 +45,8 @@ from src.gui.updater import (
     check_for_updates,
     perform_update,
 )
-from src.models import PipelineConfig
+from src.keys_manager import import_key_files
+from src.models import MissingKeyRequirement, PipelineConfig
 
 
 class AdvancedSettingsDialog(QDialog):
@@ -497,3 +508,221 @@ class UpdateDialog(QDialog):
     def _on_restart_clicked(self) -> None:
         self.restart_requested.emit()
         self.accept()
+
+
+class _KeyFileDropZone(QFrame):
+    """Drag-and-drop frame inside `MissingKeyDialog` accepting console key, `.tsv`, `.dkey`, or `.zip` files."""
+
+    files_dropped = Signal(list)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setObjectName("missingKeyDropZone")
+        self._set_highlight(False)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 18, 16, 18)
+        lay.setSpacing(4)
+        self._lbl_title = QLabel("Drop required key / .tsv / .dkey file(s) here")
+        self._lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_title.setStyleSheet("font-weight: 700; font-size: 13px; color: #e2e8f0; border: none;")
+        self._lbl_sub = QLabel(
+            "Supports PSV_GAMES.tsv, PSV_UPDATES.tsv, PSV_DLCS.tsv, boot9.bin, aes_keys.txt, "
+            "seeddb.bin, prod.keys, *.dkey, or .zip bundles"
+        )
+        self._lbl_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_sub.setWordWrap(True)
+        self._lbl_sub.setStyleSheet("font-size: 11px; color: #94a3b8; border: none;")
+        lay.addWidget(self._lbl_title)
+        lay.addWidget(self._lbl_sub)
+
+    def _set_highlight(self, active: bool) -> None:
+        if active:
+            self.setStyleSheet(
+                "QFrame#missingKeyDropZone { border: 2px dashed #38bdf8; border-radius: 8px; background: #1e293b; }"
+            )
+        else:
+            self.setStyleSheet(
+                "QFrame#missingKeyDropZone { border: 2px dashed #475569; border-radius: 8px; background: #0f172a; }"
+            )
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            self._set_highlight(True)
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:
+        self._set_highlight(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        self._set_highlight(False)
+        paths: list[Path] = []
+        for url in event.mimeData().urls():
+            if url.isLocalFile():
+                p = Path(url.toLocalFile())
+                if p.exists():
+                    paths.append(p)
+        if paths:
+            event.acceptProposedAction()
+            self.files_dropped.emit(paths)
+
+
+class MissingKeyDialog(QDialog):
+    """
+    Non-blocking dialog shown when one or more ROMs are held because a required console key
+    or license database is missing. Lets the user drop/browse the key file and retry forging immediately.
+    """
+
+    keys_imported = Signal(list)   # list[str] of imported KEY_KIND_* values
+    retry_requested = Signal(list)  # list[Path] of held source paths to retry
+    dismiss_requested = Signal(list)  # list[Path] of held source paths dismissed
+
+    def __init__(self, project_root: Path, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._project_root = project_root
+        self._held_items: dict[Path, tuple[MissingKeyRequirement, ...]] = {}
+
+        self.setWindowTitle("Völundr — Missing Console Key Required")
+        self.setModal(False)
+        fit_window_to_screen(self, 620, 440, min_w=500, min_h=340)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(12)
+
+        hdr = QLabel("⚠ ROM(s) Skipped — Required Console Key Missing")
+        hdr.setStyleSheet("font-size: 15px; font-weight: 700; color: #fbbf24;")
+        root.addWidget(hdr)
+
+        sub = QLabel(
+            "Völundr held these ROM(s) safely in your drop folder so it doesn't forge an unplayable output. "
+            "Drop or browse for the required key/license file below to import it and retry forging automatically."
+        )
+        sub.setWordWrap(True)
+        sub.setStyleSheet("color: #cbd5e1;")
+        root.addWidget(sub)
+
+        self._items_view = QTextBrowser()
+        self._items_view.setOpenExternalLinks(False)
+        self._items_view.setMinimumHeight(110)
+        self._items_view.setMaximumHeight(180)
+        self._items_view.setStyleSheet(
+            "QTextBrowser { background: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 8px; }"
+        )
+        root.addWidget(self._items_view)
+
+        self._drop_zone = _KeyFileDropZone(self)
+        self._drop_zone.files_dropped.connect(self._import_and_retry)
+        root.addWidget(self._drop_zone)
+
+        self._lbl_feedback = QLabel("")
+        self._lbl_feedback.setWordWrap(True)
+        self._lbl_feedback.setVisible(False)
+        root.addWidget(self._lbl_feedback)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self._btn_browse = QPushButton("Browse && Import Key...")
+        self._btn_browse.clicked.connect(self._on_browse_clicked)
+        self._btn_retry = QPushButton("Retry Forge")
+        self._btn_retry.setProperty("accent", True)
+        self._btn_retry.clicked.connect(self._on_retry_clicked)
+        self._btn_dismiss = QPushButton("Dismiss")
+        self._btn_dismiss.clicked.connect(self._on_dismiss_clicked)
+
+        btn_row.addWidget(self._btn_browse)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self._btn_retry)
+        btn_row.addWidget(self._btn_dismiss)
+        root.addLayout(btn_row)
+
+    def set_project_root(self, project_root: Path) -> None:
+        self._project_root = project_root
+
+    def add_held_item(
+        self,
+        source_path: Path,
+        missing_keys: tuple[MissingKeyRequirement, ...],
+    ) -> None:
+        """Add or update a held ROM and refresh the dialog contents."""
+        self._held_items[source_path] = missing_keys
+        self._lbl_feedback.setVisible(False)
+        self._render_held_items()
+
+    def clear_held_items(self) -> None:
+        self._held_items.clear()
+        self._render_held_items()
+
+    def held_source_paths(self) -> list[Path]:
+        return list(self._held_items.keys())
+
+    def _render_held_items(self) -> None:
+        import html as _html
+
+        blocks: list[str] = []
+        for src_path, reqs in self._held_items.items():
+            src_esc = _html.escape(src_path.name)
+            for req in reqs:
+                cons_esc = _html.escape(req.console)
+                files_esc = _html.escape(req.required_files)
+                reason_esc = _html.escape(req.reason)
+                blocks.append(
+                    f"<p style='margin:0 0 8px 0;'>"
+                    f"<b style='color:#fbbf24;'>[{cons_esc}]</b> "
+                    f"<b style='color:#f8fafc;'>{src_esc}</b><br/>"
+                    f"<span style='color:#94a3b8;'>Needs: </span>"
+                    f"<code style='font-family:Consolas,monospace;color:#7dd3fc;'>{files_esc}</code><br/>"
+                    f"<span style='color:#cbd5e1;font-size:11px;'>{reason_esc}</span>"
+                    f"</p>"
+                )
+        self._items_view.setHtml("".join(blocks) if blocks else "<p style='color:#94a3b8;'>No held ROMs.</p>")
+
+    def _on_browse_clicked(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Select Console Key, License .tsv, or .dkey File(s)",
+            str(Path.home()),
+            "Keys & Licenses (*.keys *.txt *.bin *.tsv *.dkey *.zip);;All Files (*.*)",
+        )
+        if files:
+            self._import_and_retry([Path(f) for f in files])
+
+    def _import_and_retry(self, paths: list[Path]) -> None:
+        res = import_key_files(paths, self._project_root)
+        if res.imported:
+            labels = ", ".join(item.label for item in res.imported)
+            self._lbl_feedback.setText(f"✓ Imported {labels} — retrying forge now...")
+            self._lbl_feedback.setStyleSheet("color: #4ade80; font-weight: 600;")
+            self._lbl_feedback.setVisible(True)
+            imported_kinds = list(dict.fromkeys(item.kind for item in res.imported))
+            held_paths = list(self._held_items.keys())
+            self._held_items.clear()
+            self.keys_imported.emit(imported_kinds)
+            self.retry_requested.emit(held_paths)
+            self.hide()
+            return
+
+        detail_parts: list[str] = []
+        for fname, reason in res.skipped:
+            detail_parts.append(f"{fname}: {reason}")
+        for fname, err in res.errors:
+            detail_parts.append(f"{fname}: {err}")
+        msg = "; ".join(detail_parts) if detail_parts else "No recognized console key or .tsv file found."
+        self._lbl_feedback.setText(f"⚠ {msg}")
+        self._lbl_feedback.setStyleSheet("color: #fbbf24;")
+        self._lbl_feedback.setVisible(True)
+
+    def _on_retry_clicked(self) -> None:
+        held_paths = list(self._held_items.keys())
+        self._held_items.clear()
+        self.retry_requested.emit(held_paths)
+        self.hide()
+
+    def _on_dismiss_clicked(self) -> None:
+        held_paths = list(self._held_items.keys())
+        self._held_items.clear()
+        self.dismiss_requested.emit(held_paths)
+        self.hide()

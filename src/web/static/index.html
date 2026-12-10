@@ -64,6 +64,24 @@
         <button id="btn-reset-summary" class="btn btn-sm" type="button">Reset</button>
       </div>
 
+      <div id="held-keys-banner" class="held-keys-banner hidden">
+        <div class="held-keys-header">
+          <div>
+            <strong>⚠ ROM(s) Skipped — Required Console Key Missing</strong>
+            <div class="muted" style="font-size:12px;margin-top:2px;">
+              Held safely in <code>drop/</code> so Völundr doesn't forge an unplayable output. Drop or upload the missing key/TSV file below to import &amp; retry automatically.
+            </div>
+          </div>
+          <div class="held-keys-actions">
+            <input id="held-keys-file-input" type="file" multiple hidden>
+            <button id="btn-held-keys-upload" class="btn btn-primary btn-sm" type="button">Upload Key &amp; Retry</button>
+            <button id="btn-held-keys-retry" class="btn btn-sm" type="button">Retry Forge</button>
+            <button id="btn-held-keys-dismiss" class="btn btn-sm" type="button">Dismiss</button>
+          </div>
+        </div>
+        <div id="held-keys-list" class="held-keys-list"></div>
+      </div>
+
       <div id="rom-dropzone" class="dropzone" tabindex="0">
         <input id="rom-file-input" type="file" multiple hidden>
       <div class="dropzone-title">Drop ROMs, Archives, Multi-Disc Sets, or Console Keys Here</div>

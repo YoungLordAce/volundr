@@ -138,6 +138,17 @@ class ConversionArtifact:
 
 
 @dataclass(frozen=True, slots=True)
+class MissingKeyRequirement:
+    """Structured description of a console key or license file needed to forge a held ROM."""
+
+    key_kind: str        # Matches src.keys_manager.KEY_KIND_* ("psvita_tsv", "ctr_keys", "ctr_seeddb", "ps3_dkey", "switch_keys")
+    console: str         # Human-readable console name (e.g. "PS Vita", "Nintendo 3DS")
+    required_files: str  # Human-readable file hint (e.g. "PSV_GAMES.tsv, PSV_UPDATES.tsv, PSV_DLCS.tsv")
+    reason: str          # Plain-English explanation of why this ROM was held
+    item_name: str = ""  # Specific ROM filename
+
+
+@dataclass(frozen=True, slots=True)
 class RoutingOutcome:
     """Final ledger of an ingested job after atomic NAS routing and cleanup."""
 
@@ -156,6 +167,7 @@ class RoutingOutcome:
     item_errors: tuple[str, ...] = ()
     source_bytes: int = 0
     output_bytes: int = 0
+    missing_keys: tuple[MissingKeyRequirement, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

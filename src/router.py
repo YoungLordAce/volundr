@@ -66,6 +66,7 @@ from src.models import (
     ConversionArtifact,
     DetectionMethod,
     IdentificationResult,
+    MissingKeyRequirement,
     PipelineConfig,
     PostProcessAction,
     RoutingOutcome,
@@ -76,7 +77,16 @@ from src.ctr_decrypt import (
     can_decrypt_3ds,
     inspect_cia_header,
 )
-from src.keys_manager import import_key_files, is_recognized_key_or_tsv_drop
+from src.keys_manager import (
+    KEY_KIND_CTR_KEYS,
+    KEY_KIND_CTR_SEEDDB,
+    KEY_KIND_PS3_DKEY,
+    KEY_KIND_PSVITA_TSV,
+    KEY_KIND_SWITCH,
+    import_key_files,
+    is_recognized_key_or_tsv_drop,
+)
+from src.ps3_decrypt import find_ps3_dkey
 from src.switch_bundler import (
     SwitchContentRole,
     _extract_switch_tids_with_source,
@@ -505,8 +515,9 @@ def _derive_user_notices(
         if vita_folder in parts_low:
             if ext == ".pkg":
                 _add(
-                    "PS Vita .pkg couldn't convert to a Vita3K .zip (needs work.bin / PSV_GAMES.tsv and pkg2zip). "
-                    "Import PSV_GAMES.tsv in Tools & Keys -> Import Keys & .tsv... (or drop it into drop/).",
+                    "PS Vita .pkg couldn't convert to a Vita3K .zip (needs work.bin or PSV_GAMES.tsv / "
+                    "PSV_UPDATES.tsv / PSV_DLCS.tsv, plus pkg2zip). Import your PSV_*.tsv files in "
+                    "Tools & Keys -> Import Keys & .tsv... (or drop them into drop/).",
                     needs_action=True,
                 )
             elif ext == ".zip" and (not vita_sub or parent_low != vita_sub):
@@ -1002,6 +1013,111 @@ def _collect_xbox360_media_ids(
     return media_map
 
 
+def _detect_missing_required_key(
+    item: IdentificationResult,
+    config: PipelineConfig,
+) -> MissingKeyRequirement | None:
+    """
+    Return a structured `MissingKeyRequirement` when `item` cannot be forged properly
+    without a missing console key, seed database, disc key, or NoPayStation `.tsv` license.
+
+    Returns `None` for ROMs that do not require keys or already have all required keys installed.
+    """
+    primary = item.primary_file
+    ext = primary.suffix.lower()
+
+    # 1. PS Vita Base Game / DLC `.pkg` without zRIF or work.bin (Updates `gp` don't need a license)
+    if item.system_id == "psvita" and ext == ".pkg" and item.vita_category != "gp":
+        has_license = bool(item.vita_zrif)
+        if not has_license:
+            for comp in item.companion_files:
+                if comp.name.lower() == "work.bin" and comp.is_file():
+                    has_license = True
+                    break
+                if comp.suffix.lower() in (".zrif", ".txt") and comp.is_file():
+                    try:
+                        if comp.read_text(encoding="utf-8", errors="ignore").strip():
+                            has_license = True
+                            break
+                    except OSError:
+                        pass
+        if not has_license:
+            return MissingKeyRequirement(
+                key_kind=KEY_KIND_PSVITA_TSV,
+                console="PS Vita",
+                required_files="PSV_GAMES.tsv, PSV_UPDATES.tsv, PSV_DLCS.tsv (or work.bin / .zrif)",
+                reason=(
+                    f"{primary.name} requires a PS Vita zRIF license (PSV_GAMES.tsv / PSV_UPDATES.tsv / "
+                    "PSV_DLCS.tsv, or a companion work.bin) so Vita3K can decrypt and install it."
+                ),
+                item_name=primary.name,
+            )
+
+    # 2. Nintendo 3DS encrypted `.3ds` / `.cxi` missing `boot9.bin` / `aes_keys.txt`
+    if (
+        item.system_id == "3ds"
+        and item.is_encrypted_3ds
+        and not (item.is_zerokey_3ds or can_decrypt_3ds(primary, config))
+    ):
+        return MissingKeyRequirement(
+            key_kind=KEY_KIND_CTR_KEYS,
+            console="Nintendo 3DS",
+            required_files="boot9.bin or aes_keys.txt",
+            reason=f"{primary.name} is an encrypted 3DS ROM and needs boot9.bin or aes_keys.txt to decrypt to .cci.",
+            item_name=primary.name,
+        )
+
+    # 3. Nintendo 3DS encrypted Base Game / Demo `.cia` (when `cia_games_to_cci` is enabled)
+    if (
+        item.system_id == "3ds"
+        and item.is_installable_cia
+        and config.conversion.cia_games_to_cci
+        and item.cia_category in ("game", "demo")
+    ):
+        can_conv, conv_note = can_convert_cia_game_to_cci(primary, config)
+        if not can_conv:
+            note_low = conv_note.lower()
+            if "boot9" in note_low or "aes_keys" in note_low or "slot0x3d" in note_low or "common0" in note_low:
+                return MissingKeyRequirement(
+                    key_kind=KEY_KIND_CTR_KEYS,
+                    console="Nintendo 3DS",
+                    required_files="boot9.bin or aes_keys.txt",
+                    reason=f"{primary.name} is an encrypted 3DS .cia game and needs boot9.bin or aes_keys.txt to convert to .cci.",
+                    item_name=primary.name,
+                )
+
+    # 4. PlayStation 3 encrypted Redump `.iso` missing matching `.dkey`
+    if item.system_id == "ps3" and item.is_encrypted_ps3:
+        dkey_hex, _dkey_src = find_ps3_dkey(
+            primary,
+            config.paths.project_root,
+            product_serial=item.product_serial,
+            sibling_dkey=item.ps3_dkey_file,
+        )
+        if dkey_hex is None:
+            serial_hint = f"{item.product_serial}.dkey" if item.product_serial else "<Serial>.dkey"
+            return MissingKeyRequirement(
+                key_kind=KEY_KIND_PS3_DKEY,
+                console="PlayStation 3",
+                required_files=f"{serial_hint} (or <Game>.dkey)",
+                reason=f"{primary.name} is an encrypted PS3 Redump ISO and needs its matching {serial_hint} disc key.",
+                item_name=primary.name,
+            )
+
+    # 5. Nintendo Switch compressed `.nsz`/`.xcz` or multi-file bundle missing `prod.keys`
+    if item.system_id == "switch" and config.binaries.squirrel_keys is None:
+        if item.is_multifile_switch or (item.is_compressed_switch and config.conversion.decompress_nsz):
+            return MissingKeyRequirement(
+                key_kind=KEY_KIND_SWITCH,
+                console="Nintendo Switch",
+                required_files="prod.keys",
+                reason=f"{primary.name} requires Switch prod.keys to decompress or merge.",
+                item_name=primary.name,
+            )
+
+    return None
+
+
 def _process_identified_list(
     items: list[IdentificationResult],
     job_dir: Path,
@@ -1012,6 +1128,8 @@ def _process_identified_list(
     isolate_errors: bool = False,
     quarantine_reasons: list[str] | None = None,
     skipped_notes: list[str] | None = None,
+    hold_on_missing_key: bool = False,
+    missing_keys_out: list[MissingKeyRequirement] | None = None,
 ) -> tuple[list[Path], list[Path], list[Path], list[Path], list[str]]:
     """
     Convert and route a batch of identified items inside `job_dir`.
@@ -1163,6 +1281,13 @@ def _process_identified_list(
             continue
 
         try:
+            if hold_on_missing_key and not dry_run:
+                missing_req = _detect_missing_required_key(item, config)
+                if missing_req is not None:
+                    if missing_keys_out is not None:
+                        missing_keys_out.append(missing_req)
+                    continue
+
             if (
                 not item.system_id
                 or item.system_id not in config.systems
@@ -1187,6 +1312,28 @@ def _process_identified_list(
                 continue
 
             artifact = convert_identified_item(item, job_dir, config)
+            if (
+                hold_on_missing_key
+                and artifact.system_id == "3ds"
+                and artifact.is_installable_cia
+                and item.cia_category in ("game", "demo")
+                and config.conversion.cia_games_to_cci
+                and "seeddb" in artifact.summary.lower()
+            ):
+                if missing_keys_out is not None:
+                    missing_keys_out.append(
+                        MissingKeyRequirement(
+                            key_kind=KEY_KIND_CTR_SEEDDB,
+                            console="Nintendo 3DS",
+                            required_files="seeddb.bin",
+                            reason=(
+                                f"{item.primary_file.name} uses 9.6+ SeedCrypto and needs seeddb.bin "
+                                "to convert to decrypted .cci."
+                            ),
+                            item_name=item.primary_file.name,
+                        )
+                    )
+                continue
             r_files, m_files = route_converted_artifact(artifact, library_root, config, dry_run=False)
             routed_all.extend(r_files)
             m3u_all.extend(m_files)
@@ -1709,6 +1856,7 @@ def _finalize_sources(
     has_errors: bool = False,
     deferred_notes: list[str] | None = None,
     skipped_notes: list[str] | None = None,
+    missing_keys: list[MissingKeyRequirement] | None = None,
 ) -> str:
     """Finalize one or more source paths (`move` to `processed/` or `delete`) after routing."""
     if dry_run:
@@ -1717,6 +1865,9 @@ def _finalize_sources(
         if skipped_notes and not has_routed and not has_quarantined:
             return f"dry-run ({'; '.join(skipped_notes)})"
         return "dry-run (source untouched)"
+    if missing_keys and not has_routed and not has_quarantined:
+        needed = ", ".join(dict.fromkeys(mk.required_files for mk in missing_keys))
+        return f"held (missing key: {needed} — left in drop/)"
     if keep_source:
         if deferred_notes and not has_routed and not has_quarantined:
             return f"{'; '.join(deferred_notes)}; kept source (--keep-source)"
@@ -1736,7 +1887,7 @@ def _finalize_sources(
         return f"{'; '.join(skipped_notes)}; {cleanup}"
     if has_routed or has_quarantined:
         notes = [
-            _finalize_source_item(s, config, had_quarantine=(has_quarantined or has_errors))
+            _finalize_source_item(s, config, had_quarantine=(has_quarantined or has_errors or bool(missing_keys)))
             for s in sources
         ]
         return notes[0] if len(notes) == 1 else f"finalized {len(sources)} sources ({notes[0]}; ...)"
@@ -1776,10 +1927,12 @@ def _build_routing_outcome(
     deferred_notes: list[str] | None = None,
     skipped_notes: list[str] | None = None,
     item_errors: list[str] | None = None,
+    missing_keys: list[MissingKeyRequirement] | None = None,
 ) -> RoutingOutcome:
     """Deduplicate output lists, finalize source(s), and build a `RoutingOutcome`."""
     errs = list(item_errors or ())
-    if errs and not routed_files and not quarantined_files and not deferred_notes and not skipped_notes:
+    mkeys = list(dict.fromkeys(missing_keys or ()))
+    if errs and not routed_files and not quarantined_files and not deferred_notes and not skipped_notes and not mkeys:
         raise RoutingError("; ".join(errs))
 
     source_bytes = sum(_measure_path_bytes(s) for s in sources)
@@ -1797,10 +1950,15 @@ def _build_routing_outcome(
         has_errors=bool(errs),
         deferred_notes=deferred_notes,
         skipped_notes=skipped_notes,
+        missing_keys=mkeys,
     )
     notices, action_required = _derive_user_notices(routed_files, config)
     if skipped_notes and routed_files:
         notices = (*notices, *tuple(dict.fromkeys(skipped_notes)))
+    if mkeys:
+        action_required = True
+        key_reasons = tuple(dict.fromkeys(mk.reason for mk in mkeys))
+        notices = (*notices, *(r for r in key_reasons if r not in notices))
     return RoutingOutcome(
         source_path=sources[0],
         routed_files=tuple(routed_files),
@@ -1816,6 +1974,7 @@ def _build_routing_outcome(
         item_errors=tuple(errs),
         source_bytes=source_bytes,
         output_bytes=output_bytes,
+        missing_keys=tuple(mkeys),
     )
 
 
@@ -1824,6 +1983,7 @@ def ingest_switch_bundle(
     config: PipelineConfig,
     dry_run: bool = False,
     keep_source: bool = False,
+    hold_on_missing_key: bool = False,
 ) -> RoutingOutcome:
     """
     Unified Switch family ingestion supporting:
@@ -1959,6 +2119,7 @@ def ingest_switch_bundle(
     deferred_notes: list[str] = []
     skipped_notes: list[str] = []
     item_errors: list[str] = []
+    missing_keys: list[MissingKeyRequirement] = []
 
     with StagingJobDir(config, create=True) as job_dir:
         # 1. Inspect all archives in the bundle upfront and verify combined staging space
@@ -2108,6 +2269,22 @@ def ingest_switch_bundle(
                         )
                         continue
 
+                # Check if merging with NAS donor requires prod.keys before copying donor
+                if hold_on_missing_key and sw_keys is None:
+                    missing_keys.append(
+                        MissingKeyRequirement(
+                            key_kind=KEY_KIND_SWITCH,
+                            console="Nintendo Switch",
+                            required_files="prod.keys",
+                            reason=(
+                                f"{pkg_list[0].name} needs Switch prod.keys to merge with "
+                                f"your existing base game `{nas_donor.name}`."
+                            ),
+                            item_name=pkg_list[0].name,
+                        )
+                    )
+                    continue
+
                 # Copy NAS Base/Merged donor into local staging so squirrel merges at NVMe speed
                 donor_dir = job_dir / f"nas_donor_{fam_id}"
                 donor_dir.mkdir(parents=True, exist_ok=True)
@@ -2119,6 +2296,20 @@ def ingest_switch_bundle(
             ordered_pkgs = sorted(pkg_list, key=lambda p: switch_package_sort_key(p, keys_path=sw_keys))
             is_multi = len(ordered_pkgs) >= 2
             has_comp = any(p.suffix.lower() in COMPRESSED_SWITCH_EXTENSIONS for p in ordered_pkgs)
+            if hold_on_missing_key and sw_keys is None and (is_multi or (has_comp and config.conversion.decompress_nsz)):
+                missing_keys.append(
+                    MissingKeyRequirement(
+                        key_kind=KEY_KIND_SWITCH,
+                        console="Nintendo Switch",
+                        required_files="prod.keys",
+                        reason=(
+                            f"{ordered_pkgs[0].name} requires Switch prod.keys to "
+                            f"{'merge Base + Update/DLC' if is_multi else 'decompress .nsz/.xcz'}."
+                        ),
+                        item_name=ordered_pkgs[0].name,
+                    )
+                )
+                continue
             conv_sub = job_dir / f"conv_{fam_id}"
             conv_sub.mkdir(parents=True, exist_ok=True)
 
@@ -2158,22 +2349,36 @@ def ingest_switch_bundle(
             ordered_untagged = sorted(untagged_switch, key=switch_package_sort_key)
             is_multi_u = len(ordered_untagged) >= 2
             has_comp_u = any(p.suffix.lower() in COMPRESSED_SWITCH_EXTENSIONS for p in ordered_untagged)
-            conv_u = job_dir / "conv_untagged"
-            conv_u.mkdir(parents=True, exist_ok=True)
-            id_u = IdentificationResult(
-                system_id="switch",
-                method=DetectionMethod.UNAMBIGUOUS_EXTENSION,
-                confidence="high",
-                reason="Untagged Switch package(s)",
-                primary_file=ordered_untagged[0],
-                companion_files=tuple(ordered_untagged[1:]),
-                is_compressed_switch=has_comp_u,
-                is_multifile_switch=is_multi_u,
-            )
-            art_u = convert_identified_item(id_u, conv_u, config)
-            r_u, m_u = route_converted_artifact(art_u, library_root, config, dry_run=False)
-            routed_files.extend(r_u)
-            m3u_files.extend(m_u)
+            if hold_on_missing_key and sw_keys is None and (is_multi_u or (has_comp_u and config.conversion.decompress_nsz)):
+                missing_keys.append(
+                    MissingKeyRequirement(
+                        key_kind=KEY_KIND_SWITCH,
+                        console="Nintendo Switch",
+                        required_files="prod.keys",
+                        reason=(
+                            f"{ordered_untagged[0].name} requires Switch prod.keys to "
+                            f"{'merge packages' if is_multi_u else 'decompress .nsz/.xcz'}."
+                        ),
+                        item_name=ordered_untagged[0].name,
+                    )
+                )
+            else:
+                conv_u = job_dir / "conv_untagged"
+                conv_u.mkdir(parents=True, exist_ok=True)
+                id_u = IdentificationResult(
+                    system_id="switch",
+                    method=DetectionMethod.UNAMBIGUOUS_EXTENSION,
+                    confidence="high",
+                    reason="Untagged Switch package(s)",
+                    primary_file=ordered_untagged[0],
+                    companion_files=tuple(ordered_untagged[1:]),
+                    is_compressed_switch=has_comp_u,
+                    is_multifile_switch=is_multi_u,
+                )
+                art_u = convert_identified_item(id_u, conv_u, config)
+                r_u, m_u = route_converted_artifact(art_u, library_root, config, dry_run=False)
+                routed_files.extend(r_u)
+                m3u_files.extend(m_u)
 
         # 6. Route/quarantine any unexpected non-Switch files that were bundled alongside
         if unexpected_other_files:
@@ -2192,6 +2397,8 @@ def ingest_switch_bundle(
                 config,
                 dry_run=False,
                 isolate_errors=True,
+                hold_on_missing_key=hold_on_missing_key,
+                missing_keys_out=missing_keys,
             )
             routed_files.extend(r_o)
             m3u_files.extend(m_o)
@@ -2211,6 +2418,7 @@ def ingest_switch_bundle(
         deferred_notes=deferred_notes,
         skipped_notes=skipped_notes,
         item_errors=item_errors,
+        missing_keys=missing_keys,
     )
 
 
@@ -2283,6 +2491,7 @@ def ingest_multidisc_bundle(
     dry_run: bool = False,
     keep_source: bool = False,
     platform_hint: str | None = None,
+    hold_on_missing_key: bool = False,
 ) -> RoutingOutcome:
     """
     Unified ingestion for 2+ sibling `(Disc 1..N)` archives/files/folders sharing a game title
@@ -2313,6 +2522,7 @@ def ingest_multidisc_bundle(
     quarantine_reasons: list[str] = []
     superseded_files: list[Path] = []
     item_errors: list[str] = []
+    missing_keys: list[MissingKeyRequirement] = []
 
     with StagingJobDir(config, create=True) as job_dir:
         archives = [(idx, s) for idx, s in enumerate(srcs) if s.is_file() and is_archive(s)]
@@ -2379,6 +2589,8 @@ def ingest_multidisc_bundle(
                 dry_run=dry_run,
                 isolate_errors=(len(combined_items) > 1),
                 quarantine_reasons=quarantine_reasons,
+                hold_on_missing_key=hold_on_missing_key,
+                missing_keys_out=missing_keys,
             )
             routed_files.extend(r_f)
             m3u_files.extend(m_f)
@@ -2397,6 +2609,7 @@ def ingest_multidisc_bundle(
         dry_run=dry_run,
         keep_source=keep_source,
         item_errors=item_errors,
+        missing_keys=missing_keys,
     )
 
 
@@ -2447,6 +2660,8 @@ def _ingest_archive_source(
     platform_hint: str | None = None,
     quarantine_reasons: list[str] | None = None,
     skipped_notes: list[str] | None = None,
+    hold_on_missing_key: bool = False,
+    missing_keys_out: list[MissingKeyRequirement] | None = None,
 ) -> tuple[list[Path], list[Path], list[Path], list[Path], list[str]]:
     """Inspect, extract (if non-arcade/non-keep_zip), convert, and route a single archive source."""
     arc_info = inspect_archive(src, config)
@@ -2484,7 +2699,11 @@ def _ingest_archive_source(
         job_dir=job_dir,
         platform_hint=platform_hint,
     )
-    if _should_quarantine_source_archive_whole(items, config):
+    if _should_quarantine_source_archive_whole(items, config) and not (
+        hold_on_missing_key
+        and not dry_run
+        and any(_detect_missing_required_key(sub_it, config) is not None for sub_it in items)
+    ):
         if quarantine_reasons is not None:
             for sub_it in items:
                 quarantine_reasons.append(_describe_quarantine_reason(sub_it, config))
@@ -2500,6 +2719,8 @@ def _ingest_archive_source(
         isolate_errors=(len(items) > 1),
         quarantine_reasons=quarantine_reasons,
         skipped_notes=skipped_notes,
+        hold_on_missing_key=hold_on_missing_key,
+        missing_keys_out=missing_keys_out,
     )
 
 
@@ -2512,6 +2733,8 @@ def _ingest_directory_source(
     platform_hint: str | None = None,
     quarantine_reasons: list[str] | None = None,
     skipped_notes: list[str] | None = None,
+    hold_on_missing_key: bool = False,
+    missing_keys_out: list[MissingKeyRequirement] | None = None,
 ) -> tuple[list[Path], list[Path], list[Path], list[Path], list[str]]:
     """Identify, convert, and route a dropped directory (including any nested archives)."""
     routed_files: list[Path] = []
@@ -2520,6 +2743,7 @@ def _ingest_directory_source(
     quarantine_reasons: list[str] = []
     superseded_files: list[Path] = []
     item_errors: list[str] = []
+    missing_keys: list[MissingKeyRequirement] = []
 
     job_dir.mkdir(parents=True, exist_ok=True)
     loose_items = _enrich_identified_naming(
@@ -2553,6 +2777,8 @@ def _ingest_directory_source(
             isolate_errors=isolate_errors,
             quarantine_reasons=quarantine_reasons,
             skipped_notes=skipped_notes,
+            hold_on_missing_key=hold_on_missing_key,
+            missing_keys_out=missing_keys_out,
         )
         routed_files.extend(r_f)
         m3u_files.extend(m_f)
@@ -2571,6 +2797,7 @@ def _ingest_directory_source(
                 dry_run=dry_run,
                 keep_source=True,
                 platform_hint=sub_hint,
+                hold_on_missing_key=hold_on_missing_key,
             )
             routed_files.extend(sub_outcome.routed_files)
             m3u_files.extend(sub_outcome.m3u_playlists)
@@ -2579,6 +2806,8 @@ def _ingest_directory_source(
                 quarantine_reasons.extend(sub_outcome.quarantine_reasons)
             superseded_files.extend(sub_outcome.superseded_files)
             item_errors.extend(sub_outcome.item_errors)
+            if missing_keys_out is not None and sub_outcome.missing_keys:
+                missing_keys_out.extend(sub_outcome.missing_keys)
         except Exception as exc:
             if not isolate_errors:
                 raise
@@ -2593,6 +2822,7 @@ def ingest_target(
     dry_run: bool = False,
     keep_source: bool = False,
     platform_hint: str | None = None,
+    hold_on_missing_key: bool = False,
 ) -> RoutingOutcome:
     """
     End-to-end atomic ingestion pipeline for a single archive, ROM/disc file, or folder:
@@ -2641,12 +2871,19 @@ def ingest_target(
 
     # Delegate Switch packages, Switch archives, and Switch folders to the family-aware bundler
     if "switch" in config.systems and probe_switch_source(src, config) is not None:
-        return ingest_switch_bundle([src], config, dry_run=dry_run, keep_source=keep_source)
+        return ingest_switch_bundle(
+            [src],
+            config,
+            dry_run=dry_run,
+            keep_source=keep_source,
+            hold_on_missing_key=hold_on_missing_key,
+        )
 
     library_root = _resolve_active_library_root(config, dry_run=dry_run)
 
     quarantine_reasons: list[str] = []
     skipped_notes: list[str] = []
+    missing_keys: list[MissingKeyRequirement] = []
     with StagingJobDir(config) as job_dir:
         if src.is_file() and is_archive(src):
             routed_files, m3u_files, quarantined_files, superseded_files, item_errors = _ingest_archive_source(
@@ -2658,6 +2895,8 @@ def ingest_target(
                 platform_hint=effective_hint,
                 quarantine_reasons=quarantine_reasons,
                 skipped_notes=skipped_notes,
+                hold_on_missing_key=hold_on_missing_key,
+                missing_keys_out=missing_keys,
             )
         elif src.is_dir():
             routed_files, m3u_files, quarantined_files, superseded_files, item_errors = _ingest_directory_source(
@@ -2669,6 +2908,8 @@ def ingest_target(
                 platform_hint=effective_hint,
                 quarantine_reasons=quarantine_reasons,
                 skipped_notes=skipped_notes,
+                hold_on_missing_key=hold_on_missing_key,
+                missing_keys_out=missing_keys,
             )
         else:
             job_dir.mkdir(parents=True, exist_ok=True)
@@ -2687,6 +2928,8 @@ def ingest_target(
                 dry_run=dry_run,
                 quarantine_reasons=quarantine_reasons,
                 skipped_notes=skipped_notes,
+                hold_on_missing_key=hold_on_missing_key,
+                missing_keys_out=missing_keys,
             )
 
     return _build_routing_outcome(
@@ -2701,6 +2944,7 @@ def ingest_target(
         keep_source=keep_source,
         skipped_notes=skipped_notes or None,
         item_errors=item_errors,
+        missing_keys=missing_keys,
     )
 
 
@@ -2712,14 +2956,31 @@ def execute_ingestion_batch(
     dry_run: bool = False,
     keep_source: bool = False,
     platform_hint: str | None = None,
+    hold_on_missing_key: bool = False,
 ) -> RoutingOutcome:
     """Execute a `(batch_kind, batch)` tuple produced by `group_ingestion_batches`."""
     if batch_kind == "switch" and len(batch) > 1:
-        return ingest_switch_bundle(batch, config, dry_run=dry_run, keep_source=keep_source)
+        return ingest_switch_bundle(
+            batch,
+            config,
+            dry_run=dry_run,
+            keep_source=keep_source,
+            hold_on_missing_key=hold_on_missing_key,
+        )
     if batch_kind == "multidisc" and len(batch) > 1:
         return ingest_multidisc_bundle(
-            batch, config, dry_run=dry_run, keep_source=keep_source, platform_hint=platform_hint
+            batch,
+            config,
+            dry_run=dry_run,
+            keep_source=keep_source,
+            platform_hint=platform_hint,
+            hold_on_missing_key=hold_on_missing_key,
         )
     return ingest_target(
-        batch[0], config, dry_run=dry_run, keep_source=keep_source, platform_hint=platform_hint
+        batch[0],
+        config,
+        dry_run=dry_run,
+        keep_source=keep_source,
+        platform_hint=platform_hint,
+        hold_on_missing_key=hold_on_missing_key,
     )

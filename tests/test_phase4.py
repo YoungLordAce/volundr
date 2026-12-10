@@ -309,11 +309,11 @@ class Phase4Tests(unittest.TestCase):
             # Inject a transient RoutingError on attempt 1 of `execute_ingestion_batch`, then succeed on attempt 2
             exec_calls = {"n": 0}
 
-            def _flaky_exec(b_kind: str, batch: list[Path], config, dry_run: bool = False):
+            def _flaky_exec(b_kind: str, batch: list[Path], config, dry_run: bool = False, **kwargs):
                 exec_calls["n"] += 1
                 if exec_calls["n"] == 1:
                     raise RoutingError("transient NAS disconnect")
-                return real_exec(b_kind, batch, config, dry_run=dry_run)
+                return real_exec(b_kind, batch, config, dry_run=dry_run, **kwargs)
 
             watcher._poll_stability_once = _flaky_poll_once  # type: ignore[method-assign]
             with patch("src.watcher.execute_ingestion_batch", side_effect=_flaky_exec):
@@ -338,7 +338,7 @@ class Phase4Tests(unittest.TestCase):
                     perm_err_evt = threading.Event()
                     perm_calls = {"n": 0}
 
-                    def _perm_fail(b_kind: str, batch: list[Path], config, dry_run: bool = False):
+                    def _perm_fail(b_kind: str, batch: list[Path], config, dry_run: bool = False, **_kwargs):
                         perm_calls["n"] += 1
                         perm_err_evt.set()
                         raise ConversionError("corrupt ROM")

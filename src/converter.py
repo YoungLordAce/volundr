@@ -1473,6 +1473,23 @@ def _pack_directory_to_zip(
     return "zipfile"
 
 
+def _resolve_vita_pkg_license(item: IdentificationResult) -> tuple[str, Path | None]:
+    """Return `(zrif_str, work_bin_path)` available for a PS Vita `.pkg` item."""
+    zrif_str = item.vita_zrif or ""
+    work_bin_path: Path | None = None
+    for comp in item.companion_files:
+        if comp.name.lower() == "work.bin":
+            work_bin_path = comp
+        elif comp.suffix.lower() in (".zrif", ".txt"):
+            try:
+                cand = comp.read_text(encoding="utf-8", errors="ignore").strip()
+                if cand:
+                    zrif_str = cand.splitlines()[0].strip()
+            except OSError:
+                pass
+    return zrif_str, work_bin_path
+
+
 def _convert_psvita_item(
     item: IdentificationResult,
     job_dir: Path,
@@ -1520,20 +1537,11 @@ def _convert_psvita_item(
 
     if ext == ".pkg":
         pkg2zip_bin = config.binaries.pkg2zip
-        zrif_str = item.vita_zrif or ""
-        work_bin_path: Path | None = None
-        for comp in item.companion_files:
-            if comp.name.lower() == "work.bin":
-                work_bin_path = comp
-            elif comp.suffix.lower() in (".zrif", ".txt"):
-                try:
-                    cand = comp.read_text(encoding="utf-8", errors="ignore").strip()
-                    if cand:
-                        zrif_str = cand.splitlines()[0].strip()
-                except OSError:
-                    pass
+        zrif_str, work_bin_path = _resolve_vita_pkg_license(item)
+        has_license = bool(zrif_str or (work_bin_path is not None and work_bin_path.is_file()))
+        missing_required_license = item.vita_category != "gp" and not has_license
 
-        if pkg2zip_bin is None:
+        if pkg2zip_bin is None or missing_required_license:
             norm_pkg = _unique_staging_output(staging_job_dir, vita_stem, ".pkg")
             if primary.resolve().is_relative_to(staging_job_dir):
                 os.replace(primary, norm_pkg)
@@ -1560,12 +1568,17 @@ def _convert_psvita_item(
                     gen_zrif.write_text(f"{zrif_str}\n", encoding="utf-8")
                     extra_outputs.append(gen_zrif)
 
+            summary = (
+                f"PS Vita `.pkg` missing zRIF/work.bin license — kept as `.pkg` ({norm_pkg.name})"
+                if missing_required_license
+                else f"PS Vita `.pkg` ready ({norm_pkg.name})"
+            )
             return ConversionArtifact(
                 system_id="psvita",
                 output_files=(norm_pkg, *dpt_outputs, *extra_outputs),
                 converted=(norm_pkg.name != primary.name or bool(dpt_outputs) or bool(extra_outputs)),
                 is_vita_addon=is_addon,
-                summary=f"PS Vita `.pkg` ready ({norm_pkg.name})",
+                summary=summary,
             )
 
         pkg_work = staging_job_dir / f"_pkg2zip_{uuid.uuid4().hex[:6]}"
@@ -1588,16 +1601,25 @@ def _convert_psvita_item(
         if (work_bin_path is not None and work_bin_path.is_file()) or (zrif_str and item.vita_category != "gp"):
             with zipfile.ZipFile(raw_zip, "a", compression=zipfile.ZIP_DEFLATED) as zf:
                 names = [n.replace("\\", "/").lstrip("/") for n in zf.namelist()]
-                if not any(n.lower().endswith("sce_sys/package/work.bin") for n in names):
+                has_work_in_zip = any(n.lower().endswith("sce_sys/package/work.bin") for n in names)
+                if not has_work_in_zip:
                     sfo_entry = next((n for n in names if n.lower().endswith("sce_sys/param.sfo")), "")
                     prefix_dir = sfo_entry[: -len("sce_sys/param.sfo")] if sfo_entry else ""
                     if work_bin_path is not None and work_bin_path.is_file():
                         zf.write(work_bin_path, arcname=f"{prefix_dir}sce_sys/package/work.bin")
+                        has_work_in_zip = True
                     elif zrif_str:
                         try:
                             zf.writestr(f"{prefix_dir}sce_sys/package/work.bin", decode_zrif_to_work_bin(zrif_str))
+                            has_work_in_zip = True
                         except Exception:
                             pass
+            if item.vita_category != "gp" and not has_work_in_zip:
+                shutil.rmtree(pkg_work, ignore_errors=True)
+                raise ConversionError(
+                    f"`pkg2zip` unpacked `{primary.name}` without `sce_sys/package/work.bin` — "
+                    "verify your zRIF / PSV_GAMES.tsv / PSV_UPDATES.tsv / PSV_DLCS.tsv license."
+                )
 
         out_zip = _unique_staging_output(staging_job_dir, vita_stem, ".zip")
         shutil.move(str(raw_zip), str(out_zip))
@@ -2564,9 +2586,11 @@ class PsVitaStrategy(ConversionStrategy):
         vita_stem = _format_vita_output_stem(item, fallback_stem)
 
         if ext == ".pkg":
-            has_lic = bool(item.companion_files or item.vita_zrif)
+            zrif_str, work_bin_path = _resolve_vita_pkg_license(item)
+            has_lic = bool(zrif_str or work_bin_path is not None)
+            missing_required_license = item.vita_category != "gp" and not has_lic
             lic_note = " + zRIF/license" if has_lic else ""
-            if config.binaries.pkg2zip is not None:
+            if config.binaries.pkg2zip is not None and not missing_required_license:
                 out = job_dir / f"{vita_stem}.zip"
                 return ConversionPlan(
                     artifact=ConversionArtifact(
@@ -2580,7 +2604,7 @@ class PsVitaStrategy(ConversionStrategy):
                 )
             out_pkg = job_dir / f"{vita_stem}.pkg"
             extra_planned: list[Path] = list(item.companion_files)
-            if item.vita_zrif and item.vita_category != "gp":
+            if zrif_str and item.vita_category != "gp":
                 if not any(c.name.lower() == "work.bin" for c in extra_planned):
                     extra_planned.append(job_dir / f"{vita_stem}_work.bin")
                 if not any(
@@ -2590,6 +2614,7 @@ class PsVitaStrategy(ConversionStrategy):
                     for c in extra_planned
                 ):
                     extra_planned.append(job_dir / f"{vita_stem}.zrif.txt")
+            missing_note = " [missing zRIF/work.bin license]" if missing_required_license else ""
             return ConversionPlan(
                 artifact=ConversionArtifact(
                     system_id="psvita",
@@ -2597,7 +2622,7 @@ class PsVitaStrategy(ConversionStrategy):
                     converted=(out_pkg.name != primary.name or bool(dpt_planned) or bool(extra_planned)),
                     is_vita_addon=is_addon,
                 ),
-                action_description=f"{prefix}Route .pkg{lic_note} ({out_pkg.name}{dpt_note}) -> {dest_dir}",
+                action_description=f"{prefix}Route .pkg{lic_note}{missing_note} ({out_pkg.name}{dpt_note}) -> {dest_dir}",
             )
 
         # Unpacked NoNpDrm / MaiDump / Vitamin tree (`sce_sys/param.sfo`)

@@ -562,6 +562,7 @@ def create_app(config_path: str | Path, *, auto_watch: bool = False) -> FastAPI:
 
             result = import_key_files(staged, cfg.paths.project_root)
 
+        retried_held = 0
         if result.imported:
             labels = ", ".join(item.label for item in result.imported)
             runtime.log(f"🔑 Imported keys via Web UI: {labels}", level="success")
@@ -569,6 +570,7 @@ def create_app(config_path: str | Path, *, auto_watch: bool = False) -> FastAPI:
                 cfg = runtime.reload_config(restart_watcher_if_running=False)
             except ConfigError:
                 pass
+            retried_held = runtime.retry_held_missing_keys()
 
         slots = get_key_slot_statuses(cfg)
         return {
@@ -578,6 +580,7 @@ def create_app(config_path: str | Path, *, auto_watch: bool = False) -> FastAPI:
             ],
             "skipped": [{"file": f, "reason": r} for f, r in result.skipped],
             "errors": [{"file": f, "error": e} for f, e in result.errors],
+            "retried_held": retried_held,
             "key_slots": [
                 {
                     "slot_id": k.slot_id,
@@ -592,6 +595,16 @@ def create_app(config_path: str | Path, *, auto_watch: bool = False) -> FastAPI:
                 for k in slots
             ],
         }
+
+    @app.post("/api/held-keys/retry", dependencies=auth_dep)
+    def retry_held_keys():
+        retried = runtime.retry_held_missing_keys()
+        return {"retried": retried}
+
+    @app.post("/api/held-keys/dismiss", dependencies=auth_dep)
+    def dismiss_held_keys():
+        dismissed = runtime.dismiss_held_missing_keys()
+        return {"dismissed": dismissed}
 
     # ------------------------------------------------------------------
     # Settings & Advanced Settings (with VOLUNDR_* env-lock metadata)

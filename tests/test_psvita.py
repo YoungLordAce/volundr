@@ -508,6 +508,43 @@ class PsVitaTests(unittest.TestCase):
         self.assertEqual(found_title, "Custom Root Game")
         self.assertEqual(tsv_name, "PSV_GAMES.tsv")
 
+    def test_base_pkg_without_license_never_creates_licenseless_zip(self) -> None:
+        """
+        Regression test: when `pkg2zip` IS installed but neither `PSV_GAMES.tsv` nor `work.bin`/`.zrif`
+        is present, Völundr must NEVER unpack a Base Game `.pkg` into a broken license-less `.zip`.
+        """
+        pkg_path = self.drop_dir / "Borderlands 2 [PCSE00383].pkg"
+        pkg_path.write_bytes(build_synthetic_vita_pkg("UP1001-PCSE00383_00-BORDERLANDS2PSV0"))
+        # Mock pkg2zip that would fail the test if accidentally invoked without a license
+        mock_pkg2zip = self.root / ("fail_pkg2zip.cmd" if sys.platform == "win32" else "fail_pkg2zip.sh")
+        mock_pkg2zip.write_text("@exit /b 1\n" if sys.platform == "win32" else "#!/bin/sh\nexit 1\n", encoding="utf-8")
+        if sys.platform != "win32":
+            mock_pkg2zip.chmod(0o755)
+
+        empty_proj = self.root / "no_tsv_proj"
+        empty_proj.mkdir()
+        cfg = replace(
+            self.config,
+            paths=replace(self.config.paths, project_root=empty_proj),
+            binaries=replace(self.config.binaries, pkg2zip=mock_pkg2zip),
+        )
+
+        # 1. With hold_on_missing_key=True: held safely in drop/, structured missing_keys emitted
+        held_out = ingest_target(pkg_path, cfg, hold_on_missing_key=True)
+        self.assertEqual(held_out.routed_files, ())
+        self.assertTrue(held_out.action_required)
+        self.assertEqual(len(held_out.missing_keys), 1)
+        self.assertEqual(held_out.missing_keys[0].key_kind, "psvita_tsv")
+        self.assertIn("PSV_UPDATES.tsv", held_out.missing_keys[0].required_files)
+        self.assertTrue(pkg_path.is_file(), "Held .pkg must stay untouched in drop/")
+
+        # 2. With hold_on_missing_key=False: kept as .pkg (NOT broken .zip) with action_required notice
+        routed_out = ingest_target(pkg_path, cfg, hold_on_missing_key=False)
+        self.assertTrue(routed_out.action_required)
+        self.assertTrue(any(p.suffix.lower() == ".pkg" for p in routed_out.routed_files))
+        self.assertFalse(any(p.suffix.lower() == ".zip" for p in routed_out.routed_files))
+        self.assertTrue(any("PSV_UPDATES.tsv" in n for n in routed_out.user_notices))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -65,7 +65,7 @@ from src.config_loader import (
     save_basic_settings,
 )
 from src.gui.custom_forge_tab import CustomForgeTab
-from src.gui.dialogs import AdvancedSettingsDialog, UpdateDialog
+from src.gui.dialogs import AdvancedSettingsDialog, MissingKeyDialog, UpdateDialog
 from src.gui.keys_panel import KeysManagerDialog
 from src.gui.mod_sync_tab import ModSyncTab
 from src.gui.patcher_tab import PatcherTab
@@ -249,6 +249,7 @@ class VolundrMainWindow(QMainWindow):
         self._tray_hint_shown = False
         self._custom_forge_busy = False
         self._resume_watch_after_custom_forge = False
+        self._missing_key_dialog: MissingKeyDialog | None = None
         self._session_forged = 0
         self._session_quarantined = 0
         self._session_errors = 0
@@ -841,6 +842,7 @@ class VolundrMainWindow(QMainWindow):
                     on_error=lambda p, e: self._signals.error_received.emit(p.name, str(e)),
                     on_job_start=lambda src, det: self._signals.job_started.emit(src, det),
                     on_progress=lambda p: self._signals.progress_updated.emit(p),
+                    hold_on_missing_key=True,
                 )
                 self._signals.scan_finished.emit(len(outcomes), errs)
             except Exception as exc:
@@ -1026,6 +1028,7 @@ class VolundrMainWindow(QMainWindow):
                                 dry_run=False,
                                 keep_source=keep_source,
                                 platform_hint=platform_hint,
+                                hold_on_missing_key=True,
                             )
                         if outcome.keys_installed:
                             try:
@@ -1179,10 +1182,20 @@ class VolundrMainWindow(QMainWindow):
             for note in outcome.user_notices:
                 self._append_log(f"ℹ {note}")
             self._notify("Völundr — Keys Installed", f"{src_label} installed into tools/")
+            if self._missing_key_dialog is not None and self._missing_key_dialog.isVisible():
+                self._missing_key_dialog.clear_held_items()
+                self._missing_key_dialog.hide()
             try:
                 self._reload_config_and_apply(f"Keys auto-installed at {_now_hms()} ✓")
             except ConfigError:
                 self.refresh_doctor()
+        elif outcome.missing_keys and not outcome.routed_files and not outcome.quarantined_files:
+            needed = ", ".join(dict.fromkeys(mk.required_files for mk in outcome.missing_keys))
+            self._add_result_row(src_label, "NEEDS KEY", f"Missing: {needed}", "#fbbf24")
+            for mk in outcome.missing_keys:
+                self._append_log(f"⏸ Held {src_label}: {mk.reason}")
+            self._notify("Völundr — Missing Key", f"{src_label}\nNeeds: {needed}", warning=True)
+            self._show_missing_key_prompt(outcome.source_path, outcome.missing_keys)
         elif outcome.routed_files and outcome.item_errors:
             dest_names = ", ".join(str(p) for p in outcome.routed_files)
             err_summary = f"{len(outcome.routed_files)} forged, {len(outcome.item_errors)} error(s): {outcome.item_errors[0]}"
@@ -1228,6 +1241,47 @@ class VolundrMainWindow(QMainWindow):
         self._add_result_row(item_name, "ERROR", error_text, "#f87171")
         self._append_log(f"✖ ERROR ({item_name}): {error_text}")
         self._notify("Völundr — Error", f"{item_name}: {error_text}", warning=True)
+
+    def _show_missing_key_prompt(self, source_path: Path, missing_keys: tuple) -> None:
+        """Show or update the non-blocking Missing Key dialog so the user can drop the key and retry."""
+        if self._missing_key_dialog is None:
+            dlg = MissingKeyDialog(self.config.paths.project_root, parent=self)
+            dlg.keys_imported.connect(self._on_missing_key_imported)
+            dlg.retry_requested.connect(self._on_missing_key_retry)
+            dlg.dismiss_requested.connect(self._on_missing_key_dismiss)
+            self._missing_key_dialog = dlg
+        self._missing_key_dialog.set_project_root(self.config.paths.project_root)
+        self._missing_key_dialog.add_held_item(source_path, missing_keys)
+        self._missing_key_dialog.show()
+        self._missing_key_dialog.raise_()
+        self._missing_key_dialog.activateWindow()
+
+    def _on_missing_key_imported(self, _imported_kinds: list) -> None:
+        try:
+            reloaded = load_config(self.config.config_path, platform_override=self.config.platform_key)
+            self.config = reloaded
+            self._custom_forge_tab.set_config(self.config)
+            self._patcher_tab.set_config(self.config)
+            self._mod_sync_tab.set_config(self.config)
+            if self._watcher is not None:
+                self._watcher.update_config(self.config)
+            self._append_log("🔑 Console key/license imported — retrying held ROM(s)...")
+            self.refresh_doctor()
+        except ConfigError as exc:
+            self._append_log(f"⚠ Config reload after key import failed: {exc}")
+
+    def _on_missing_key_retry(self, held_paths: list) -> None:
+        existing = [p for p in held_paths if isinstance(p, Path) and p.exists()]
+        requeued = 0
+        if self._watching and self._watcher is not None:
+            requeued = self._watcher.retry_held_batches()
+        if requeued == 0 and existing:
+            self.handle_dropped_paths(existing)
+
+    def _on_missing_key_dismiss(self, held_paths: list) -> None:
+        if self._watcher is not None:
+            paths_set = {p for p in held_paths if isinstance(p, Path)}
+            self._watcher.dismiss_held_batches(paths_set or None)
 
     # --------------------------------------------------------------------------
     # Doctor Diagnostics Tab

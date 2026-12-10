@@ -64,7 +64,7 @@ from src.identifier import (
     sanitize_rom_stem,
 )
 from src.keys_manager import is_recognized_key_or_tsv_drop
-from src.models import PipelineConfig, RoutingOutcome
+from src.models import MissingKeyRequirement, PipelineConfig, RoutingOutcome
 from src.router import (
     RoutingError,
     execute_ingestion_batch,
@@ -955,6 +955,7 @@ class PipelineWatcher:
         on_error: Callable[[Path, Exception], None] | None = None,
         on_job_start: Callable[[str, str], None] | None = None,
         on_progress: Callable[[dict[str, object]], None] | None = None,
+        hold_on_missing_key: bool = True,
     ) -> None:
         self.config = config
         self._log = on_event_log or (lambda _msg: None)
@@ -962,6 +963,7 @@ class PipelineWatcher:
         self._on_error = on_error or (lambda _p, _e: None)
         self._on_job_start = on_job_start or (lambda _src, _detail: None)
         self._on_progress = on_progress
+        self._hold_on_missing_key = hold_on_missing_key
 
         self.job_queue: queue.Queue[tuple[str, tuple[Path, ...]] | None] = queue.Queue()
         self._lock = threading.Lock()
@@ -970,6 +972,9 @@ class PipelineWatcher:
         self._ready_signatures: dict[Path, tuple[int, int]] = {}
         self._queued_or_active: set[Path] = set()
         self._logged_hold_keys: set[str] = set()
+        self._held_for_key: dict[tuple[Path, ...], tuple[str, tuple[MissingKeyRequirement, ...]]] = {}
+        self._held_key_paths: set[Path] = set()
+        self._force_no_hold_batches: set[tuple[Path, ...]] = set()
 
         self._stop_event = threading.Event()
         self._observer: Observer | None = None
@@ -1020,7 +1025,7 @@ class PipelineWatcher:
         needs_recheck = False
         prev_sig: tuple[int, int] | None = None
         with self._lock:
-            if resolved in self._queued_or_active:
+            if resolved in self._queued_or_active or resolved in self._held_key_paths:
                 return
             if resolved in self._ready_buffer:
                 needs_recheck = True
@@ -1533,9 +1538,25 @@ class PipelineWatcher:
                     detail = f"{upd.tool_label} {upd.percent:.0f}%" if upd.percent is not None else upd.tool_label
                     _emit_watch_progress(active=True, tool_detail=detail, tool_percent=upd.percent)
 
+                with self._lock:
+                    force_bypass = batch in self._force_no_hold_batches
+                    self._force_no_hold_batches.discard(batch)
                 with capture_stream_progress(_on_tool_tick if self._on_progress is not None else None):
-                    outcome = execute_ingestion_batch(batch_kind, existing, self.config, dry_run=False)
+                    outcome = execute_ingestion_batch(
+                        batch_kind,
+                        existing,
+                        self.config,
+                        dry_run=False,
+                        hold_on_missing_key=(self._hold_on_missing_key and not force_bypass),
+                    )
                 _emit_watch_progress(active=False, tool_detail="Done", tool_percent=100.0, overall_percent=100.0)
+                if outcome.missing_keys and not outcome.routed_files and not outcome.quarantined_files:
+                    with self._lock:
+                        self._held_for_key[batch] = (batch_kind, outcome.missing_keys)
+                        for p in batch:
+                            self._held_key_paths.add(p)
+                    needed_str = ", ".join(dict.fromkeys(mk.required_files for mk in outcome.missing_keys))
+                    self._log(f"⏸ Held {src_label} (missing required key: {needed_str}) — left safely in drop/.")
                 if outcome.keys_installed:
                     try:
                         self.config = load_config(
@@ -1545,6 +1566,7 @@ class PipelineWatcher:
                         self._log("Reloaded configuration after auto-installing console keys/licenses.")
                     except ConfigError:
                         pass
+                    self.retry_held_batches()
                 with self._lock:
                     self._retry_counts.pop(batch, None)
                     self._retry_schedule.pop(batch, None)
@@ -1568,6 +1590,56 @@ class PipelineWatcher:
                     for p in batch:
                         self._queued_or_active.discard(p)
                 self.job_queue.task_done()
+
+    def update_config(self, new_config: PipelineConfig) -> None:
+        """Hot-swap the active `PipelineConfig` (e.g. after importing keys/TSVs from GUI or Web UI)."""
+        with self._lock:
+            self.config = new_config
+
+    def retry_held_batches(
+        self,
+        key_kinds: set[str] | None = None,
+        *,
+        force_without_key: bool = False,
+    ) -> int:
+        """
+        Re-queue ROMs previously held for missing keys/licenses.
+        When `key_kinds` is provided, only batches needing at least one of those key kinds are re-queued.
+        Returns the number of batches re-queued.
+        """
+        to_requeue: list[tuple[str, tuple[Path, ...]]] = []
+        with self._lock:
+            for batch, (b_kind, mkeys) in list(self._held_for_key.items()):
+                if key_kinds is not None and not any(mk.key_kind in key_kinds for mk in mkeys):
+                    continue
+                self._held_for_key.pop(batch, None)
+                for p in batch:
+                    self._held_key_paths.discard(p)
+                existing = tuple(p for p in batch if p.exists())
+                if not existing:
+                    continue
+                if force_without_key:
+                    self._force_no_hold_batches.add(existing)
+                for p in existing:
+                    self._queued_or_active.add(p)
+                to_requeue.append((b_kind, existing))
+
+        for b_kind, existing in to_requeue:
+            self.job_queue.put((b_kind, existing))
+        if to_requeue:
+            self._log(f"Re-queued {len(to_requeue)} held ROM job(s) for forging.")
+        return len(to_requeue)
+
+    def dismiss_held_batches(self, source_paths: set[Path] | None = None) -> int:
+        """Remove held batches from the pending-key list while keeping them untouched in `drop/`."""
+        removed = 0
+        with self._lock:
+            for batch in list(self._held_for_key.keys()):
+                if source_paths is not None and not any(p in source_paths for p in batch):
+                    continue
+                self._held_for_key.pop(batch, None)
+                removed += 1
+        return removed
 
     def start_background(self, scan_existing: bool = True) -> None:
         """Start Watchdog observer, stability poller, and sequential worker threads."""
@@ -1688,6 +1760,7 @@ def scan_watch_dir_once(
     on_error: Callable[[Path, Exception], None] | None = None,
     on_job_start: Callable[[str, str], None] | None = None,
     on_progress: Callable[[dict[str, object]], None] | None = None,
+    hold_on_missing_key: bool = False,
 ) -> tuple[list[RoutingOutcome], int]:
     """
     One-shot sequential backlog pass over `watch_dir` (`python main.py scan`).
@@ -1811,7 +1884,13 @@ def scan_watch_dir_once(
                 )
 
             with capture_stream_progress(_on_scan_tick if on_progress is not None else None):
-                out = execute_ingestion_batch(b_kind, batch, active_config, dry_run=dry_run)
+                out = execute_ingestion_batch(
+                    b_kind,
+                    batch,
+                    active_config,
+                    dry_run=dry_run,
+                    hold_on_missing_key=hold_on_missing_key,
+                )
             if out.keys_installed and not dry_run:
                 try:
                     active_config = load_config(

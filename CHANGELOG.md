@@ -3,6 +3,19 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [1.0.1] - 2026-12-10
+
+### Added
+- **Missing-Key ROM Hold & One-Click Drop-to-Retry (`src/models.py`, `src/router.py`, `src/watcher.py`, `src/gui/dialogs.py`, `src/gui/app.py`, `src/web/`):**
+  - Added structured `MissingKeyRequirement` tracking (`RoutingOutcome.missing_keys`) and `hold_on_missing_key` support across PS Vita Base/DLC `.pkg` (`PSV_GAMES.tsv`, `PSV_UPDATES.tsv`, `PSV_DLCS.tsv`, or `work.bin`/`.zrif`), encrypted Nintendo 3DS `.3ds`/`.cxi`/`.cia` (`boot9.bin` / `aes_keys.txt` / `seeddb.bin`), encrypted PS3 Redump `.iso` (`.dkey`), and Nintendo Switch `.nsz`/`.xcz` or multi-file merge bundles (`prod.keys`).
+  - `PipelineWatcher`, Desktop GUI, and Web UI now skip and hold ROMs safely in `drop/` when a required key/license is missing (without stalling the rest of the queue or moving sources to `processed/` or `quarantine/`), and automatically re-queue held ROMs as soon as the missing key/TSV is imported or dropped.
+  - Added non-blocking `MissingKeyDialog` in the Desktop GUI and an inline **Missing Console Key** banner in the Web UI (`/api/held-keys/retry`, `/api/held-keys/dismiss`) with built-in drag-and-drop / browse key import and instant retry.
+
+### Fixed
+- **PS Vita `.pkg` Silent License-Less `.zip` Conversion (`src/converter.py`, `src/router.py`, `tests/test_psvita.py`):**
+  - Prevented `_convert_psvita_item()` and `PsVitaStrategy.plan()` from invoking `pkg2zip` on non-update (`!= "gp"`) PS Vita `.pkg` files when neither a `zRIF` (from `PSV_GAMES.tsv` / `PSV_UPDATES.tsv` / `PSV_DLCS.tsv`) nor a companion `work.bin`/`.zrif` is present—avoiding broken `.zip` outputs missing `sce_sys/package/work.bin` that Vita3K cannot install.
+  - Added post-unpack `sce_sys/package/work.bin` verification for non-update PS Vita `.pkg` conversions and updated PS Vita missing-license notices to explicitly include `PSV_GAMES.tsv`, `PSV_UPDATES.tsv`, and `PSV_DLCS.tsv`.
+
 ## [1.0.0] - 2026-12-10
 
 ### Added
