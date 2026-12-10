@@ -3,7 +3,7 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
-## [Unreleased]
+## [1.0.0] - 2026-12-10
 
 ### Added
 - **Custom Forge (In-Place Library Forging), Live Progress Bars & Forge Summaries (`src/library_forge.py`, `src/runner.py`, `src/watcher.py`, `src/models.py`, `src/router.py`, `src/constants.py`, `main.py`, `src/gui/custom_forge_tab.py`, `src/gui/app.py`, `src/web/`):**

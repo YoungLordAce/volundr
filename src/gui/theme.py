@@ -163,7 +163,7 @@ QTabBar::tab:hover:!selected {
     color: #e6ebf5;
 }
 
-QTableWidget {
+QTableWidget, QTreeWidget {
     background-color: #12161e;
     alternate-background-color: #171c26;
     gridline-color: #252c3b;
@@ -173,7 +173,7 @@ QTableWidget {
     selection-color: #ffffff;
 }
 
-QTableWidget::indicator {
+QTableWidget::indicator, QTreeWidget::indicator {
     width: 15px;
     height: 15px;
     border-radius: 4px;
@@ -181,7 +181,7 @@ QTableWidget::indicator {
     background-color: #10141c;
 }
 
-QTableWidget::indicator:checked {
+QTableWidget::indicator:checked, QTreeWidget::indicator:checked {
     background-color: #2563eb;
     border-color: #3b82f6;
 }

@@ -6,14 +6,17 @@
 
 **Automatic ROM Forge — drop raw ROM archives in → forge clean, compressed, emulator-ready games sorted into your library automatically.**
 
-Völundr uses a **binary-first 4-tier identification engine** (magic bytes, cartridge checksums, optical track/ISO9660/XDVDFS headers, and an offline 8,800+ romset FBNeo CRC32 index) across **49 built-in consoles**, converts games to their optimal emulator format (`.chd`, `.pbp`, `.rvz`, `.xci`, `.cci`, `.wua`, Vita3K `.zip`, linear `.md`), and moves everything safely into your local drive or NAS. Available as a **native Desktop App + System Tray (Windows & Linux)** or a lightweight **headless CLI / Docker container**.
+Völundr uses a **binary-first 4-tier identification engine** (magic bytes, cartridge checksums, optical track/ISO9660/XDVDFS headers, and an offline 8,800+ romset FBNeo CRC32 index) across **50 built-in consoles**, converts games to their optimal emulator format (`.chd`, `.pbp`, `.rvz`, `.xci`, `.cci`, `.wua`, Vita3K `.zip`, decrypted PS3 `.iso`/JB/`.chd`, Xbox 360 `.iso`/XEX, linear `.md`), supports **Custom Forge** in-place optimization for existing ROM libraries with live progress bars and Forge Summaries, and moves everything safely into your local drive or NAS. Available as a **native Desktop App + System Tray (Windows & Linux)** or a lightweight **headless CLI / Docker container + Web UI**.
 
 **Full Documentation:** [younglordace.github.io/volundr](https://younglordace.github.io/volundr/)
 
 ![Völundr Desktop GUI — Forge & Activity](docs/assets/gui-watch.png)
 
 <details>
-<summary><strong>More Screenshots (ROM Patcher, Mod Sync, Tools & Keys, Console Keys Importer, Settings, Setup Wizard, & CLI)</strong></summary>
+<summary><strong>More Screenshots (Custom Forge, ROM Patcher, Mod Sync, Tools & Keys, Console Keys Importer, Settings, Setup Wizard, & CLI)</strong></summary>
+
+#### Custom Forge (In-Place Library Forging)
+![Völundr Desktop GUI — Custom Forge](docs/assets/gui-custom-forge.png)
 
 #### ROM Patcher
 ![Völundr Desktop GUI — ROM Patcher](docs/assets/gui-patcher.png)
@@ -103,12 +106,13 @@ docker logs -f volundr               # Watch live forging output
 
 ## Optional User-Supplied Console Keys
 
-The Setup Wizard downloads free upstream CLI tools (`7z`, `chdman`, `PSXPackager`, `DolphinTool`, `NSC_Builder`, `ZArchive`, `CDecrypt`, `pkg2zip`, `xdelta3`), but Völundr **never** downloads copyrighted keys or license databases. If you ingest these systems, import your own legally dumped files using **Tools & Keys → Import Keys & `.tsv`...** *(1-click **Auto-Detect from Emulators** for Eden, Citron, Sudachi, Yuzu, Ryujinx, Azahar, Citra, and Lime3DS, or drag-and-drop files / `.zip` bundles)* — or simply drop them straight into `./drop/` and Völundr places them into `./tools/` automatically:
+The Setup Wizard downloads free upstream CLI tools (`7z`, `chdman`, `PSXPackager`, `DolphinTool`, `NSC_Builder`, `ZArchive`, `CDecrypt`, `pkg2zip`, `xdelta3`, `PS3Dec`), but Völundr **never** downloads copyrighted keys or license databases. If you ingest these systems, import your own legally dumped files using **Tools & Keys → Import Keys & `.tsv`...** *(1-click **Auto-Detect from Emulators** for Eden, Citron, Sudachi, Yuzu, Ryujinx, Azahar, Citra, and Lime3DS, or drag-and-drop files / `.zip` bundles)* — or simply drop them straight into `./drop/` and Völundr places them into `./tools/` automatically:
 
 | System | Files | Where to Place Them | What It Enables |
 | :--- | :--- | :--- | :--- |
 | **Nintendo Switch** | `prod.keys` *(or `keys.txt`)* | `tools/nscb/ztools/` *(or `~/.switch/prod.keys`)* | Required by `squirrel` for `.xci` merging & `.nsz` decompression *(auto-synced to `keys.txt`)* |
 | **Nintendo 3DS** | `aes_keys.txt` / `boot9.bin` *(+ optional `seeddb.bin`)* | `tools/3ds/` | Auto-decrypts encrypted `.3ds` dumps and converts Base Game `.cia` packages (`00040000...`) to decrypted `.cci` for Azahar & Cocoon *(Updates/DLC stay in `3ds/_cia_install/`)* |
+| **PlayStation 3** | `*.dkey` *(or `dkeys.txt`)* | `tools/ps3/dkeys/` *(or alongside `.iso`)* | Decrypts encrypted Redump PS3 `.iso` discs into emulator-ready `.iso`, `PS3_GAME/` JB folders, or `.chd` |
 | **PS Vita** | `PSV_GAMES.tsv`, `PSV_DLCS.tsv`, `PSV_UPDATES.tsv` | `tools/psvita/` | Automatic `zRIF`/`work.bin` license generation and title normalization for `.pkg` files |
 
 ---

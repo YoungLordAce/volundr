@@ -82,3 +82,5 @@ Available as the **Custom Forge** tab in both the Desktop GUI and Web UI (as wel
 - **"Leave It As You Found It" safe defaults:** Preserves original filename stems and leaves outputs in the exact folder where each ROM was found; structural moves (`_discs/`, `_updates_dlc/`), PS1 `.pbp` merging, Switch merging, `.m3u` generation, and DLC/Update processing are opt-in toggles with instant in-memory preview updates.
 - **Original-file policies & rollback manifest:** Defaults to moving originals into a dated backup folder (`<backup_root>/<YYYY-MM-DD_HHMMSS>_<job_id>/`) with an incremental `manifest.json` rollback ledger; also supports verified post-forge deletion (with explicit confirmation) or keeping originals alongside.
 - **Mutual exclusion & Forge Summaries:** Automatically pauses **Auto Forge** while Custom Forge runs (resuming on finish/cancel) and displays a post-run **Forge Summary** card (forged/failed counts, per-system breakdown, before → after size, space saved, and elapsed time).
+
+![Völundr Desktop GUI — Custom Forge](assets/gui-custom-forge.png)
