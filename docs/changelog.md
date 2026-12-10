@@ -14,6 +14,8 @@ Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATC
 - **Multi-Family Switch DLC + Standalone Bonus App Archives (`src/switch_bundler.py`, `src/watcher.py`, `src/router.py`, `tests/test_switch_bundler.py`):**
   - Updated `group_candidates_with_switch_families()` and `PipelineWatcher._flush_ready_buffer()` to coalesce multi-family Switch DLC archives (e.g. a DLC pack bundling game DLCs alongside a separate-TitleID standalone Digital Art Book / Soundtrack app) with their matching Base + Update family in a single merge pass.
   - Updated `_finalize_sources()` so a multi-family archive whose standalone bonus app routes while its game DLCs are still deferred waiting for a Base game is kept safely in `drop/` with an `action_required` notice instead of being moved to `processed/`.
+- **Windows `MAX_PATH` (>260 Chars) Silently Dropping Long Switch DLC Filenames in `squirrel.exe` (`src/converter.py`, `tests/test_switch_bundler.py`):**
+  - Updated `_normalize_switch_input_ext_for_squirrel()` to automatically hardlink (with symlink/copy fallback) Switch inputs whose resolved staging path is ≥ 200 characters into a short flat `_sq/<idx>_<stem>.nsp` path so `squirrel.exe` never silently skips deeply nested DLC/update files that exceed Windows' 260-character `MAX_PATH` limit.
 
 ## [1.0.2] - 2026-12-10
 

@@ -1035,20 +1035,37 @@ def _heal_unknown_switch_output(
         return produced_path
 
 
-def _normalize_switch_input_ext_for_squirrel(src_path: Path, link_dir: Path) -> Path:
+def _normalize_switch_input_ext_for_squirrel(
+    src_path: Path,
+    link_dir: Path,
+    *,
+    index: int = 0,
+) -> Path:
     """
-    NSC_Builder's `squirrel.py` uses case-sensitive `.endswith('.nsp')` / `.endswith('.xci')`
-    checks and silently skips uppercase `.NSP`/`.XCI`/`.NSZ`/`.XCZ` inputs! When an input
-    has an uppercase Switch extension, expose a lowercase link inside `link_dir` without
-    modifying the user's original file.
+    Ensure `src_path` has a lowercase Switch extension AND a Windows-safe path length
+    (`< 200` chars) for NSC_Builder `squirrel.exe`:
+      1. `squirrel.py` uses case-sensitive `.endswith('.nsp')` checks and silently skips uppercase `.NSP`/`.XCI`.
+      2. `squirrel.exe` (Python 3.7 PyInstaller) lacks a long-path manifest and silently drops inputs
+         whose staging path exceeds Windows `MAX_PATH` (260 chars).
+
+    Uses an instant zero-copy `os.link()` hardlink in `link_dir` (falling back to symlink/copy).
     """
     ext = src_path.suffix
     low_ext = ext.lower()
-    if ext == low_ext or low_ext not in (".nsp", ".xci", ".nsz", ".xcz"):
+    if low_ext not in (".nsp", ".xci", ".nsz", ".xcz"):
+        return src_path
+
+    resolved_str = str(src_path.resolve())
+    needs_shorten = len(resolved_str) >= 200
+    if ext == low_ext and not needs_shorten:
         return src_path
 
     link_dir.mkdir(parents=True, exist_ok=True)
-    target = link_dir / f"{src_path.stem}{low_ext}"
+    if needs_shorten:
+        short_stem = src_path.stem[:32].rstrip(" .") or "pkg"
+        target = link_dir / f"{index:02d}_{short_stem}{low_ext}"
+    else:
+        target = link_dir / f"{src_path.stem}{low_ext}"
     if target.exists() or target.is_symlink():
         return target
     try:
@@ -1165,10 +1182,13 @@ def _merge_switch_bundle(
 
     out_dir = job_dir / "_switch_merged"
     out_dir.mkdir(parents=True, exist_ok=True)
-    norm_dir = job_dir / "_switch_inputs"
+    norm_dir = job_dir / "_sq"
     mlist_file = job_dir / "mlist.txt"
     raw_inputs = [item.primary_file, *item.companion_files]
-    all_inputs = [_normalize_switch_input_ext_for_squirrel(p, norm_dir) for p in raw_inputs]
+    all_inputs = [
+        _normalize_switch_input_ext_for_squirrel(p, norm_dir, index=idx)
+        for idx, p in enumerate(raw_inputs)
+    ]
     mlist_file.write_text(
         "\n".join(str(p.resolve()) for p in all_inputs) + "\n",
         encoding="utf-8",

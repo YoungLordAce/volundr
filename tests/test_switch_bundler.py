@@ -1135,6 +1135,20 @@ class SwitchBundlerTests(unittest.TestCase):
             self.assertTrue(out_partial.action_required)
             self.assertTrue(dlc_bonus_zip.is_file(), "Archive with deferred DLCs must stay in drop/!")
 
+            # 3. Verify Windows MAX_PATH (>200 char) Switch input shortening via hardlink
+            from src.converter import _normalize_switch_input_ext_for_squirrel
+
+            deep_dir = root / ("A" * 60) / ("B" * 60) / ("C" * 50)
+            deep_dir.mkdir(parents=True, exist_ok=True)
+            long_nsp = deep_dir / "Sonic x Shadow Generation [Digital Deluxe Edition Content Pack DLC][01005EA01C0FD001][v0].nsp"
+            long_nsp.write_bytes(b"PFS0" + b"\x00" * 32)
+            self.assertGreaterEqual(len(str(long_nsp.resolve())), 200)
+            shortened = _normalize_switch_input_ext_for_squirrel(long_nsp, root / "_sq", index=1)
+            self.assertTrue(shortened.is_file())
+            self.assertLess(len(str(shortened.resolve())), len(str(long_nsp.resolve())))
+            self.assertTrue(shortened.name.startswith("01_"))
+            self.assertTrue(shortened.name.endswith(".nsp"))
+
 
 if __name__ == "__main__":
     unittest.main()
