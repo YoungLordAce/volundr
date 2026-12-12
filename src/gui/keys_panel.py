@@ -61,8 +61,8 @@ class _KeyDropZone(QFrame):
         layout.addWidget(lbl_title)
 
         lbl_sub = QLabel(
-            "Völundr automatically identifies prod.keys, aes_keys.txt, boot9.bin, seeddb.bin, and "
-            "PSV_*.tsv and places each file into the exact tools/ subfolder for you."
+            "Völundr automatically identifies prod.keys, aes_keys.txt, boot9.bin, seeddb.bin, "
+            "PSV_*.tsv, and PS3 .dkey/.key/Redump Keys .zip bundles and places them into tools/ for you."
         )
         lbl_sub.setWordWrap(True)
         lbl_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -146,8 +146,8 @@ class KeysImportPanel(QWidget):
 
         # Live Feedback Strip
         self._lbl_feedback = QLabel(
-            "Tip: You can also drop prod.keys, aes_keys.txt, boot9.bin, seeddb.bin, or PSV_*.tsv "
-            "straight into your drop/ folder anytime and Völundr will install them automatically."
+            "Tip: You can also drop prod.keys, aes_keys.txt, boot9.bin, seeddb.bin, PSV_*.tsv, "
+            "or PS3 .dkey/.key/Redump Keys .zip straight into your drop/ folder anytime and Völundr will install them automatically."
         )
         self._lbl_feedback.setWordWrap(True)
         self._lbl_feedback.setStyleSheet("color: #9aa5be; font-size: 12px;")
@@ -316,10 +316,11 @@ class KeysImportPanel(QWidget):
             QMessageBox.information(
                 self,
                 "File Not Recognized",
-                "None of the selected files matched a supported console key or PS Vita .tsv license database:\n\n"
+                "None of the selected files matched a supported console key or license database:\n\n"
                 "• Switch: prod.keys (or keys.txt)\n"
                 "• 3DS: aes_keys.txt, boot9.bin, seeddb.bin\n"
                 "• PS Vita: PSV_GAMES.tsv, PSV_UPDATES.tsv, PSV_DLCS.tsv\n"
+                "• PS3: *.dkey, *.key, dkeys.txt, or a Redump PS3 Keys .zip pack\n"
                 "• Or a .zip containing any of the above.",
             )
 
@@ -336,7 +337,10 @@ class KeysImportPanel(QWidget):
             "encrypted dumps & eShop .cia games (seeddb.bin is only for newer 9.6+ eShop .cia games).\n\n"
             "• PlayStation Vita (PSV_GAMES / UPDATES / DLCS .tsv): Only needed for raw .pkg files "
             "that don't include a work.bin license. Standard .vpk and NoNpDrm .zip Vita dumps work "
-            "without any .tsv files.",
+            "without any .tsv files.\n\n"
+            "• PlayStation 3 (*.dkey / *.key / Redump Keys .zip): Only needed for encrypted Redump "
+            "PS3 .iso dumps. Drop individual .dkey/.key files, a consolidated dkeys.txt, or the full "
+            "Redump PS3 Keys .zip pack directly here.",
         )
 
     def _open_tools_folder(self) -> None:

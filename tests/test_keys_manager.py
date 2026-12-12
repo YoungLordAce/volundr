@@ -412,6 +412,55 @@ class KeysManagerTests(unittest.TestCase):
             self.assertEqual(watcher.job_queue.qsize(), 1)
             self.assertNotIn(cia_path.resolve(), watcher._held_key_paths)
 
+    def test_ps3_redump_key_and_bulk_zip_consolidation(self) -> None:
+        """
+        Verify loose `.key`, `dkeys.txt`, and bulk Redump PS3 Keys `.zip` packs (containing
+        many 16-byte `.key` files) are recognized, consolidated into `tools/ps3/dkeys/dkeys.txt`,
+        counted in `get_key_slot_statuses()`, and discoverable by `find_ps3_dkey()`.
+        """
+        from src.keys_manager import KEY_KIND_PS3_DKEY, is_recognized_key_or_tsv_drop
+        from src.ps3_decrypt import find_ps3_dkey
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._make_isolated_config(root)
+
+            # 1. Loose 16-byte `.key` file (Redump format)
+            loose_key = root / "Demon's Souls (USA).key"
+            loose_key.write_bytes(bytes.fromhex("00112233445566778899AABBCCDDEEFF"))
+            self.assertTrue(is_recognized_key_or_tsv_drop(loose_key))
+            res_loose = import_key_files([loose_key], root)
+            self.assertEqual(len(res_loose.imported), 1)
+            self.assertEqual(res_loose.imported[0].kind, KEY_KIND_PS3_DKEY)
+            self.assertTrue((root / "tools" / "ps3" / "dkeys" / "Demon's Souls (USA).key").is_file())
+
+            # 2. Bulk Redump PS3 Keys `.zip` with 20 binary `.key` files
+            redump_zip = root / "Sony - PlayStation 3 - Keys (20).zip"
+            with zipfile.ZipFile(redump_zip, "w") as zf:
+                for idx in range(20):
+                    raw_16 = bytes([idx] * 16)
+                    zf.writestr(f"PS3 Test Game {idx:02d} (USA).key", raw_16)
+            self.assertTrue(is_recognized_key_or_tsv_drop(redump_zip))
+            res_zip = import_key_files([redump_zip], root)
+            self.assertEqual(len(res_zip.imported), 1)
+            self.assertEqual(res_zip.imported[0].kind, KEY_KIND_PS3_DKEY)
+            self.assertIn("20 keys", res_zip.imported[0].label)
+
+            dkeys_txt = root / "tools" / "ps3" / "dkeys" / "dkeys.txt"
+            self.assertTrue(dkeys_txt.is_file())
+
+            # Verify find_ps3_dkey() finds a key from the consolidated dkeys.txt
+            fake_iso = root / "PS3 Test Game 07 (USA).iso"
+            fake_iso.write_bytes(b"\x00" * 64)
+            found_hex, found_src = find_ps3_dkey(fake_iso, cfg)
+            self.assertEqual(found_hex, "07" * 16)
+            self.assertIsNotNone(found_src)
+
+            # Verify Tools & Keys badge reflects exact key count (1 loose + 20 indexed = 21 keys)
+            slots = {s.slot_id: s for s in get_key_slot_statuses(cfg)}
+            self.assertEqual(slots[KEY_KIND_PS3_DKEY].state, "ready")
+            self.assertIn("21 keys", slots[KEY_KIND_PS3_DKEY].badge_text)
+
 
 if __name__ == "__main__":
     unittest.main()

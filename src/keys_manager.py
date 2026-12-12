@@ -24,7 +24,7 @@ import zipfile
 from src.archive_handler import ArchiveEntry, ArchiveError, validate_safe_entries
 from src.constants import PS3_DKEY_EXTENSIONS, is_ignored_metadata_file, is_ignored_metadata_name
 from src.models import PipelineConfig
-from src.ps3_decrypt import is_valid_dkey_file
+from src.ps3_decrypt import is_valid_dkey_file, read_dkey_file
 
 # Canonical destinations inside `<project_root>/tools/`
 SWITCH_KEYS_RELPATH = Path("tools/nscb/ztools/prod.keys")
@@ -222,8 +222,8 @@ def classify_key_or_tsv_file(file_path: Path) -> ClassifiedKeyFile | None:
             label=f"PS Vita License DB ({dest_name})",
         )
 
-    # 5. PlayStation 3 Redump `.dkey` disc keys (16 raw bytes or 32 hex chars)
-    if file_path.suffix.lower() == ".dkey" and is_valid_dkey_file(file_path):
+    # 5. PlayStation 3 Redump `.dkey` / `.key` disc keys (16 raw bytes or 32 hex chars) or `dkeys.txt` index
+    if file_path.suffix.lower() in PS3_DKEY_EXTENSIONS and is_valid_dkey_file(file_path):
         dest_name = file_path.name
         return ClassifiedKeyFile(
             kind=KEY_KIND_PS3_DKEY,
@@ -231,8 +231,95 @@ def classify_key_or_tsv_file(file_path: Path) -> ClassifiedKeyFile | None:
             dest_relpath=PS3_DKEYS_RELDIR / dest_name,
             label=f"PS3 Disc Key ({dest_name})",
         )
+    if name_low == "dkeys.txt" and _looks_like_ps3_dkeys_index(file_path):
+        return ClassifiedKeyFile(
+            kind=KEY_KIND_PS3_DKEY,
+            source_path=file_path,
+            dest_relpath=PS3_DKEYS_RELDIR / "dkeys.txt",
+            label="PS3 Disc Keys Index (dkeys.txt)",
+        )
 
     return None
+
+
+_PS3_DKEY_HEX_LINE_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-fA-F]{32})(?![0-9a-fA-F])")
+
+
+def _looks_like_ps3_dkeys_index(file_path: Path) -> bool:
+    try:
+        raw = file_path.read_bytes()[:65536]
+    except OSError:
+        return False
+    if b"\x00" in raw:
+        return False
+    text = raw.decode("utf-8", errors="ignore")
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if _PS3_DKEY_HEX_LINE_RE.search(s):
+            return True
+    return False
+
+
+def _parse_dkey_bytes(raw: bytes) -> str | None:
+    """Decode raw 16-byte binary or 32-hex-char ASCII PS3 disc key bytes into 32 uppercase hex chars."""
+    if len(raw) == 16:
+        return raw.hex().upper()
+    if len(raw) <= 512:
+        try:
+            text = raw.decode("utf-8", errors="strict").strip()
+        except UnicodeDecodeError:
+            return None
+        compact = re.sub(r"[^0-9a-fA-F]", "", text)
+        if len(compact) == 32 and len(text) <= 64:
+            return compact.upper()
+    return None
+
+
+def _count_dkeys_index_entries(index_path: Path) -> int:
+    if not index_path.is_file():
+        return 0
+    count = 0
+    try:
+        with index_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if s and not s.startswith("#") and _PS3_DKEY_HEX_LINE_RE.search(s):
+                    count += 1
+    except OSError:
+        return 0
+    return count
+
+
+def _merge_ps3_keys_into_index(entries: dict[str, str], index_path: Path) -> int:
+    """Merge `{stem: HEX32}` PS3 keys into `tools/ps3/dkeys/dkeys.txt` atomically. Returns total unique keys."""
+    existing: dict[str, str] = {}
+    if index_path.is_file():
+        try:
+            for line in index_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                m = _PS3_DKEY_HEX_LINE_RE.search(s)
+                if not m:
+                    continue
+                key_hex = m.group(1).upper()
+                label = s[: m.start()].strip(" \t=:|,-") or key_hex
+                existing[label] = key_hex
+        except OSError:
+            pass
+    existing.update(entries)
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = index_path.with_name(f".{index_path.name}.volundr.tmp")
+    body = "".join(f"{name}\t{hex_key}\n" for name, hex_key in sorted(existing.items(), key=lambda kv: kv[0].lower()))
+    try:
+        tmp.write_text(body, encoding="utf-8")
+        os.replace(tmp, index_path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+    return len(existing)
 
 
 def _is_key_only_zip(zip_path: Path) -> bool:
@@ -256,14 +343,29 @@ def _is_key_only_zip(zip_path: Path) -> bool:
     except (OSError, zipfile.BadZipFile):
         return False
 
-    if not file_infos or len(file_infos) > 25:
+    if not file_infos:
         return False
 
-    recognized_names = {"prod.keys", "keys.txt", "boot9.bin", "aes_keys.txt", "seeddb.bin"}
+    recognized_names = {"prod.keys", "keys.txt", "boot9.bin", "aes_keys.txt", "seeddb.bin", "dkeys.txt"}
+    # Bulk Redump PS3 Keys `.zip` packs contain thousands of 16-byte `.key`/`.dkey` files
+    all_ps3_keys = all(
+        PurePosixPath(info.filename).name.lower().endswith((".dkey", ".key", ".txt", ".md", ".url", ".nfo"))
+        and info.file_size <= 512
+        for info in file_infos
+    ) and any(
+        PurePosixPath(info.filename).name.lower().endswith((".dkey", ".key"))
+        for info in file_infos
+    )
+    if all_ps3_keys and len(file_infos) <= 25000:
+        return True
+
+    if len(file_infos) > 25:
+        return False
+
     found_key_like = False
     for info in file_infos:
         leaf = PurePosixPath(info.filename).name.lower()
-        if leaf in recognized_names or leaf.endswith((".tsv", ".dkey")):
+        if leaf in recognized_names or leaf.endswith((".tsv", ".dkey", ".key")):
             found_key_like = True
         elif leaf.endswith((".txt", ".md", ".url", ".nfo")):
             continue  # Readme/notes alongside keys are fine
@@ -371,6 +473,49 @@ def import_key_files(paths: list[Path], project_root: Path) -> KeyImportResult:
                 errors.append((raw_p.name, "File does not exist"))
                 continue
             if p.suffix.lower() == ".zip":
+                # Fast path: bulk Redump PS3 Keys `.zip` (e.g. 4,460 `.key`/`.dkey` files) ->
+                # consolidate directly in memory into `tools/ps3/dkeys/dkeys.txt` in one atomic write!
+                bulk_ps3_keys: dict[str, str] = {}
+                try:
+                    with zipfile.ZipFile(p, "r") as zf:
+                        infos = [
+                            info for info in zf.infolist()
+                            if not info.is_dir()
+                            and not info.filename.startswith("__MACOSX/")
+                            and not is_ignored_metadata_name(PurePosixPath(info.filename).name)
+                        ]
+                        key_infos = [
+                            info for info in infos
+                            if PurePosixPath(info.filename).suffix.lower() in PS3_DKEY_EXTENSIONS
+                            and info.file_size <= 512
+                        ]
+                        if len(key_infos) >= 10:
+                            for info in key_infos:
+                                key_hex = _parse_dkey_bytes(zf.read(info))
+                                if key_hex:
+                                    stem = PurePosixPath(info.filename).stem.strip()
+                                    if stem:
+                                        bulk_ps3_keys[stem] = key_hex
+                except (zipfile.BadZipFile, OSError) as exc:
+                    errors.append((p.name, f"Could not read zip: {exc}"))
+                    continue
+
+                if bulk_ps3_keys:
+                    try:
+                        dkeys_txt = (root / PS3_DKEYS_RELDIR / "dkeys.txt").resolve()
+                        _merge_ps3_keys_into_index(bulk_ps3_keys, dkeys_txt)
+                        imported.append(
+                            ImportedKeyItem(
+                                kind=KEY_KIND_PS3_DKEY,
+                                source_name=p.name,
+                                dest_path=dkeys_txt,
+                                label=f"PS3 Redump Disc Keys ({len(bulk_ps3_keys):,} keys -> dkeys.txt)",
+                            )
+                        )
+                    except OSError as exc:
+                        errors.append((p.name, f"Failed writing PS3 dkeys.txt: {exc}"))
+                    continue
+
                 sub = tmp_root / f"arc_{len(candidates)}"
                 sub.mkdir(parents=True, exist_ok=True)
                 try:
@@ -384,7 +529,7 @@ def import_key_files(paths: list[Path], project_root: Path) -> KeyImportResult:
                         candidates.append((inner, f"{p.name}/{inner.name}"))
                         found_any = True
                 if not found_any:
-                    skipped.append((p.name, "No recognized key or PSV_*.tsv files found inside zip"))
+                    skipped.append((p.name, "No recognized console key, PSV_*.tsv, or PS3 .dkey/.key files found inside zip"))
             else:
                 candidates.append((p, p.name))
 
@@ -393,7 +538,7 @@ def import_key_files(paths: list[Path], project_root: Path) -> KeyImportResult:
             if classified is None:
                 skipped.append((
                     display_name,
-                    "Not a recognized key or PS Vita .tsv file (expected prod.keys, aes_keys.txt, boot9.bin, seeddb.bin, or PSV_*.tsv)",
+                    "Not a recognized key or license file (expected prod.keys, aes_keys.txt, boot9.bin, seeddb.bin, PSV_*.tsv, or PS3 .dkey/.key/dkeys.txt)",
                 ))
                 continue
             try:
@@ -579,17 +724,22 @@ def get_key_slot_statuses(config: PipelineConfig) -> tuple[KeySlotStatus, ...]:
         if ps3_dkeys_dir.is_dir()
         else []
     )
-    ps3_index_exists = (root / "tools" / "ps3" / "dkeys.txt").is_file() or (ps3_dkeys_dir / "dkeys.txt").is_file()
+    ps3_idx_paths = (root / "tools" / "ps3" / "dkeys.txt", ps3_dkeys_dir / "dkeys.txt")
+    ps3_index_count = sum(_count_dkeys_index_entries(p) for p in ps3_idx_paths if p.is_file())
+    ps3_index_exists = any(p.is_file() for p in ps3_idx_paths)
     ps3_key_count = len(ps3_dkey_files)
+    total_ps3_keys = ps3_key_count + ps3_index_count
     if ps3_key_count > 0 or ps3_index_exists:
         ps3_installed = True
         ps3_state = "ready"
-        if ps3_key_count > 0 and ps3_index_exists:
-            ps3_badge = f"Ready ({ps3_key_count} keys + index) ✓"
-            ps3_detail = f"{ps3_key_count} .dkey file(s) + dkeys.txt in tools/ps3/dkeys/"
-        elif ps3_key_count > 0:
-            ps3_badge = f"Ready ({ps3_key_count} {'key' if ps3_key_count == 1 else 'keys'}) ✓"
-            ps3_detail = f"{ps3_key_count} .dkey file(s) installed in tools/ps3/dkeys/"
+        if total_ps3_keys > 0:
+            ps3_badge = f"Ready ({total_ps3_keys:,} {'key' if total_ps3_keys == 1 else 'keys'}) ✓"
+            if ps3_key_count > 0 and ps3_index_count > 0:
+                ps3_detail = f"{ps3_key_count:,} key file(s) + {ps3_index_count:,} keys in dkeys.txt"
+            elif ps3_index_count > 0:
+                ps3_detail = f"{ps3_index_count:,} Redump disc keys in tools/ps3/dkeys/dkeys.txt"
+            else:
+                ps3_detail = f"{ps3_key_count:,} key file(s) installed in tools/ps3/dkeys/"
         else:
             ps3_badge = "Ready (dkeys.txt) ✓"
             ps3_detail = "Consolidated dkeys.txt key index installed"
@@ -597,7 +747,7 @@ def get_key_slot_statuses(config: PipelineConfig) -> tuple[KeySlotStatus, ...]:
         ps3_installed = False
         ps3_state = "optional"
         ps3_badge = "Optional"
-        ps3_detail = "Not imported yet (drop .dkey files alongside ISOs or import here)"
+        ps3_detail = "Not imported yet (drop Redump PS3 Keys .zip, .dkey/.key files, or dkeys.txt)"
 
     return (
         KeySlotStatus(
@@ -647,11 +797,11 @@ def get_key_slot_statuses(config: PipelineConfig) -> tuple[KeySlotStatus, ...]:
         KeySlotStatus(
             slot_id=KEY_KIND_PS3_DKEY,
             console="PlayStation 3",
-            file_hint="*.dkey (Redump disc keys)",
+            file_hint="*.dkey / *.key / Redump Keys .zip",
             installed=ps3_installed,
             detail=ps3_detail,
             benefit="Decrypts encrypted Redump PS3 .iso images into emulator-ready .iso, JB folder, or .chd (decrypted ISOs & JB folders work without keys).",
-            file_filter="PS3 Disc Keys (*.dkey *.zip);;All Files (*)",
+            file_filter="PS3 Disc Keys (*.dkey *.key dkeys.txt *.zip);;All Files (*)",
             state=ps3_state,
             badge_text=ps3_badge,
         ),

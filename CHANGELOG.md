@@ -16,6 +16,9 @@ Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATC
   - Updated `_finalize_sources()` so a multi-family archive whose standalone bonus app routes while its game DLCs are still deferred waiting for a Base game is kept safely in `drop/` with an `action_required` notice instead of being moved to `processed/`.
 - **Windows `MAX_PATH` (>260 Chars) Silently Dropping Long Switch DLC Filenames in `squirrel.exe` (`src/converter.py`, `tests/test_switch_bundler.py`):**
   - Updated `_normalize_switch_input_ext_for_squirrel()` to automatically hardlink (with symlink/copy fallback) Switch inputs whose resolved staging path is ≥ 200 characters into a short flat `_sq/<idx>_<stem>.nsp` path so `squirrel.exe` never silently skips deeply nested DLC/update files that exceed Windows' 260-character `MAX_PATH` limit.
+- **Official Redump PS3 `*.key` & Bulk Keys `.zip` Import (`src/keys_manager.py`, `src/gui/keys_panel.py`, `src/gui/dialogs.py`, `tests/test_keys_manager.py`):**
+  - Updated `classify_key_or_tsv_file()` and `_is_key_only_zip()` to accept `.key` (used by official Redump PS3 key packs), `.dkey`, `dkeys.txt`, and bulk Redump PS3 Keys `.zip` archives (up to 25,000 entries) in both **Tools & Keys** and `drop/`.
+  - Added fast in-memory consolidation of bulk PS3 `.key`/`.dkey` `.zip` packs directly into `tools/ps3/dkeys/dkeys.txt` in a single atomic write, showing total key count in the PS3 readiness badge, and updated Tools & Keys help/error dialogs to list PS3 disc key formats.
 
 ## [1.0.2] - 2026-12-10
 
