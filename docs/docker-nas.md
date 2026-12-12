@@ -598,7 +598,7 @@ On first startup, Völundr automatically creates `/config/config.toml` from `con
 | `/quarantine` | Unidentified or encrypted items needing attention | Recommended |
 | `/staging` | Temporary extraction & compression workspace — mount on a host SSD/NVMe cache so large Switch/PS2/Wii U jobs never write into `docker.img` | **Strongly Recommended** |
 
-> **Docker / Unraid Disk Space Tip (`docker.img`):** Browser ROM uploads in the Web UI stream directly into your mounted `/drop` volume (never `/tmp`). However, if `/staging` is left unmounted, temporary archive extractions and Switch donor merges will write inside the container's writable layer (`docker.img`) until each job finishes. Bind-mounting `/staging` to a host cache/SSD path (for example `/mnt/cache/volundr-staging:/staging` on Unraid) keeps `docker.img` completely untouched and also redirects `TMPDIR` off `docker.img` automatically.
+> **Docker / Unraid Disk Space Tip (`docker.img`):** Browser ROM uploads in the Web UI stream directly into your mounted `/drop` volume (never `/tmp`). If `/staging` is left unmounted, Völundr automatically detects that `/staging` is on the container overlay and redirects `VOLUNDR_STAGING_DIR` and `TMPDIR` to `<host_vol>/.volundr_staging` (checking `/processed` → `/quarantine` → `/library` → `/drop`, intentionally excluding `/config`) so `docker.img` is protected. For optimal Switch merge & extraction speed on Unraid, bind-mounting a fast SSD/NVMe cache path (e.g. `/mnt/cache/volundr-staging:/staging`) is still recommended.
 
 ---
 

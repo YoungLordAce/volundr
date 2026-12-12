@@ -60,6 +60,7 @@ services:
       - /path/to/games/processed:/processed
       # Unidentified or encrypted files needing attention
       - /path/to/games/quarantine:/quarantine
-      # Strongly recommended (especially on Unraid): mount /staging to a host SSD/NVMe cache
-      # so large extractions & Switch merges never temporarily use container space (docker.img)
+      # Recommended (especially on Unraid): mount /staging to a fast host SSD/NVMe cache.
+      # If omitted, Völundr automatically redirects staging & TMPDIR to the first host-mounted
+      # volume (/processed -> /quarantine -> /library -> /drop) so docker.img is never filled.
       # - /path/to/fast-cache/volundr-staging:/staging

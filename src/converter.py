@@ -159,6 +159,7 @@ def _run_streaming_subprocess(
     status_label: str,
     cwd: Path | None = None,
     abort_substrings: tuple[str, ...] = (),
+    tmp_dir: Path | None = None,
 ) -> tuple[str, ...]:
     """Delegate streaming subprocess execution to the unified process runner (`src/runner.py`)."""
     return run_streaming(
@@ -167,6 +168,7 @@ def _run_streaming_subprocess(
         cwd=cwd,
         abort_substrings=abort_substrings,
         error_cls=ConversionError,
+        tmp_dir=tmp_dir,
     )
 
 
@@ -1134,6 +1136,7 @@ def strip_switch_updates_from_donor(
         cmd,
         status_label=f"Squirrel Split Donor ({donor_path.name})",
         cwd=sq_cwd,
+        tmp_dir=job_dir / "_tmp",
     )
 
     produced = sorted(
@@ -1198,11 +1201,13 @@ def _merge_switch_bundle(
     largest_input_bytes = max(input_sizes, default=0)
 
     target_fmt = "xci" if config.conversion.switch_merge_format == "xci" else "cnsp"
+    # Note: omit `-pv false` and `-kp false` — upstream `squirrel.py` defaults both
+    # `metapatch` and `vkeypatch` to `'false'` in `-dmul`, whereas passing `-pv false`
+    # triggers a stray top-level `if args.patchversion: number = int(input)` block
+    # (line 5830) that logs `Exception: invalid literal for int() with base 10: 'false'`.
     cmd = [
         *base_cmd,
         "-b", "65536",
-        "-pv", "false",
-        "-kp", "false",
         "--RSVcap", "268435656",
         "-fat", "exfat",
         "-fx", "files",
@@ -1217,16 +1222,34 @@ def _merge_switch_bundle(
         cmd,
         status_label=f"Squirrel Multi-Merge ({len(all_inputs)} files -> .{config.conversion.switch_merge_format})",
         cwd=sq_cwd,
+        tmp_dir=job_dir / "_tmp",
     )
 
     produced = sorted(
         p for p in out_dir.iterdir()
         if p.is_file() and p.suffix.lower() in (".xci", ".nsp")
     )
-    if not produced:
+    leftover_names = sorted(
+        p.name for p in out_dir.iterdir()
+        if p not in produced
+    )
+    squirrel_exception_lines = [
+        line for line in output_lines
+        if "Exception:" in line or "Traceback (most recent call last):" in line
+    ]
+    if squirrel_exception_lines:
+        for p in produced:
+            p.unlink(missing_ok=True)
+        leftover_note = f" (leftover in out_dir: {', '.join(leftover_names[:8])})" if leftover_names else ""
         raise ConversionError(
-            "`squirrel` exited 0, but produced no `.xci`/`.nsp` in output folder:\n  "
-            + _format_squirrel_tail(output_lines)
+            f"`squirrel` (-t {target_fmt}) logged an internal exception and may have produced an incomplete "
+            f"container{leftover_note}:\n  " + _format_squirrel_tail(output_lines)
+        )
+    if not produced:
+        leftover_note = f" (leftover entries: {', '.join(leftover_names[:8])})" if leftover_names else ""
+        raise ConversionError(
+            f"`squirrel` (-t {target_fmt}) exited 0, but produced no `.xci`/`.nsp` in output folder"
+            f"{leftover_note}:\n  " + _format_squirrel_tail(output_lines)
         )
 
     total_output_bytes = 0
@@ -1280,6 +1303,7 @@ def _decompress_switch_package(
         cmd,
         status_label=f"Decompressing Switch package: {input_path.name}",
         cwd=sq_cwd,
+        tmp_dir=job_dir / "_tmp",
     )
 
     produced = sorted(

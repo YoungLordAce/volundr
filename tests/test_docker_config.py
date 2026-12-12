@@ -280,13 +280,17 @@ class SwitchUnknownOutputHealingTests(unittest.TestCase):
             job_dir.mkdir()
 
             seen_mlist: list[str] = []
+            seen_cmds: list[list[str]] = []
+            seen_tmp_dirs: list[Path | None] = []
 
-            def _fake_run(cmd, status_label="", cwd=None, abort_substrings=()):
+            def _fake_run(cmd, status_label="", cwd=None, abort_substrings=(), tmp_dir=None):
+                seen_cmds.append(list(cmd))
+                seen_tmp_dirs.append(tmp_dir)
                 tfile_idx = cmd.index("-tfile") + 1
                 seen_mlist.extend(Path(cmd[tfile_idx]).read_text(encoding="utf-8").splitlines())
                 out_dir = Path(cmd[cmd.index("-o") + 1])
                 (out_dir / "UNKNOWN.xci").write_bytes(b"\x00" * 63488)  # 62 KiB empty stub
-                return ("Calculating final content:", "Exception: simulated failure", "Filename: UNKNOWN.xci")
+                return ("Calculating final content:", "Filename: UNKNOWN.xci")
 
             with mock.patch("src.converter._run_streaming_subprocess", side_effect=_fake_run):
                 with self.assertRaises(ConversionError) as ctx:
@@ -295,10 +299,82 @@ class SwitchUnknownOutputHealingTests(unittest.TestCase):
             # Verify uppercase `.NSP` was normalized to lowercase `.nsp` in mlist.txt
             self.assertEqual(len(seen_mlist), 2)
             self.assertTrue(all(line.endswith(".nsp") for line in seen_mlist), seen_mlist)
+            # Verify `-pv` and `-kp` are omitted (avoids upstream squirrel.py:5830 `int('false')` bug)
+            self.assertNotIn("-pv", seen_cmds[0])
+            self.assertNotIn("-kp", seen_cmds[0])
+            self.assertEqual(seen_tmp_dirs[0], job_dir / "_tmp")
             # Verify corrupt 62 KiB stub was deleted and squirrel's output was surfaced
             self.assertFalse((job_dir / "_switch_merged" / "UNKNOWN.xci").exists())
             self.assertIn("refusing to route corrupt stub", str(ctx.exception))
-            self.assertIn("Exception: simulated failure", str(ctx.exception))
+            self.assertIn("Filename: UNKNOWN.xci", str(ctx.exception))
+
+    def test_merge_rejects_squirrel_exception_and_reports_target_fmt_and_leftovers(self) -> None:
+        from dataclasses import replace
+        from src.config_loader import load_config
+        from src.converter import ConversionError, _merge_switch_bundle
+        from src.models import DetectionMethod, IdentificationResult
+
+        cfg = load_config(PROJECT_ROOT / "config.example.toml")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_sq = root / "squirrel"
+            fake_keys = root / "keys.txt"
+            fake_sq.write_bytes(b"stub")
+            fake_keys.write_text("header_key = " + "0" * 64 + "\n", encoding="utf-8")
+            cfg = replace(
+                cfg,
+                binaries=replace(cfg.binaries, squirrel=fake_sq, squirrel_keys=fake_keys),
+                conversion=replace(cfg.conversion, switch_merge_format="nsp"),
+            )
+
+            base_in = root / "Game [010066101A55A000][v0].nsp"
+            upd_in = root / "Game [010066101A55A800][v589824].nsp"
+            base_in.write_bytes(b"A" * (1024 * 1024))
+            upd_in.write_bytes(b"B" * (256 * 1024))
+            item = IdentificationResult(
+                system_id="switch",
+                method=DetectionMethod.BINARY_MAGIC,
+                confidence="high",
+                reason="test",
+                primary_file=base_in,
+                companion_files=(upd_in,),
+                is_multifile_switch=True,
+            )
+
+            # Case 1: squirrel logs `Exception:` even after writing a full-size partial .nsp
+            job_dir1 = root / "job1"
+            job_dir1.mkdir()
+
+            def _fake_exc_with_partial(cmd, status_label="", cwd=None, abort_substrings=(), tmp_dir=None):
+                out_dir = Path(cmd[cmd.index("-o") + 1])
+                (out_dir / "Game [010066101A55A000] [v589824] [rr].nsp").write_bytes(b"X" * (2 * 1024 * 1024))
+                (out_dir / "abcd.cnmt.xml").write_text("<ContentMeta/>", encoding="utf-8")
+                return ("* Appending: abcd.cnmt.xml", "Exception: invalid literal for int() with base 10: 'false'")
+
+            with mock.patch("src.converter._run_streaming_subprocess", side_effect=_fake_exc_with_partial):
+                with self.assertRaises(ConversionError) as ctx1:
+                    _merge_switch_bundle(item, job_dir1, cfg)
+
+            self.assertFalse((job_dir1 / "_switch_merged" / "Game [010066101A55A000] [v589824] [rr].nsp").exists())
+            self.assertIn("-t cnsp", str(ctx1.exception))
+            self.assertIn("abcd.cnmt.xml", str(ctx1.exception))
+            self.assertIn("invalid literal for int()", str(ctx1.exception))
+
+            # Case 2: squirrel exits 0 with no .nsp produced, only leftover .cnmt.xml files
+            job_dir2 = root / "job2"
+            job_dir2.mkdir()
+
+            def _fake_empty_leftovers(cmd, status_label="", cwd=None, abort_substrings=(), tmp_dir=None):
+                out_dir = Path(cmd[cmd.index("-o") + 1])
+                (out_dir / "ef01.cnmt.xml").write_text("<ContentMeta/>", encoding="utf-8")
+                return ("* Appending: ef01.cnmt.xml",)
+
+            with mock.patch("src.converter._run_streaming_subprocess", side_effect=_fake_empty_leftovers):
+                with self.assertRaises(ConversionError) as ctx2:
+                    _merge_switch_bundle(item, job_dir2, cfg)
+
+            self.assertIn("-t cnsp", str(ctx2.exception))
+            self.assertIn("ef01.cnmt.xml", str(ctx2.exception))
 
     def test_decompress_rejects_truncated_output(self) -> None:
         from dataclasses import replace
@@ -319,7 +395,7 @@ class SwitchUnknownOutputHealingTests(unittest.TestCase):
             job_dir = root / "job"
             job_dir.mkdir()
 
-            def _fake_run(cmd, status_label="", cwd=None, abort_substrings=()):
+            def _fake_run(cmd, status_label="", cwd=None, abort_substrings=(), tmp_dir=None):
                 out_dir = Path(cmd[cmd.index("-o") + 1])
                 (out_dir / "Game.nsp").write_bytes(b"\x00" * 4096)  # truncated 4 KiB
                 return ("Exception: bad ncz header",)
@@ -331,6 +407,91 @@ class SwitchUnknownOutputHealingTests(unittest.TestCase):
             self.assertFalse((job_dir / "_switch_decomp" / "Game.nsp").exists())
             self.assertIn("truncated output", str(ctx.exception))
             self.assertIn("bad ncz header", str(ctx.exception))
+
+
+class DockerStagingLeakPreventionTests(unittest.TestCase):
+    def test_purge_stale_staging_preserves_tmp_and_dotnet_bundle(self) -> None:
+        from dataclasses import replace
+        from src.watcher import purge_stale_staging
+
+        cfg = load_config(PROJECT_ROOT / "config.example.toml")
+        with tempfile.TemporaryDirectory() as tmp:
+            staging = Path(tmp) / "staging"
+            staging.mkdir()
+            (staging / ".gitkeep").write_text("", encoding="utf-8")
+            stale_job = staging / "job_old_crash"
+            stale_job.mkdir()
+            (stale_job / "temp.bin").write_bytes(b"123")
+
+            tmp_dir = staging / ".tmp"
+            dotnet_dir = tmp_dir / "dotnet_bundle"
+            dotnet_dir.mkdir(parents=True)
+            dotnet_marker = dotnet_dir / "extracted.dll"
+            dotnet_marker.write_bytes(b"dll")
+            stale_mei = tmp_dir / "_MEI12345"
+            stale_mei.mkdir()
+            (stale_mei / "lib.so").write_bytes(b"so")
+            stale_file = tmp_dir / "orphan.tmp"
+            stale_file.write_bytes(b"tmp")
+
+            cfg = replace(cfg, paths=replace(cfg.paths, staging_dir=staging))
+            removed = purge_stale_staging(cfg)
+
+            self.assertEqual(removed, 3)  # stale_job + _MEI12345 + orphan.tmp
+            self.assertFalse(stale_job.exists())
+            self.assertFalse(stale_mei.exists())
+            self.assertFalse(stale_file.exists())
+            self.assertTrue(tmp_dir.is_dir(), "`.tmp` must be preserved so TMPDIR never falls back to /tmp")
+            self.assertTrue(dotnet_dir.is_dir(), "`.tmp/dotnet_bundle` must be preserved across startup sweeps")
+            self.assertTrue(dotnet_marker.is_file())
+            self.assertTrue((staging / ".gitkeep").is_file())
+
+    def test_watcher_ignores_volundr_staging_fallback_dir(self) -> None:
+        from src.constants import is_ignored_metadata_name
+        from src.watcher import _collect_candidates_in_dir
+
+        self.assertTrue(is_ignored_metadata_name(".volundr_staging"))
+        with tempfile.TemporaryDirectory() as tmp:
+            drop = Path(tmp) / "drop"
+            drop.mkdir()
+            fallback = drop / ".volundr_staging"
+            (fallback / ".tmp").mkdir(parents=True)
+            (fallback / "job_123" / "big.nsp").parent.mkdir(parents=True)
+            (fallback / "job_123" / "big.nsp").write_bytes(b"NSP")
+            real_rom = drop / "Game.gba"
+            real_rom.write_bytes(b"GBA")
+
+            candidates: list[Path] = []
+            seen: set[Path] = set()
+            _collect_candidates_in_dir(drop, candidates, seen)
+            self.assertEqual([c.name for c in candidates], ["Game.gba"])
+
+    def test_run_streaming_sets_tmp_dir_env_and_creates_dir(self) -> None:
+        import sys
+        from src.runner import run_streaming
+
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_tmp = Path(tmp) / "nested" / "_tmp"
+            self.assertFalse(custom_tmp.exists())
+            output_lines = run_streaming(
+                [sys.executable, "-c", "import os; print(os.environ['TMPDIR']); print(os.environ['TEMP']); print(os.environ['TMP'])"],
+                status_label="test tmp_dir",
+                tmp_dir=custom_tmp,
+            )
+            self.assertTrue(custom_tmp.is_dir())
+            expected = str(custom_tmp.resolve())
+            self.assertEqual(list(output_lines), [expected, expected, expected])
+
+    def test_entrypoint_script_has_lf_endings_and_staging_fallback(self) -> None:
+        ep = PROJECT_ROOT / "docker" / "entrypoint.sh"
+        raw = ep.read_bytes()
+        self.assertNotIn(b"\r", raw, "docker/entrypoint.sh must use LF-only line endings")
+        text = raw.decode("utf-8")
+        self.assertIn("for cand in /processed /quarantine /library /drop; do", text)
+        self.assertIn("VOLUNDR_STAGING_DIR", text)
+        self.assertIn("DOTNET_BUNDLE_EXTRACT_BASE_DIR", text)
+        self.assertIn("/config/tools/ps3/dkeys", text)
+        self.assertIn("custom-forge", text)
 
 
 

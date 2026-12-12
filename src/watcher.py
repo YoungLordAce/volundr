@@ -487,6 +487,20 @@ def purge_stale_staging(config: PipelineConfig) -> int:
     for child in staging.iterdir():
         if child.name == ".gitkeep":
             continue
+        if child.name == ".tmp":
+            # Preserve `.tmp/` itself so container `TMPDIR=/staging/.tmp` stays valid;
+            # sweep stale entries inside `.tmp/` (except `dotnet_bundle`) instead.
+            if child.is_dir():
+                for tmp_child in child.iterdir():
+                    if tmp_child.name == "dotnet_bundle":
+                        continue
+                    if tmp_child.is_dir():
+                        shutil.rmtree(tmp_child, ignore_errors=True)
+                        removed += 1
+                    elif tmp_child.is_file():
+                        tmp_child.unlink(missing_ok=True)
+                        removed += 1
+            continue
         if child.name.startswith(".lock_"):
             if child.name.removeprefix(".lock_") in active_job_names:
                 continue
