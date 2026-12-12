@@ -3,7 +3,7 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
-## [Unreleased]
+## [1.1.0] - 2026-12-12
 
 ### Added
 - **Older Switch Update Downgrade Prompt & 2-Step Strip/Re-Merge (`src/models.py`, `src/converter.py`, `src/router.py`, `src/watcher.py`, `src/gui/dialogs.py`, `src/gui/app.py`, `src/web/`):**
