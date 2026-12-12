@@ -303,8 +303,7 @@ def main() -> int:
             "key_area_key_ocean_source": "55" * 16,
             "key_area_key_system_source": "66" * 16,
             "titlekek_source": "77" * 16,
-            "master_key_00": "88" * 16,
-            "master_key_11": "99" * 16,
+            **{f"master_key_{i:02x}": f"{(0x80 + i):02x}" * 16 for i in range(0x14)},
         }
         dummy_prod_keys = Path("/config/tools/nscb/ztools/prod.keys")
         dummy_prod_keys.parent.mkdir(parents=True, exist_ok=True)
