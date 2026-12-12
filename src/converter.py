@@ -159,6 +159,7 @@ def _run_streaming_subprocess(
     status_label: str,
     cwd: Path | None = None,
     abort_substrings: tuple[str, ...] = (),
+    tmp_dir: Path | None = None,
 ) -> tuple[str, ...]:
     """Delegate streaming subprocess execution to the unified process runner (`src/runner.py`)."""
     return run_streaming(
@@ -167,6 +168,7 @@ def _run_streaming_subprocess(
         cwd=cwd,
         abort_substrings=abort_substrings,
         error_cls=ConversionError,
+        tmp_dir=tmp_dir,
     )
 
 
@@ -1035,20 +1037,37 @@ def _heal_unknown_switch_output(
         return produced_path
 
 
-def _normalize_switch_input_ext_for_squirrel(src_path: Path, link_dir: Path) -> Path:
+def _normalize_switch_input_ext_for_squirrel(
+    src_path: Path,
+    link_dir: Path,
+    *,
+    index: int = 0,
+) -> Path:
     """
-    NSC_Builder's `squirrel.py` uses case-sensitive `.endswith('.nsp')` / `.endswith('.xci')`
-    checks and silently skips uppercase `.NSP`/`.XCI`/`.NSZ`/`.XCZ` inputs! When an input
-    has an uppercase Switch extension, expose a lowercase link inside `link_dir` without
-    modifying the user's original file.
+    Ensure `src_path` has a lowercase Switch extension AND a Windows-safe path length
+    (`< 200` chars) for NSC_Builder `squirrel.exe`:
+      1. `squirrel.py` uses case-sensitive `.endswith('.nsp')` checks and silently skips uppercase `.NSP`/`.XCI`.
+      2. `squirrel.exe` (Python 3.7 PyInstaller) lacks a long-path manifest and silently drops inputs
+         whose staging path exceeds Windows `MAX_PATH` (260 chars).
+
+    Uses an instant zero-copy `os.link()` hardlink in `link_dir` (falling back to symlink/copy).
     """
     ext = src_path.suffix
     low_ext = ext.lower()
-    if ext == low_ext or low_ext not in (".nsp", ".xci", ".nsz", ".xcz"):
+    if low_ext not in (".nsp", ".xci", ".nsz", ".xcz"):
+        return src_path
+
+    resolved_str = str(src_path.resolve())
+    needs_shorten = len(resolved_str) >= 200
+    if ext == low_ext and not needs_shorten:
         return src_path
 
     link_dir.mkdir(parents=True, exist_ok=True)
-    target = link_dir / f"{src_path.stem}{low_ext}"
+    if needs_shorten:
+        short_stem = src_path.stem[:32].rstrip(" .") or "pkg"
+        target = link_dir / f"{index:02d}_{short_stem}{low_ext}"
+    else:
+        target = link_dir / f"{src_path.stem}{low_ext}"
     if target.exists() or target.is_symlink():
         return target
     try:
@@ -1070,6 +1089,87 @@ def _format_squirrel_tail(output_lines: tuple[str, ...]) -> str:
     return "\n  ".join(output_lines[-20:])
 
 
+def strip_switch_updates_from_donor(
+    donor_path: Path,
+    job_dir: Path,
+    config: PipelineConfig,
+) -> list[Path]:
+    """
+    Split a merged Switch NAS donor (`.xci`/`.nsp`) via `squirrel -dspl` and discard any
+    `SwitchContentRole.UPDATE` packages while preserving the Base game (`1G`) and all DLCs (`*D`).
+
+    Used when a user explicitly confirms downgrading an existing Switch game to an older Update:
+    without stripping the higher update first, `squirrel -dmul` would retain the newer update.
+    """
+    from src.switch_bundler import (
+        SwitchContentRole,
+        classify_switch_title_id,
+        extract_switch_title_ids_from_file,
+    )
+
+    base_cmd, sq_cwd = _resolve_squirrel_invocation(config)
+    sq_name = Path(base_cmd[-1]).stem.lower()
+    if sq_name == "nsz":
+        raise MissingToolError(
+            "Downgrading a merged Switch ROM requires NSC_Builder (`squirrel`), not standalone `nsz`."
+        )
+    ensure_squirrel_keys_txt(config)
+
+    norm_dir = job_dir / "_switch_split_in"
+    norm_donor = _normalize_switch_input_ext_for_squirrel(donor_path, norm_dir)
+    split_out = job_dir / "_switch_split_out"
+    split_out.mkdir(parents=True, exist_ok=True)
+    splist_file = job_dir / "splist.txt"
+    splist_file.write_text(f"{norm_donor.resolve()}\n", encoding="utf-8")
+
+    cmd = [
+        *base_cmd,
+        "-b", "65536",
+        "-o", str(split_out.resolve()),
+        "-fat", "exfat",
+        "-fx", "files",
+        "-t", "nsp",
+        "-dspl", str(norm_donor.resolve()),
+        "-tfile", str(splist_file.resolve()),
+    ]
+    output_lines = _run_streaming_subprocess(
+        cmd,
+        status_label=f"Squirrel Split Donor ({donor_path.name})",
+        cwd=sq_cwd,
+        tmp_dir=job_dir / "_tmp",
+    )
+
+    produced = sorted(
+        p for p in split_out.rglob("*")
+        if p.is_file() and p.suffix.lower() in (".nsp", ".xci")
+    )
+    if not produced:
+        raise ConversionError(
+            f"`squirrel -dspl` exited 0, but produced no split `.nsp`/`.xci` files from `{donor_path.name}`:\n  "
+            + _format_squirrel_tail(output_lines)
+        )
+
+    sw_keys = config.binaries.squirrel_keys
+    kept_base_and_dlc: list[Path] = []
+    has_base = False
+    for part in produced:
+        _verify_nonzero_output(part, "squirrel")
+        tids = extract_switch_title_ids_from_file(part, keys_path=sw_keys)
+        roles = {classify_switch_title_id(t)[1] for t in tids}
+        if roles == {SwitchContentRole.UPDATE}:
+            continue
+        if SwitchContentRole.BASE in roles or not roles:
+            has_base = True
+        kept_base_and_dlc.append(part)
+
+    if not kept_base_and_dlc or not has_base:
+        raise ConversionError(
+            f"Stripping existing update from `{donor_path.name}` did not yield a Base game package — "
+            "aborting downgrade to keep your existing library file intact."
+        )
+    return kept_base_and_dlc
+
+
 def _merge_switch_bundle(
     item: IdentificationResult,
     job_dir: Path,
@@ -1085,10 +1185,13 @@ def _merge_switch_bundle(
 
     out_dir = job_dir / "_switch_merged"
     out_dir.mkdir(parents=True, exist_ok=True)
-    norm_dir = job_dir / "_switch_inputs"
+    norm_dir = job_dir / "_sq"
     mlist_file = job_dir / "mlist.txt"
     raw_inputs = [item.primary_file, *item.companion_files]
-    all_inputs = [_normalize_switch_input_ext_for_squirrel(p, norm_dir) for p in raw_inputs]
+    all_inputs = [
+        _normalize_switch_input_ext_for_squirrel(p, norm_dir, index=idx)
+        for idx, p in enumerate(raw_inputs)
+    ]
     mlist_file.write_text(
         "\n".join(str(p.resolve()) for p in all_inputs) + "\n",
         encoding="utf-8",
@@ -1098,11 +1201,13 @@ def _merge_switch_bundle(
     largest_input_bytes = max(input_sizes, default=0)
 
     target_fmt = "xci" if config.conversion.switch_merge_format == "xci" else "cnsp"
+    # Note: omit `-pv false` and `-kp false` — upstream `squirrel.py` defaults both
+    # `metapatch` and `vkeypatch` to `'false'` in `-dmul`, whereas passing `-pv false`
+    # triggers a stray top-level `if args.patchversion: number = int(input)` block
+    # (line 5830) that logs `Exception: invalid literal for int() with base 10: 'false'`.
     cmd = [
         *base_cmd,
         "-b", "65536",
-        "-pv", "false",
-        "-kp", "false",
         "--RSVcap", "268435656",
         "-fat", "exfat",
         "-fx", "files",
@@ -1117,16 +1222,34 @@ def _merge_switch_bundle(
         cmd,
         status_label=f"Squirrel Multi-Merge ({len(all_inputs)} files -> .{config.conversion.switch_merge_format})",
         cwd=sq_cwd,
+        tmp_dir=job_dir / "_tmp",
     )
 
     produced = sorted(
         p for p in out_dir.iterdir()
         if p.is_file() and p.suffix.lower() in (".xci", ".nsp")
     )
-    if not produced:
+    leftover_names = sorted(
+        p.name for p in out_dir.iterdir()
+        if p not in produced
+    )
+    squirrel_exception_lines = [
+        line for line in output_lines
+        if "Exception:" in line or "Traceback (most recent call last):" in line
+    ]
+    if squirrel_exception_lines:
+        for p in produced:
+            p.unlink(missing_ok=True)
+        leftover_note = f" (leftover in out_dir: {', '.join(leftover_names[:8])})" if leftover_names else ""
         raise ConversionError(
-            "`squirrel` exited 0, but produced no `.xci`/`.nsp` in output folder:\n  "
-            + _format_squirrel_tail(output_lines)
+            f"`squirrel` (-t {target_fmt}) logged an internal exception and may have produced an incomplete "
+            f"container{leftover_note}:\n  " + _format_squirrel_tail(output_lines)
+        )
+    if not produced:
+        leftover_note = f" (leftover entries: {', '.join(leftover_names[:8])})" if leftover_names else ""
+        raise ConversionError(
+            f"`squirrel` (-t {target_fmt}) exited 0, but produced no `.xci`/`.nsp` in output folder"
+            f"{leftover_note}:\n  " + _format_squirrel_tail(output_lines)
         )
 
     total_output_bytes = 0
@@ -1180,6 +1303,7 @@ def _decompress_switch_package(
         cmd,
         status_label=f"Decompressing Switch package: {input_path.name}",
         cwd=sq_cwd,
+        tmp_dir=job_dir / "_tmp",
     )
 
     produced = sorted(

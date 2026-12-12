@@ -63,7 +63,7 @@ docker logs -f volundr
 | `/library` | Destination ROM library (`psx/`, `switch/`, `gc/`, `3ds/`, etc.) |
 | `/processed` | Originals moved here after verified arrival (`post_process_action = "move"`) |
 | `/quarantine` | Unidentified or encrypted items needing attention |
-| `/staging` | *(Optional)* Temporary extraction & compression workspace (great on SSD/NVMe cache) |
+| `/staging` | *(Optional, recommended on SSD/NVMe)* Temporary extraction & compression workspace. If left unmounted, Völundr automatically redirects staging & `TMPDIR` to a host-mounted volume (`.volundr_staging`) so `docker.img` is never filled. |
 
 ---
 

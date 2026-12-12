@@ -11,6 +11,7 @@ in `squirrel`, missing shared libs in `dolphin-tool`, etc.) fail CI loudly.
 
 from __future__ import annotations
 
+from dataclasses import replace
 import os
 from pathlib import Path
 import shutil
@@ -44,8 +45,22 @@ def _run(cmd: list[str], *, cwd: Path | None = None, check: bool = True) -> subp
     return proc
 
 
-def _build_synthetic_switch_nsp(nsp_path: Path, keys_map: dict[str, str], title_id_hex: str) -> None:
-    """Create a minimal AES-XTS-encrypted Switch `.nsp` with `Content.META` + `Content.PROGRAM`."""
+def _build_synthetic_switch_nsp(
+    nsp_path: Path,
+    keys_map: dict[str, str],
+    title_id_hex: str,
+    *,
+    is_patch: bool = False,
+    base_title_id_hex: str | None = None,
+    version: int = 0,
+    master_key_rev: int = 0,
+    with_titlerights: bool = False,
+) -> None:
+    """
+    Create a minimal AES-XTS-encrypted Switch `.nsp` (`Application` or `Patch`) with
+    `Content.META` + `Content.CONTROL` + `Content.PROGRAM`, optionally using titlekey
+    rights encryption (`.tik` + `.cert` + `rightsId`) and high `master_key_rev` (e.g. `0x12`).
+    """
     from Crypto.Cipher import AES
 
     def _pfs0(entries: list[tuple[str, bytes]]) -> bytes:
@@ -93,17 +108,24 @@ def _build_synthetic_switch_nsp(nsp_path: Path, keys_map: dict[str, str], title_
         src_kek = AES.new(kek, AES.MODE_ECB).decrypt(src)
         return AES.new(src_kek, AES.MODE_ECB).decrypt(key_seed)
 
+    mk_idx = max(0, master_key_rev - 1) if master_key_rev >= 2 else 0
+    master_key = bytes.fromhex(keys_map[f"master_key_{mk_idx:02x}"])
     header_key = bytes.fromhex(keys_map["header_key"])
     kak_app = _derive_kek(
         bytes.fromhex(keys_map["key_area_key_application_source"]),
-        bytes.fromhex(keys_map["master_key_00"]),
+        master_key,
         bytes.fromhex(keys_map["aes_kek_generation_source"]),
         bytes.fromhex(keys_map["aes_key_generation_source"]),
     )
+    plain_titlekey = bytes.fromhex("A5" * 16)
     enc_keyblock = AES.new(kak_app, AES.MODE_ECB).encrypt(bytes(range(64)))
-    tid_le = bytes.fromhex(title_id_hex)[::-1]
+    tid_be = bytes.fromhex(title_id_hex)
+    tid_le = tid_be[::-1]
+    rights_id = (tid_be + b"\x00" * 7 + bytes([master_key_rev])) if with_titlerights else (b"\x00" * 16)
+    crypto_type = 2 if master_key_rev >= 2 else master_key_rev
+    crypto_type2 = master_key_rev if master_key_rev >= 3 else 0
 
-    def _make_nca(content_type: int, sec0_payload: bytes, fs_type: int = 0) -> bytes:
+    def _make_nca(content_type: int, sec0_payload: bytes, fs_type: int = 0, *, use_rights: bool = False) -> bytes:
         aligned_len = ((len(sec0_payload) + 0x1FF) // 0x200) * 0x200
         padded_payload = sec0_payload + b"\x00" * (aligned_len - len(sec0_payload))
         total_size = 0xC00 + len(padded_payload)
@@ -111,11 +133,13 @@ def _build_synthetic_switch_nsp(nsp_path: Path, keys_map: dict[str, str], title_
         hdr[0x200:0x204] = b"NCA3"
         hdr[0x204] = 0
         hdr[0x205] = content_type
-        hdr[0x206] = 0
+        hdr[0x206] = crypto_type
         hdr[0x207] = 0
         hdr[0x208:0x210] = struct.pack("<Q", total_size)
         hdr[0x210:0x218] = tid_le
-        hdr[0x220] = 0
+        hdr[0x220] = crypto_type2
+        if use_rights:
+            hdr[0x230:0x240] = rights_id
         hdr[0x240:0x248] = struct.pack("<II", 0xC00 // 0x200, total_size // 0x200)
         hdr[0x300:0x340] = enc_keyblock
         if fs_type:
@@ -125,19 +149,29 @@ def _build_synthetic_switch_nsp(nsp_path: Path, keys_map: dict[str, str], title_
             hdr[0x448:0x450] = struct.pack("<Q", len(sec0_payload))
         return _xts_encrypt(header_key, bytes(hdr)) + padded_payload
 
-    prog_nca_id = bytes.fromhex("11" * 16)
-    prog_nca_bytes = _make_nca(content_type=0, sec0_payload=b"VOLUNDR_DOCKER_SWITCH_DATA" * 4000, fs_type=0)
+    seed_byte = "44" if is_patch else "11"
+    ctrl_byte = "66" if is_patch else "33"
+    meta_byte = "55" if is_patch else "22"
+    prog_nca_id = bytes.fromhex(seed_byte * 16)
+    prog_nca_bytes = _make_nca(
+        content_type=0,
+        sec0_payload=(b"VOLUNDR_PATCH_DATA_" if is_patch else b"VOLUNDR_DOCKER_SWITCH_DATA") * 4000,
+        fs_type=0,
+        use_rights=with_titlerights,
+    )
 
-    ctrl_nca_id = bytes.fromhex("33" * 16)
-    ctrl_nca_bytes = _make_nca(content_type=2, sec0_payload=b"\x00" * 0x1000, fs_type=0)
+    ctrl_nca_id = bytes.fromhex(ctrl_byte * 16)
+    ctrl_nca_bytes = _make_nca(content_type=2, sec0_payload=b"\x00" * 0x1000, fs_type=0, use_rights=with_titlerights)
 
     cnmt = bytearray(0x30 + 2 * 0x38)
     cnmt[0x00:0x08] = tid_le
-    cnmt[0x08:0x0C] = struct.pack("<I", 0)
-    cnmt[0x0C] = 0x80
+    cnmt[0x08:0x0C] = struct.pack("<I", version)
+    cnmt[0x0C] = 0x81 if is_patch else 0x80
     cnmt[0x0E:0x10] = struct.pack("<H", 0x10)
     cnmt[0x10:0x12] = struct.pack("<H", 2)
     cnmt[0x12:0x14] = struct.pack("<H", 0)
+    if is_patch and base_title_id_hex:
+        cnmt[0x20:0x28] = bytes.fromhex(base_title_id_hex)[::-1]
     cnmt[0x30 + 0x20 : 0x30 + 0x30] = prog_nca_id
     cnmt[0x30 + 0x30 : 0x30 + 0x36] = len(prog_nca_bytes).to_bytes(6, "little")
     cnmt[0x30 + 0x36] = 1
@@ -145,16 +179,29 @@ def _build_synthetic_switch_nsp(nsp_path: Path, keys_map: dict[str, str], title_
     cnmt[0x68 + 0x30 : 0x68 + 0x36] = len(ctrl_nca_bytes).to_bytes(6, "little")
     cnmt[0x68 + 0x36] = 3
 
-    cnmt_pfs0 = _pfs0([(f"Application_{title_id_hex.lower()}.cnmt", bytes(cnmt))])
-    meta_nca_bytes = _make_nca(content_type=1, sec0_payload=cnmt_pfs0, fs_type=2)
+    cnmt_prefix = "Patch" if is_patch else "Application"
+    cnmt_pfs0 = _pfs0([(f"{cnmt_prefix}_{title_id_hex.lower()}.cnmt", bytes(cnmt))])
+    meta_nca_bytes = _make_nca(content_type=1, sec0_payload=cnmt_pfs0, fs_type=2, use_rights=False)
 
-    nsp_path.write_bytes(
-        _pfs0([
-            (("22" * 16) + ".cnmt.nca", meta_nca_bytes),
-            (ctrl_nca_id.hex() + ".nca", ctrl_nca_bytes),
-            (prog_nca_id.hex() + ".nca", prog_nca_bytes),
-        ])
-    )
+    entries: list[tuple[str, bytes]] = [
+        ((meta_byte * 16) + ".cnmt.nca", meta_nca_bytes),
+        (ctrl_nca_id.hex() + ".nca", ctrl_nca_bytes),
+        (prog_nca_id.hex() + ".nca", prog_nca_bytes),
+    ]
+    if with_titlerights:
+        titlekek = AES.new(master_key, AES.MODE_ECB).decrypt(bytes.fromhex(keys_map["titlekek_source"]))
+        enc_titlekey = AES.new(titlekek, AES.MODE_ECB).encrypt(plain_titlekey)
+        tik = bytearray(0x2C0)
+        struct.pack_into("<I", tik, 0x00, 0x00010004)
+        tik[0x180:0x190] = enc_titlekey
+        tik[0x280] = 0x02
+        tik[0x281] = 0x00
+        tik[0x285] = master_key_rev
+        tik[0x2A0:0x2B0] = rights_id
+        entries.append((f"{rights_id.hex()}.tik", bytes(tik)))
+        entries.append((f"{rights_id.hex()}.cert", b"\x00" * 0x700))
+
+    nsp_path.write_bytes(_pfs0(entries))
 
 
 def main() -> int:
@@ -246,8 +293,8 @@ def main() -> int:
         assert out_rvz.read_bytes()[:4] == b"RVZ\x01", f"Invalid RVZ magic: {out_rvz.read_bytes()[:8]!r}"
         print(f"[OK] 4/10 dolphin-tool (GC ISO -> RVZ zstd-5: {out_rvz.stat().st_size:,} bytes)")
 
-        # 5. squirrel: full Völundr `_merge_switch_bundle()` pipeline with uppercase `.NSP`
-        #    and synthetic AES-XTS encrypted Switch NSP (verifies IntEnum Content.META fix!)
+        # 5. squirrel: full Völundr `_merge_switch_bundle()` pipeline in BOTH `xci` and `nsp` (`-t cnsp`)
+        #    modes with uppercase `.NSP` Base + FW 19.0 (`masterKeyRev=0x12`) titlekey-encrypted Update!
         keys_map = {
             "header_key": "00" * 16 + "11" * 16,
             "aes_kek_generation_source": "22" * 16,
@@ -256,7 +303,7 @@ def main() -> int:
             "key_area_key_ocean_source": "55" * 16,
             "key_area_key_system_source": "66" * 16,
             "titlekek_source": "77" * 16,
-            "master_key_00": "88" * 16,
+            **{f"master_key_{i:02x}": f"{(0x80 + i):02x}" * 16 for i in range(0x14)},
         }
         dummy_prod_keys = Path("/config/tools/nscb/ztools/prod.keys")
         dummy_prod_keys.parent.mkdir(parents=True, exist_ok=True)
@@ -266,9 +313,21 @@ def main() -> int:
             synced = ensure_squirrel_keys_txt(cfg_with_keys)
             assert synced.is_file(), synced
             test_tid = "0100000000010000"
+            upd_tid = "0100000000010800"
             # Deliberately use uppercase `.NSP` to also verify case-normalization guard!
             nsp_path = work / f"BayonettaSmoke [{test_tid}][v0].NSP"
+            upd_path = work / f"BayonettaSmoke [{upd_tid}][v65536].nsp"
             _build_synthetic_switch_nsp(nsp_path, keys_map, title_id_hex=test_tid)
+            _build_synthetic_switch_nsp(
+                upd_path,
+                keys_map,
+                title_id_hex=upd_tid,
+                is_patch=True,
+                base_title_id_hex=test_tid,
+                version=65536,
+                master_key_rev=0x12,
+                with_titlerights=True,
+            )
             in_sz = nsp_path.stat().st_size
             item = IdentificationResult(
                 system_id="switch",
@@ -276,19 +335,39 @@ def main() -> int:
                 confidence="high",
                 reason="smoke-test",
                 primary_file=nsp_path,
+                companion_files=(upd_path,),
                 is_multifile_switch=True,
             )
-            sw_job = work / "switch_job"
-            sw_job.mkdir()
-            merged = _merge_switch_bundle(item, sw_job, cfg_with_keys)
-            assert len(merged) == 1
-            out_xci = merged[0]
+
+            # 5a. `-t xci` multi-file merge (Base + FW19 titlekey-encrypted Update)
+            sw_job_xci = work / "switch_job_xci"
+            sw_job_xci.mkdir()
+            cfg_xci = replace(cfg_with_keys, conversion=replace(cfg_with_keys.conversion, switch_merge_format="xci"))
+            merged_xci = _merge_switch_bundle(item, sw_job_xci, cfg_xci)
+            assert len(merged_xci) == 1
+            out_xci = merged_xci[0]
             out_sz = out_xci.stat().st_size
             assert not out_xci.stem.upper().startswith("UNKNOWN"), out_xci.name
             assert test_tid in out_xci.name.upper(), out_xci.name
             assert out_sz >= in_sz, f"Truncated XCI: {out_sz} < {in_sz}"
             assert out_xci.read_bytes()[0x100:0x104] == b"HEAD", "Missing XCI HEAD magic"
-            print(f"[OK] 5/10 squirrel (uppercase .NSP -> `{out_xci.name}`, {out_sz:,} bytes)")
+
+            # 5b. `-t cnsp` multi-file merge (regression test for `int('false')` crash!)
+            sw_job_nsp = work / "switch_job_nsp"
+            sw_job_nsp.mkdir()
+            cfg_nsp = replace(cfg_with_keys, conversion=replace(cfg_with_keys.conversion, switch_merge_format="nsp"))
+            merged_nsp = _merge_switch_bundle(item, sw_job_nsp, cfg_nsp)
+            assert len(merged_nsp) == 1
+            out_nsp = merged_nsp[0]
+            nsp_sz = out_nsp.stat().st_size
+            assert not out_nsp.stem.upper().startswith("UNKNOWN"), out_nsp.name
+            assert test_tid in out_nsp.name.upper(), out_nsp.name
+            assert nsp_sz >= in_sz, f"Truncated NSP: {nsp_sz} < {in_sz}"
+            assert out_nsp.read_bytes()[:4] == b"PFS0", "Missing NSP PFS0 magic"
+            print(
+                f"[OK] 5/10 squirrel (Base + FW19 .tik Update -> `{out_xci.name}` [{out_sz:,} B] "
+                f"& `{out_nsp.name}` [{nsp_sz:,} B])"
+            )
         finally:
             dummy_prod_keys.unlink(missing_ok=True)
             if cfg.binaries.squirrel is not None:

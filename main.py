@@ -164,6 +164,29 @@ def collect_doctor_checks(config: PipelineConfig) -> list[tuple[str, str, str, s
     except OSError as exc:
         checks.append(("Storage", "Staging Free Space", "WARN", f"Could not query disk usage: {exc}"))
 
+    # Docker-specific staging overlay check (detects staging_dir still inside container root / docker.img)
+    if os.name != "nt" and Path("/.dockerenv").is_file():
+        try:
+            root_dev = os.stat("/").st_dev
+            stg_dev = os.stat(config.paths.staging_dir).st_dev
+            if root_dev == stg_dev:
+                checks.append((
+                    "Storage",
+                    "Docker Staging Volume",
+                    "WARN",
+                    f"`{config.paths.staging_dir}` is on the container root filesystem (docker.img) — "
+                    "bind-mount a host SSD/NVMe folder to `/staging`.",
+                ))
+            else:
+                checks.append((
+                    "Storage",
+                    "Docker Staging Volume",
+                    "OK",
+                    f"`{config.paths.staging_dir}` is on a host-mounted volume (off docker.img)",
+                ))
+        except OSError:
+            pass
+
     # 3. NAS Destination
     nas_ok, nas_detail = _probe_write_access(resolved_lib_root)
     if not nas_ok and smb_note:

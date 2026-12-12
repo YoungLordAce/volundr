@@ -252,6 +252,7 @@ def run_streaming(
     cwd: Path | None = None,
     abort_substrings: tuple[str, ...] = (),
     error_cls: type[Exception] = SubprocessExecutionError,
+    tmp_dir: Path | None = None,
 ) -> tuple[str, ...]:
     """
     Execute a conversion subprocess while streaming live status updates (`\\r` & `\\n`)
@@ -268,6 +269,21 @@ def run_streaming(
         "stdout": subprocess.PIPE,
         "stderr": subprocess.STDOUT,
     }
+    if tmp_dir is not None:
+        tmp_resolved = tmp_dir.resolve()
+        tmp_resolved.mkdir(parents=True, exist_ok=True)
+        sub_env = os.environ.copy()
+        sub_env["TMPDIR"] = str(tmp_resolved)
+        sub_env["TEMP"] = str(tmp_resolved)
+        sub_env["TMP"] = str(tmp_resolved)
+        popen_kwargs["env"] = sub_env
+    else:
+        env_tmpdir = os.environ.get("TMPDIR")
+        if env_tmpdir:
+            try:
+                Path(env_tmpdir).mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
     win_flags = _win_no_window_flags()
     if win_flags:
         popen_kwargs["creationflags"] = win_flags

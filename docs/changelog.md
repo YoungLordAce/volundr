@@ -3,6 +3,30 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [1.1.0] - 2026-12-12
+
+### Added
+- **Older Switch Update Downgrade Prompt & 2-Step Strip/Re-Merge (`src/models.py`, `src/converter.py`, `src/router.py`, `src/watcher.py`, `src/gui/dialogs.py`, `src/gui/app.py`, `src/web/`):**
+  - Added structured `SwitchDowngradePrompt` (`RoutingOutcome.downgrade_prompts`) and non-blocking confirmation prompts in the Desktop GUI (`SwitchDowngradeDialog`) and Web UI (`/api/held-downgrades/confirm`, `/api/held-downgrades/dismiss`) when an incoming Switch Update is strictly older than the version already merged in the library (while exact duplicate versions continue to skip silently).
+  - Added `strip_switch_updates_from_donor()` using `squirrel -dspl` to strip the higher update out of the staged NAS donor while preserving the Base game (`1G`) and all DLCs (`*D`), then re-merging with the confirmed older update and atomically replacing the library `.xci`/`.nsp`.
+
+### Fixed
+- **Multi-Family Switch DLC + Standalone Bonus App Archives (`src/switch_bundler.py`, `src/watcher.py`, `src/router.py`, `tests/test_switch_bundler.py`):**
+  - Updated `group_candidates_with_switch_families()` and `PipelineWatcher._flush_ready_buffer()` to coalesce multi-family Switch DLC archives (e.g. a DLC pack bundling game DLCs alongside a separate-TitleID standalone Digital Art Book / Soundtrack app) with their matching Base + Update family in a single merge pass.
+  - Updated `_finalize_sources()` so a multi-family archive whose standalone bonus app routes while its game DLCs are still deferred waiting for a Base game is kept safely in `drop/` with an `action_required` notice instead of being moved to `processed/`.
+- **Windows `MAX_PATH` (>260 Chars) Silently Dropping Long Switch DLC Filenames in `squirrel.exe` (`src/converter.py`, `tests/test_switch_bundler.py`):**
+  - Updated `_normalize_switch_input_ext_for_squirrel()` to automatically hardlink (with symlink/copy fallback) Switch inputs whose resolved staging path is ≥ 200 characters into a short flat `_sq/<idx>_<stem>.nsp` path so `squirrel.exe` never silently skips deeply nested DLC/update files that exceed Windows' 260-character `MAX_PATH` limit.
+- **Official Redump PS3 `*.key` & Bulk Keys `.zip` Import (`src/keys_manager.py`, `src/gui/keys_panel.py`, `src/gui/dialogs.py`, `tests/test_keys_manager.py`):**
+  - Updated `classify_key_or_tsv_file()` and `_is_key_only_zip()` to accept `.key` (used by official Redump PS3 key packs), `.dkey`, `dkeys.txt`, and bulk Redump PS3 Keys `.zip` archives (up to 25,000 entries) in both **Tools & Keys** and `drop/`.
+  - Added fast in-memory consolidation of bulk PS3 `.key`/`.dkey` `.zip` packs directly into `tools/ps3/dkeys/dkeys.txt` in a single atomic write, showing total key count in the PS3 readiness badge, and updated Tools & Keys help/error dialogs to list PS3 disc key formats.
+- **Docker `docker.img` Staging Space Leak & `TMPDIR` Preservation (`docker/entrypoint.sh`, `src/watcher.py`, `src/constants.py`, `src/runner.py`, `main.py`, `docker/docker-compose.example.yml`, `docker/DOCKERHUB.md`, `docs/docker-nas.md`):**
+  - When `/staging` is not bind-mounted in Docker (`ROOT_DEV == STAGING_DEV`), `docker/entrypoint.sh` now automatically redirects `VOLUNDR_STAGING_DIR`, `TMPDIR`, `TEMP`, `TMP`, and `DOTNET_BUNDLE_EXTRACT_BASE_DIR` to `<host_vol>/.volundr_staging` using the first bind-mounted volume among `/processed`, `/quarantine`, `/library`, and `/drop` (excluding `/config` to keep Appdata backups small), and sweeps orphaned temp entries inside `.tmp` on container boot.
+  - Updated `purge_stale_staging()` to preserve `.tmp/` and `.tmp/dotnet_bundle/` while sweeping stale temp children inside `.tmp/`, added `.volundr_staging` to `IGNORED_FILENAMES`, threaded per-job `tmp_dir` support through `run_streaming()` (ensuring `TMPDIR` exists before spawning), and added a `Docker Staging Volume` check in `volundr doctor`.
+- **Switch Multi-File `-t cnsp` / FW 19.0+ Merge Failures & `int('false')` Error (`src/converter.py`, `docker/smoke_test_tools.py`, `volundr-tools/scripts/build_linux_squirrel.py`, `tests/test_docker_config.py`):**
+  - Removed redundant `-pv false -kp false` flags from `_merge_switch_bundle()` (upstream `squirrel.py` already defaults both to `'false'`, whereas passing `-pv false` triggered a stray top-level `if args.patchversion: int(input)` block that printed `Exception: invalid literal for int() with base 10: 'false'`).
+  - Hardened `_merge_switch_bundle()` to reject merges when `squirrel` logs `Exception:` or `Traceback` (deleting partial outputs) and include `target_fmt` plus leftover filenames in `ConversionError` diagnostics.
+  - Patched Linux `squirrel` builder (`volundr-tools`) to fix upstream's `os.remove(outf)` → `os.remove(xmlfile)` bug in `append_content`/`append_clean_content` (which silently unlinked in-progress `-t cnsp` `.nsp` outputs on Linux POSIX), guard `if args.patchversion:` and `xml_gen` Linux path joins, harden `sq_tools.getMinRSV`/`getTopRSV` for FW 19–20+ key generations, and expanded both build-time and Docker smoke tests to cover multi-file Base + FW 19.0.0 (`masterKeyRev = 0x12`) titlekey-encrypted Update merges in both `-t xci` and `-t cnsp` modes.
+
 ## [1.0.2] - 2026-12-10
 
 ### Fixed

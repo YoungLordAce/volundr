@@ -1218,6 +1218,26 @@ def group_candidates_with_switch_families(
         if info is not None and info.primary_family_id is not None:
             family_buckets.setdefault(info.primary_family_id, []).append(info)
 
+    # Secondary multi-family DLC/bonus association: e.g. a DLC archive containing both
+    # game DLCs (`01005EA01C0FC000`) and a standalone Digital Art Book app (`010021301E9A4000`).
+    # When exactly one of its family_ids matches an active family bucket in the same drop,
+    # coalesce it into that family bucket so Base + Update + DLCs merge in one pass!
+    for cand, info in list(probed.items()):
+        if info is None or info.primary_family_id is not None or len(info.family_ids) <= 1:
+            continue
+        matching_fams = [f for f in info.family_ids if f in family_buckets]
+        if len(matching_fams) == 1:
+            target_fam = matching_fams[0]
+            augmented = SwitchSourceInfo(
+                path=info.path,
+                family_ids=(target_fam,),
+                roles=info.roles,
+                title_ids=info.title_ids,
+                package_count=info.package_count,
+            )
+            probed[cand] = augmented
+            family_buckets[target_fam].append(augmented)
+
     # Secondary title-stem association: if a candidate is a valid Switch archive/file that lacked TitleIDs,
     # match it with an existing family bucket whose members share the same clean game stem!
     for cand, info in list(probed.items()):

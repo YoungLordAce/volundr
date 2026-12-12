@@ -69,6 +69,10 @@ def summarize_outcome(outcome: RoutingOutcome) -> dict[str, Any]:
         status = "NEEDS KEY"
         needed = ", ".join(dict.fromkeys(mk.required_files for mk in outcome.missing_keys))
         detail = f"Missing: {needed}"
+    elif outcome.downgrade_prompts and not outcome.routed_files and not outcome.quarantined_files:
+        status = "DOWNGRADE?"
+        dp0 = outcome.downgrade_prompts[0]
+        detail = f"Older Switch update v{dp0.incoming_version} < installed v{dp0.nas_version}"
     elif outcome.routed_files and outcome.item_errors:
         status = "PARTIAL"
         detail = f"{len(outcome.routed_files)} forged, {len(outcome.item_errors)} error(s)"
@@ -149,6 +153,8 @@ class WebForgeRuntime:
         self._session_source_bytes: int = 0
         self._session_output_bytes: int = 0
         self._held_missing_keys: dict[str, dict[str, Any]] = {}
+        self._held_downgrades: dict[str, dict[str, Any]] = {}
+        self._allow_downgrade_upload_paths: set[Path] = set()
 
         # Custom Forge runtime state
         self._custom_forge_active: bool = False
@@ -261,6 +267,7 @@ class WebForgeRuntime:
                 "forge_progress": self._forge_progress,
                 "session_summary": self._session_summary_dict(),
                 "held_missing_keys": list(self._held_missing_keys.values()),
+                "held_downgrades": list(self._held_downgrades.values()),
                 "config_path": str(cfg.config_path),
                 "platform_key": cfg.platform_key,
                 "paths": {
@@ -392,9 +399,26 @@ class WebForgeRuntime:
                 self._session_source_bytes += outcome.source_bytes
                 self._session_output_bytes += outcome.output_bytes
                 self._held_missing_keys.pop(src_key, None)
+                self._held_downgrades.pop(src_key, None)
             if outcome.quarantined_files:
                 self._session_quarantined += len(outcome.quarantined_files)
                 self._held_missing_keys.pop(src_key, None)
+                self._held_downgrades.pop(src_key, None)
+            if outcome.downgrade_prompts and not outcome.routed_files and not outcome.quarantined_files:
+                self._held_downgrades[src_key] = {
+                    "source_path": src_key,
+                    "source_name": outcome.source_path.name,
+                    "prompts": [
+                        {
+                            "family_id": dp.family_id,
+                            "incoming_version": dp.incoming_version,
+                            "nas_version": dp.nas_version,
+                            "nas_donor_name": dp.nas_donor_name,
+                            "reason": dp.reason,
+                        }
+                        for dp in outcome.downgrade_prompts
+                    ],
+                }
             if outcome.missing_keys and not outcome.routed_files and not outcome.quarantined_files:
                 self._held_missing_keys[src_key] = {
                     "source_path": src_key,
@@ -426,6 +450,10 @@ class WebForgeRuntime:
         elif outcome.missing_keys and not outcome.routed_files and not outcome.quarantined_files:
             for mk in outcome.missing_keys:
                 self.log(f"⏸ Held {row['source']}: {mk.reason}", level="warn")
+            self._broadcast_state()
+        elif outcome.downgrade_prompts and not outcome.routed_files and not outcome.quarantined_files:
+            for dp in outcome.downgrade_prompts:
+                self.log(f"⏸ Held {row['source']}: {dp.reason}", level="warn")
             self._broadcast_state()
         elif outcome.routed_files:
             names = ", ".join(p.name for p in outcome.routed_files[:3])
@@ -467,6 +495,39 @@ class WebForgeRuntime:
             watcher = self._watcher
         if watcher is not None and paths:
             watcher.dismiss_held_batches(paths)
+        self._broadcast_state()
+        return count
+
+    def confirm_held_downgrades(self) -> int:
+        """Confirm downgrading all currently held older Switch updates."""
+        with self._lock:
+            held_entries = list(self._held_downgrades.values())
+            self._held_downgrades.clear()
+            watcher = self._watcher if self._watching else None
+        self._broadcast_state()
+        requeued = 0
+        if watcher is not None:
+            requeued = watcher.confirm_downgrade_batches()
+        if requeued > 0:
+            return requeued
+        existing = [Path(e["source_path"]) for e in held_entries if Path(e["source_path"]).exists()]
+        if existing:
+            with self._lock:
+                for p in existing:
+                    self._allow_downgrade_upload_paths.add(p.resolve())
+            self.forge_uploaded_files_async(existing)
+            return len(existing)
+        return 0
+
+    def dismiss_held_downgrades(self) -> int:
+        """Dismiss held Switch downgrade prompts while keeping existing NAS versions."""
+        with self._lock:
+            count = len(self._held_downgrades)
+            paths = {Path(k).resolve() for k in self._held_downgrades}
+            self._held_downgrades.clear()
+            watcher = self._watcher
+        if watcher is not None and paths:
+            watcher.dismiss_downgrade_batches(paths)
         self._broadcast_state()
         return count
 
@@ -548,6 +609,7 @@ class WebForgeRuntime:
                     on_job_start=self._on_job_start,
                     on_progress=self._on_forge_progress,
                     hold_on_missing_key=not dry_run,
+                    hold_on_switch_downgrade=not dry_run,
                 )
                 self.log(
                     f"Forge Now complete: {len(outcomes)} item(s) processed, {errors} error(s).",
@@ -631,6 +693,11 @@ class WebForgeRuntime:
                         })
 
                     try:
+                        with self._lock:
+                            allow_dg = any(p.resolve() in self._allow_downgrade_upload_paths for p in batch)
+                            if allow_dg:
+                                for p in batch:
+                                    self._allow_downgrade_upload_paths.discard(p.resolve())
                         with capture_stream_progress(_on_up_tick):
                             outcome = execute_ingestion_batch(
                                 b_kind,
@@ -638,6 +705,8 @@ class WebForgeRuntime:
                                 active_cfg,
                                 dry_run=False,
                                 hold_on_missing_key=True,
+                                hold_on_switch_downgrade=not allow_dg,
+                                allow_switch_downgrade=allow_dg,
                             )
                         if outcome.keys_installed:
                             try:

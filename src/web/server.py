@@ -606,6 +606,16 @@ def create_app(config_path: str | Path, *, auto_watch: bool = False) -> FastAPI:
         dismissed = runtime.dismiss_held_missing_keys()
         return {"dismissed": dismissed}
 
+    @app.post("/api/held-downgrades/confirm", dependencies=auth_dep)
+    def confirm_held_downgrades():
+        confirmed = runtime.confirm_held_downgrades()
+        return {"confirmed": confirmed}
+
+    @app.post("/api/held-downgrades/dismiss", dependencies=auth_dep)
+    def dismiss_held_downgrades():
+        dismissed = runtime.dismiss_held_downgrades()
+        return {"dismissed": dismissed}
+
     # ------------------------------------------------------------------
     # Settings & Advanced Settings (with VOLUNDR_* env-lock metadata)
     # ------------------------------------------------------------------

@@ -24,6 +24,7 @@ mkdir -p \
     /config/tools/nscb/ztools \
     /config/tools/3ds \
     /config/tools/psvita \
+    /config/tools/ps3/dkeys \
     /drop \
     /staging \
     /processed \
@@ -36,19 +37,49 @@ if [ ! -f "$VOLUNDR_CONFIG" ] && [ -f /app/config.docker.example.toml ]; then
     cp /app/config.docker.example.toml "$VOLUNDR_CONFIG"
 fi
 
-# Keep temporary files off docker.img whenever /staging is bind-mounted on host storage
+# Keep staging & temporary files off docker.img (especially on Unraid)
 ROOT_DEV="$(stat -c %d / 2>/dev/null || true)"
 STAGING_DEV="$(stat -c %d /staging 2>/dev/null || true)"
-if [ -n "$ROOT_DEV" ] && [ -n "$STAGING_DEV" ]; then
-    if [ "$ROOT_DEV" != "$STAGING_DEV" ]; then
-        mkdir -p /staging/.tmp
-        if [ -z "${TMPDIR:-}" ]; then
-            TMPDIR=/staging/.tmp
-            export TMPDIR
+ACTIVE_STAGING="/staging"
+
+if [ -n "${VOLUNDR_STAGING_DIR:-}" ]; then
+    ACTIVE_STAGING="$VOLUNDR_STAGING_DIR"
+elif [ -n "$ROOT_DEV" ] && [ -n "$STAGING_DEV" ] && [ "$ROOT_DEV" = "$STAGING_DEV" ]; then
+    for cand in /processed /quarantine /library /drop; do
+        CAND_DEV="$(stat -c %d "$cand" 2>/dev/null || true)"
+        if [ -n "$CAND_DEV" ] && [ "$CAND_DEV" != "$ROOT_DEV" ]; then
+            ACTIVE_STAGING="${cand}/.volundr_staging"
+            VOLUNDR_STAGING_DIR="$ACTIVE_STAGING"
+            export VOLUNDR_STAGING_DIR
+            echo "[volundr] /staging is not bind-mounted — auto-redirecting staging & TMPDIR to ${ACTIVE_STAGING} to protect docker.img. (Mount a fast SSD/NVMe host folder to /staging for best performance.)"
+            break
         fi
-    else
-        echo "[volundr] NOTE: /staging is not bind-mounted to host storage — large archive extractions and Switch merges will temporarily use container disk space (docker.img). Mount a host SSD/cache folder to /staging to keep docker.img lean."
+    done
+    if [ "$ACTIVE_STAGING" = "/staging" ]; then
+        echo "[volundr] WARNING: No host-mounted volume found for staging fallback — /staging will use container space (docker.img). Mount a host folder to /staging."
     fi
+fi
+
+mkdir -p "${ACTIVE_STAGING}/.tmp/dotnet_bundle"
+# Sweep stale PyInstaller `_MEI*` or orphaned temp entries inside `${ACTIVE_STAGING}/.tmp` on boot
+for tmp_entry in "${ACTIVE_STAGING}/.tmp"/* "${ACTIVE_STAGING}/.tmp"/.*; do
+    base_name="$(basename "$tmp_entry")"
+    case "$base_name" in
+        .|..|'*'|'.*'|dotnet_bundle)
+            continue
+            ;;
+    esac
+    if [ -e "$tmp_entry" ]; then
+        rm -rf "$tmp_entry" 2>/dev/null || true
+    fi
+done
+
+if [ -z "${TMPDIR:-}" ]; then
+    TMPDIR="${ACTIVE_STAGING}/.tmp"
+    TEMP="$TMPDIR"
+    TMP="$TMPDIR"
+    DOTNET_BUNDLE_EXTRACT_BASE_DIR="${TMPDIR}/dotnet_bundle"
+    export TMPDIR TEMP TMP DOTNET_BUNDLE_EXTRACT_BASE_DIR
 fi
 
 # 2. Resolve command arguments
@@ -65,7 +96,7 @@ if [ "$#" -eq 0 ] || [ "$1" = "start" ]; then
     esac
 else
     case "$1" in
-        doctor|inspect|process|scan|watch|patch|sync-mods|web|--help|-h|--version)
+        doctor|inspect|process|scan|watch|patch|sync-mods|custom-forge|web|--help|-h|--version)
             set -- /usr/local/bin/volundr "$@"
             ;;
     esac
@@ -81,14 +112,19 @@ if [ "$(id -u)" -eq 0 ]; then
         /config/tools/nscb/ztools \
         /config/tools/3ds \
         /config/tools/psvita \
+        /config/tools/ps3 \
+        /config/tools/ps3/dkeys \
         /drop \
         /staging \
         /processed \
         /quarantine \
         /tmp/dotnet_bundle 2>/dev/null || true
 
-    if [ -d /staging/.tmp ]; then
-        chown "${PUID}:${PGID}" /staging/.tmp 2>/dev/null || true
+    if [ -d "$ACTIVE_STAGING" ]; then
+        chown "${PUID}:${PGID}" \
+            "$ACTIVE_STAGING" \
+            "${ACTIVE_STAGING}/.tmp" \
+            "${ACTIVE_STAGING}/.tmp/dotnet_bundle" 2>/dev/null || true
     fi
 
     if [ -f "$VOLUNDR_CONFIG" ]; then

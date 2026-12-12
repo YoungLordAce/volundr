@@ -116,6 +116,7 @@
     if (st.session_summary) renderSessionSummary(st.session_summary);
     if (st.forge_progress !== undefined) renderForgeProgress(st.forge_progress);
     if (st.held_missing_keys !== undefined) renderHeldMissingKeys(st.held_missing_keys);
+    if (st.held_downgrades !== undefined) renderHeldDowngrades(st.held_downgrades);
   }
 
   function formatBytes(n) {
@@ -240,6 +241,52 @@
       hkBanner.classList.remove("drag-over");
       if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
         uploadHeldKeyFiles(e.dataTransfer.files);
+      }
+    });
+  }
+
+  function renderHeldDowngrades(items) {
+    const banner = $("held-downgrades-banner");
+    const list = $("held-downgrades-list");
+    if (!banner || !list) return;
+    if (!Array.isArray(items) || !items.length) {
+      banner.classList.add("hidden");
+      list.innerHTML = "";
+      return;
+    }
+    banner.classList.remove("hidden");
+    list.innerHTML = items
+      .map((entry) => {
+        const prompts = Array.isArray(entry.prompts) ? entry.prompts : [];
+        return prompts
+          .map(
+            (p) =>
+              `<div class="held-key-item">` +
+              `<span class="badge badge-warn">Switch</span> ` +
+              `<strong>${esc(entry.source_name)}</strong> — ` +
+              `<code>v${esc(p.incoming_version)}</code> <span class="muted">→ installed</span> <code>v${esc(p.nas_version)}</code> ` +
+              `<span class="muted">(${esc(p.nas_donor_name)})</span>` +
+              `</div>`
+          )
+          .join("");
+      })
+      .join("");
+  }
+
+  if ($("btn-held-dg-confirm")) {
+    $("btn-held-dg-confirm").addEventListener("click", async () => {
+      try {
+        await apiJson("/api/held-downgrades/confirm", { method: "POST" });
+        toast("Downgrading Switch ROM (preserving Base & DLC)…", "ok");
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+    $("btn-held-dg-dismiss").addEventListener("click", async () => {
+      try {
+        await apiJson("/api/held-downgrades/dismiss", { method: "POST" });
+      } catch (err) {
+        toast(err.message, "err");
       }
     });
   }

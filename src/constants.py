@@ -110,6 +110,7 @@ IGNORED_FILENAMES: frozenset[str] = frozenset({
     ".stignore_shared",
     ".stfolder",
     ".gitignore",
+    ".volundr_staging",
     "gamelist.xml",
     "systeminfo.txt",
     "metadata.pegasus.txt",

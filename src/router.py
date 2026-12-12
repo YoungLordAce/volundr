@@ -37,6 +37,7 @@ from src.converter import (
     convert_identified_item,
     effective_rom_stem,
     merge_psx_multidisc_pbp,
+    strip_switch_updates_from_donor,
 )
 from src.identifier import (
     COMPRESSED_SWITCH_EXTENSIONS,
@@ -70,6 +71,7 @@ from src.models import (
     PipelineConfig,
     PostProcessAction,
     RoutingOutcome,
+    SwitchDowngradePrompt,
 )
 from src.ctr_decrypt import (
     _resolve_seeddb_path,
@@ -1878,6 +1880,7 @@ def _finalize_sources(
     deferred_notes: list[str] | None = None,
     skipped_notes: list[str] | None = None,
     missing_keys: list[MissingKeyRequirement] | None = None,
+    downgrade_prompts: list[SwitchDowngradePrompt] | None = None,
 ) -> str:
     """Finalize one or more source paths (`move` to `processed/` or `delete`) after routing."""
     if dry_run:
@@ -1889,6 +1892,9 @@ def _finalize_sources(
     if missing_keys and not has_routed and not has_quarantined:
         needed = ", ".join(dict.fromkeys(mk.required_files for mk in missing_keys))
         return f"held (missing key: {needed} — left in drop/)"
+    if downgrade_prompts and not has_routed and not has_quarantined:
+        dp = downgrade_prompts[0]
+        return f"held (older Switch update v{dp.incoming_version} < v{dp.nas_version} — confirm downgrade)"
     if keep_source:
         if deferred_notes and not has_routed and not has_quarantined:
             return f"{'; '.join(deferred_notes)}; kept source (--keep-source)"
@@ -1899,6 +1905,8 @@ def _finalize_sources(
         return "kept source (--keep-source)"
     if deferred_notes and not has_routed and not has_quarantined:
         return "; ".join(deferred_notes)
+    if deferred_notes and has_routed:
+        return f"partially forged ({'; '.join(deferred_notes)} — source kept in drop/)"
     if skipped_notes and not has_routed and not has_quarantined:
         notes = [
             _finalize_source_item(s, config, had_quarantine=has_errors)
@@ -1949,11 +1957,21 @@ def _build_routing_outcome(
     skipped_notes: list[str] | None = None,
     item_errors: list[str] | None = None,
     missing_keys: list[MissingKeyRequirement] | None = None,
+    downgrade_prompts: list[SwitchDowngradePrompt] | None = None,
 ) -> RoutingOutcome:
     """Deduplicate output lists, finalize source(s), and build a `RoutingOutcome`."""
     errs = list(item_errors or ())
     mkeys = list(dict.fromkeys(missing_keys or ()))
-    if errs and not routed_files and not quarantined_files and not deferred_notes and not skipped_notes and not mkeys:
+    dprompts = list(dict.fromkeys(downgrade_prompts or ()))
+    if (
+        errs
+        and not routed_files
+        and not quarantined_files
+        and not deferred_notes
+        and not skipped_notes
+        and not mkeys
+        and not dprompts
+    ):
         raise RoutingError("; ".join(errs))
 
     source_bytes = sum(_measure_path_bytes(s) for s in sources)
@@ -1972,14 +1990,22 @@ def _build_routing_outcome(
         deferred_notes=deferred_notes,
         skipped_notes=skipped_notes,
         missing_keys=mkeys,
+        downgrade_prompts=dprompts,
     )
     notices, action_required = _derive_user_notices(routed_files, config)
+    if deferred_notes and routed_files:
+        action_required = True
+        notices = (*notices, *tuple(dict.fromkeys(deferred_notes)))
     if skipped_notes and routed_files:
         notices = (*notices, *tuple(dict.fromkeys(skipped_notes)))
     if mkeys:
         action_required = True
         key_reasons = tuple(dict.fromkeys(mk.reason for mk in mkeys))
         notices = (*notices, *(r for r in key_reasons if r not in notices))
+    if dprompts:
+        action_required = True
+        dp_reasons = tuple(dict.fromkeys(dp.reason for dp in dprompts))
+        notices = (*notices, *(r for r in dp_reasons if r not in notices))
     return RoutingOutcome(
         source_path=sources[0],
         routed_files=tuple(routed_files),
@@ -1996,6 +2022,7 @@ def _build_routing_outcome(
         source_bytes=source_bytes,
         output_bytes=output_bytes,
         missing_keys=tuple(mkeys),
+        downgrade_prompts=tuple(dprompts),
     )
 
 
@@ -2005,6 +2032,8 @@ def ingest_switch_bundle(
     dry_run: bool = False,
     keep_source: bool = False,
     hold_on_missing_key: bool = False,
+    hold_on_switch_downgrade: bool = False,
+    allow_switch_downgrade: bool = False,
 ) -> RoutingOutcome:
     """
     Unified Switch family ingestion supporting:
@@ -2069,21 +2098,48 @@ def ingest_switch_bundle(
         if combined_roles == {SwitchContentRole.UPDATE}:
             redundant, inc_ver, nas_ver = is_redundant_switch_update(srcs, nas_donor, config)
             if redundant:
-                skip_msg = (
-                    f"skipped duplicate/older Switch update "
-                    f"(v{inc_ver} <= NAS v{nas_ver} in `{nas_donor.name}`)"
-                )
-                return _build_routing_outcome(
-                    srcs,
-                    config,
-                    routed_files=[],
-                    m3u_files=[],
-                    quarantined_files=[],
-                    superseded_files=[],
-                    dry_run=dry_run,
-                    keep_source=keep_source,
-                    skipped_notes=[skip_msg],
-                )
+                is_strictly_older = inc_ver is not None and nas_ver is not None and inc_ver < nas_ver
+                if is_strictly_older and allow_switch_downgrade:
+                    pass  # Proceed to extraction & 2-step donor strip/downgrade
+                elif is_strictly_older and hold_on_switch_downgrade and not dry_run:
+                    dp = SwitchDowngradePrompt(
+                        family_id=fam_only,
+                        incoming_version=inc_ver,
+                        nas_version=nas_ver,
+                        nas_donor_name=nas_donor.name,
+                        source_name=srcs[0].name,
+                        reason=(
+                            f"Incoming Switch update v{inc_ver} is older than existing v{nas_ver} "
+                            f"in `{nas_donor.name}`. Confirm to downgrade (preserves Base game + DLC)."
+                        ),
+                    )
+                    return _build_routing_outcome(
+                        srcs,
+                        config,
+                        routed_files=[],
+                        m3u_files=[],
+                        quarantined_files=[],
+                        superseded_files=[],
+                        dry_run=dry_run,
+                        keep_source=keep_source,
+                        downgrade_prompts=[dp],
+                    )
+                else:
+                    skip_msg = (
+                        f"skipped duplicate/older Switch update "
+                        f"(v{inc_ver} <= NAS v{nas_ver} in `{nas_donor.name}`)"
+                    )
+                    return _build_routing_outcome(
+                        srcs,
+                        config,
+                        routed_files=[],
+                        m3u_files=[],
+                        quarantined_files=[],
+                        superseded_files=[],
+                        dry_run=dry_run,
+                        keep_source=keep_source,
+                        skipped_notes=[skip_msg],
+                    )
 
     # Dry-run simulation without extracting multi-GB Switch archives or copying NAS donors
     if dry_run:
@@ -2141,6 +2197,7 @@ def ingest_switch_bundle(
     skipped_notes: list[str] = []
     item_errors: list[str] = []
     missing_keys: list[MissingKeyRequirement] = []
+    downgrade_prompts: list[SwitchDowngradePrompt] = []
 
     with StagingJobDir(config, create=True) as job_dir:
         # 1. Inspect all archives in the bundle upfront and verify combined staging space
@@ -2273,6 +2330,7 @@ def ingest_switch_bundle(
 
                 # Post-extraction duplicate/older update guard (catches updates extracted from
                 # archives whose outer filename lacked a `[v...]` tag).
+                is_downgrade_needed = False
                 pkg_roles: set[SwitchContentRole] = set()
                 for pkg in pkg_list:
                     pkg_tids = extract_switch_title_ids_from_file(pkg, keys_path=sw_keys)
@@ -2284,11 +2342,30 @@ def ingest_switch_bundle(
                         pkg_list, nas_donor, config
                     )
                     if redundant:
-                        skipped_notes.append(
-                            f"skipped duplicate/older Switch update [{fam_id}] "
-                            f"(v{inc_ver} <= NAS v{nas_ver} in `{nas_donor.name}`)"
-                        )
-                        continue
+                        is_strictly_older = inc_ver is not None and nas_ver is not None and inc_ver < nas_ver
+                        if is_strictly_older and allow_switch_downgrade:
+                            is_downgrade_needed = True
+                        elif is_strictly_older and hold_on_switch_downgrade:
+                            downgrade_prompts.append(
+                                SwitchDowngradePrompt(
+                                    family_id=fam_id,
+                                    incoming_version=inc_ver,
+                                    nas_version=nas_ver,
+                                    nas_donor_name=nas_donor.name,
+                                    source_name=srcs[0].name,
+                                    reason=(
+                                        f"Incoming Switch update v{inc_ver} is older than existing v{nas_ver} "
+                                        f"in `{nas_donor.name}`. Confirm to downgrade (preserves Base game + DLC)."
+                                    ),
+                                )
+                            )
+                            continue
+                        else:
+                            skipped_notes.append(
+                                f"skipped duplicate/older Switch update [{fam_id}] "
+                                f"(v{inc_ver} <= NAS v{nas_ver} in `{nas_donor.name}`)"
+                            )
+                            continue
 
                 # Check if merging with NAS donor requires prod.keys before copying donor
                 if hold_on_missing_key and sw_keys is None:
@@ -2312,7 +2389,15 @@ def ingest_switch_bundle(
                 staged_donor = donor_dir / nas_donor.name
                 with nas_donor.open("rb") as fsrc, staged_donor.open("wb") as fdst:
                     shutil.copyfileobj(fsrc, fdst, length=COPY_BUFFER_BYTES)
-                pkg_list = [staged_donor, *pkg_list]
+                if is_downgrade_needed:
+                    stripped_base_and_dlc = strip_switch_updates_from_donor(
+                        staged_donor,
+                        donor_dir,
+                        config,
+                    )
+                    pkg_list = [*stripped_base_and_dlc, *pkg_list]
+                else:
+                    pkg_list = [staged_donor, *pkg_list]
 
             ordered_pkgs = sorted(pkg_list, key=lambda p: switch_package_sort_key(p, keys_path=sw_keys))
             is_multi = len(ordered_pkgs) >= 2
@@ -2440,6 +2525,7 @@ def ingest_switch_bundle(
         skipped_notes=skipped_notes,
         item_errors=item_errors,
         missing_keys=missing_keys,
+        downgrade_prompts=downgrade_prompts,
     )
 
 
@@ -2844,6 +2930,8 @@ def ingest_target(
     keep_source: bool = False,
     platform_hint: str | None = None,
     hold_on_missing_key: bool = False,
+    hold_on_switch_downgrade: bool = False,
+    allow_switch_downgrade: bool = False,
 ) -> RoutingOutcome:
     """
     End-to-end atomic ingestion pipeline for a single archive, ROM/disc file, or folder:
@@ -2898,6 +2986,8 @@ def ingest_target(
             dry_run=dry_run,
             keep_source=keep_source,
             hold_on_missing_key=hold_on_missing_key,
+            hold_on_switch_downgrade=hold_on_switch_downgrade,
+            allow_switch_downgrade=allow_switch_downgrade,
         )
 
     library_root = _resolve_active_library_root(config, dry_run=dry_run)
@@ -2978,6 +3068,8 @@ def execute_ingestion_batch(
     keep_source: bool = False,
     platform_hint: str | None = None,
     hold_on_missing_key: bool = False,
+    hold_on_switch_downgrade: bool = False,
+    allow_switch_downgrade: bool = False,
 ) -> RoutingOutcome:
     """Execute a `(batch_kind, batch)` tuple produced by `group_ingestion_batches`."""
     if batch_kind == "switch" and len(batch) > 1:
@@ -2987,6 +3079,8 @@ def execute_ingestion_batch(
             dry_run=dry_run,
             keep_source=keep_source,
             hold_on_missing_key=hold_on_missing_key,
+            hold_on_switch_downgrade=hold_on_switch_downgrade,
+            allow_switch_downgrade=allow_switch_downgrade,
         )
     if batch_kind == "multidisc" and len(batch) > 1:
         return ingest_multidisc_bundle(
@@ -3004,4 +3098,6 @@ def execute_ingestion_batch(
         keep_source=keep_source,
         platform_hint=platform_hint,
         hold_on_missing_key=hold_on_missing_key,
+        hold_on_switch_downgrade=hold_on_switch_downgrade,
+        allow_switch_downgrade=allow_switch_downgrade,
     )
