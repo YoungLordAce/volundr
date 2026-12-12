@@ -114,7 +114,7 @@ jobs:
             -v "$TMP_DIR/processed:/processed" \
             -v "$TMP_DIR/quarantine:/quarantine" \
             volundr:smoke)"
-          trap 'docker stop "$CID" >/dev/null 2>&1 || true; rm -rf "$TMP_DIR"' EXIT
+          trap 'docker stop "$CID" >/dev/null 2>&1 || true; sudo rm -rf "$TMP_DIR" || true' EXIT
           READY="false"
           for _i in $(seq 1 20); do
             if curl -fsS http://127.0.0.1:18787/api/health | grep -q '"ok":true'; then
@@ -132,7 +132,7 @@ jobs:
           echo "Web UI healthcheck & HTML shell verified!"
           docker stop "$CID" >/dev/null 2>&1 || true
           trap - EXIT
-          rm -rf "$TMP_DIR"
+          sudo rm -rf "$TMP_DIR"
 
       - name: Determine whether to publish
         id: publish_gate
