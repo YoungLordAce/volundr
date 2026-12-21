@@ -530,6 +530,40 @@ class KeysManagerTests(unittest.TestCase):
             self.assertEqual(len(res_tsv.skipped), 1)
             self.assertIn("PS3 NoPayStation .tsv", res_tsv.skipped[0][1])
 
+    def test_find_seven_zip_bin_checks_windows_install_dirs(self) -> None:
+        """
+        Verify `_find_seven_zip_bin()` falls back to standard Windows 7-Zip install directories
+        (e.g. `%ProgramFiles%/7-Zip/7z.exe`) when `tools/7z/` is absent and PATH has no 7z binary.
+        """
+        import os
+        from unittest.mock import patch
+        import src.keys_manager as km
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_repo_file = root / "src" / "keys_manager.py"
+            fake_repo_file.parent.mkdir(parents=True)
+            fake_repo_file.write_text("", encoding="utf-8")
+
+            win_7z = root / "ProgramFiles" / "7-Zip" / "7z.exe"
+            win_7z.parent.mkdir(parents=True)
+            win_7z.write_bytes(b"MZ")
+
+            env_override = {
+                "ProgramFiles": str(root / "ProgramFiles"),
+                "ProgramFiles(x86)": "",
+                "ProgramW6432": "",
+                "LOCALAPPDATA": "",
+            }
+            with (
+                patch.object(km, "__file__", str(fake_repo_file)),
+                patch.object(km.shutil, "which", return_value=None),
+                patch.dict(os.environ, env_override, clear=False),
+            ):
+                found = km._find_seven_zip_bin(project_root=root)
+
+            self.assertEqual(found, win_7z)
+
 
 if __name__ == "__main__":
     unittest.main()

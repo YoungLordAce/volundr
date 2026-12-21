@@ -560,7 +560,11 @@ def create_app(config_path: str | Path, *, auto_watch: bool = False) -> FastAPI:
                 await uf.close()
                 staged.append(target)
 
-            result = import_key_files(staged, cfg.paths.project_root)
+            result = import_key_files(
+                staged,
+                cfg.paths.project_root,
+                seven_zip_bin=cfg.binaries.seven_zip,
+            )
 
         retried_held = 0
         if result.imported:

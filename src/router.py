@@ -2951,7 +2951,7 @@ def ingest_target(
     )
 
     # Auto-install recognized console keys / PS Vita `.tsv` license DBs dropped into `drop/`
-    if src.is_file() and is_recognized_key_or_tsv_drop(src):
+    if src.is_file() and is_recognized_key_or_tsv_drop(src, seven_zip_bin=config.binaries.seven_zip):
         if dry_run:
             return RoutingOutcome(
                 source_path=src,
@@ -2960,7 +2960,11 @@ def ingest_target(
                 keys_installed=(src.name,),
                 user_notices=(f"Recognized console key/license file `{src.name}` — would install into tools/.",),
             )
-        imp = import_key_files([src], config.paths.project_root)
+        imp = import_key_files(
+            [src],
+            config.paths.project_root,
+            seven_zip_bin=config.binaries.seven_zip,
+        )
         if imp.imported:
             installed_labels = tuple(f"{it.label} -> {it.dest_path}" for it in imp.imported)
             post_note = (

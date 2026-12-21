@@ -342,7 +342,10 @@ _KEY_BUNDLE_ARCHIVE_EXTS: frozenset[str] = frozenset({".zip", ".7z", ".rar"})
 
 
 def _find_seven_zip_bin(project_root: Path | None = None) -> Path | None:
-    """Locate bundled `tools/7z/7zz` (or `7z`) or a system `7zz`/`7z`/`7za` binary on PATH."""
+    """
+    Locate bundled `tools/7z/7zz` (or `7z`), a system `7zz`/`7z`/`7za` binary on PATH,
+    or standard Windows 7-Zip installation directories (`C:\\Program Files\\7-Zip\\7z.exe`, etc.).
+    """
     roots: list[Path] = []
     if project_root is not None:
         roots.append(project_root.resolve())
@@ -365,6 +368,28 @@ def _find_seven_zip_bin(project_root: Path | None = None) -> Path | None:
         found = shutil.which(name)
         if found:
             return Path(found)
+
+    # Standard Windows 7-Zip install locations (7-Zip's Windows installer does not add to PATH)
+    win_dirs: list[Path] = []
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
+        val = os.environ.get(env_key)
+        if val:
+            win_dirs.append(Path(val) / "7-Zip")
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        win_dirs.append(Path(local_app) / "Programs" / "7-Zip")
+    if os.name == "nt":
+        win_dirs.extend([Path(r"C:\Program Files\7-Zip"), Path(r"C:\Program Files (x86)\7-Zip")])
+
+    seen_dirs: set[Path] = set()
+    for d in win_dirs:
+        if d in seen_dirs:
+            continue
+        seen_dirs.add(d)
+        for exe_name in ("7zz.exe", "7z.exe", "7za.exe"):
+            cand = d / exe_name
+            if cand.is_file():
+                return cand
     return None
 
 

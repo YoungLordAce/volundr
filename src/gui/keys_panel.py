@@ -55,14 +55,14 @@ class _KeyDropZone(QFrame):
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(4)
 
-        lbl_title = QLabel("Drag & Drop Keys, .tsv Files, or Key .zip Bundles Here")
+        lbl_title = QLabel("Drag & Drop Keys, .tsv Files, or Key Archive Bundles Here")
         lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lbl_title.setStyleSheet("font-weight: 600; color: #e6ebf5; font-size: 13px; border: none;")
         layout.addWidget(lbl_title)
 
         lbl_sub = QLabel(
             "Völundr automatically identifies prod.keys, aes_keys.txt, boot9.bin, seeddb.bin, "
-            "PSV_*.tsv, and PS3 .dkey/.key/Redump Keys .zip bundles and places them into tools/ for you."
+            "PSV_*.tsv, and PS3 .dkey/.key/Redump Keys .zip/.7z/.rar bundles and places them into tools/ for you."
         )
         lbl_sub.setWordWrap(True)
         lbl_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -102,6 +102,7 @@ class KeysImportPanel(QWidget):
         self.config_path = config_path.resolve()
         self.project_root = self.config_path.parent
         self.platform_key = platform_key or detect_platform_key()
+        self._seven_zip_bin: Path | None = None
 
         self._slot_widgets: dict[str, tuple[QLabel, QLabel]] = {}
         self._build_ui()
@@ -124,7 +125,7 @@ class KeysImportPanel(QWidget):
         btn_row.addWidget(self._btn_autodetect)
 
         self._btn_import = QPushButton("Import Files...")
-        self._btn_import.setToolTip("Choose one or more key files, PSV_*.tsv files, or .zip bundles")
+        self._btn_import.setToolTip("Choose one or more key files, PSV_*.tsv files, or .zip/.7z/.rar bundles")
         self._btn_import.clicked.connect(self._browse_any_files)
         btn_row.addWidget(self._btn_import)
 
@@ -184,6 +185,7 @@ class KeysImportPanel(QWidget):
             cfg = load_config(cfg_file, platform_override=self.platform_key)
         except ConfigError:
             cfg = load_config(self.project_root / "config.example.toml", platform_override=self.platform_key)
+        self._seven_zip_bin = cfg.binaries.seven_zip
         return get_key_slot_statuses(cfg)
 
     def refresh_statuses(self) -> None:
@@ -289,11 +291,11 @@ class KeysImportPanel(QWidget):
 
         paths = [d.classified.source_path for d in detected]
         sources_note = ", ".join(f"{d.classified.source_path.name} ({d.emulator})" for d in detected)
-        res = import_key_files(paths, self.project_root)
+        res = import_key_files(paths, self.project_root, seven_zip_bin=self._seven_zip_bin)
         self._apply_import_result(res, prefix=f"Auto-detected from emulators: {sources_note}. ")
 
     def _handle_import_paths(self, paths: list[Path]) -> None:
-        res = import_key_files(paths, self.project_root)
+        res = import_key_files(paths, self.project_root, seven_zip_bin=self._seven_zip_bin)
         self._apply_import_result(res)
 
     def _apply_import_result(self, res: KeyImportResult, *, prefix: str = "") -> None:
