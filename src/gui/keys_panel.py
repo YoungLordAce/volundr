@@ -260,9 +260,9 @@ class KeysImportPanel(QWidget):
     def _browse_any_files(self) -> None:
         chosen, _ = QFileDialog.getOpenFileNames(
             self,
-            "Select Console Keys, PS Vita .tsv Files, or Key .zip Bundles",
+            "Select Console Keys, PS Vita .tsv Files, or Key Archive Bundles",
             str(Path.home() / "Downloads") if (Path.home() / "Downloads").is_dir() else str(Path.home()),
-            "Keys & Licenses (*.keys *.bin *.txt *.tsv *.zip);;All Files (*)",
+            "Keys & Licenses (*.keys *.bin *.txt *.tsv *.dkey *.key *.zip *.7z *.rar);;All Files (*)",
         )
         if chosen:
             self._handle_import_paths([Path(c) for c in chosen])
@@ -320,8 +320,8 @@ class KeysImportPanel(QWidget):
                 "• Switch: prod.keys (or keys.txt)\n"
                 "• 3DS: aes_keys.txt, boot9.bin, seeddb.bin\n"
                 "• PS Vita: PSV_GAMES.tsv, PSV_UPDATES.tsv, PSV_DLCS.tsv\n"
-                "• PS3: *.dkey, *.key, dkeys.txt, or a Redump PS3 Keys .zip pack\n"
-                "• Or a .zip containing any of the above.",
+                "• PS3: *.dkey, *.key, dkeys.txt, or a Redump PS3 Keys .zip/.7z/.rar pack\n"
+                "• Or a .zip/.7z/.rar containing any of the above.",
             )
 
     def _show_keys_help(self) -> None:
@@ -338,9 +338,9 @@ class KeysImportPanel(QWidget):
             "• PlayStation Vita (PSV_GAMES / UPDATES / DLCS .tsv): Only needed for raw .pkg files "
             "that don't include a work.bin license. Standard .vpk and NoNpDrm .zip Vita dumps work "
             "without any .tsv files.\n\n"
-            "• PlayStation 3 (*.dkey / *.key / Redump Keys .zip): Only needed for encrypted Redump "
+            "• PlayStation 3 (*.dkey / *.key / Redump Keys .zip/.7z/.rar): Only needed for encrypted Redump "
             "PS3 .iso dumps. Drop individual .dkey/.key files, a consolidated dkeys.txt, or the full "
-            "Redump PS3 Keys .zip pack directly here.",
+            "Redump PS3 Keys .zip/.7z/.rar pack directly here.",
         )
 
     def _open_tools_folder(self) -> None:

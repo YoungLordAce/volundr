@@ -23,9 +23,11 @@ from src.archive_handler import (
     StagingLock,
     acquire_staging_lock,
     classify_multipart_archive,
+    has_contiguous_multipart_volumes,
     is_archive,
     is_secondary_multipart_volume,
     is_staging_lock_held,
+    strip_archive_suffixes,
 )
 from src.config_loader import (
     ConfigError,
@@ -364,11 +366,12 @@ def probe_target_snapshot(target: Path) -> tuple[bool, tuple[int, int]]:
             return False, (0, 0)
 
         # Multi-volume split archive (`.part01.rar`, `.rar`+`.r00`, `.7z.001`/`.zip.001`):
-        # verify exclusive locks and stability across ALL sibling volume parts!
+        # verify at least 2 contiguous volumes exist (so `.part1.rar` / `.7z.001` waits for
+        # `.part2.rar` / `.002` and any gap volume to arrive) and check exclusive locks + stability!
         mp = classify_multipart_archive(target)
         if mp is not None:
             primary_vol, all_parts = mp
-            if primary_vol != target.resolve() or not all_parts:
+            if primary_vol != target.resolve() or not has_contiguous_multipart_volumes(all_parts):
                 return False, (0, 0)
             return _verify_all_parts_unlocked(all_parts)
 
@@ -833,6 +836,7 @@ def expand_dropped_paths(
     batches: list[tuple[str, list[Path], str | None]] = []
     top_keys: list[Path] = []
     top_roms: list[Path] = []
+    seen_top_roms: set[Path] = set()
     top_dirs: list[Path] = []
 
     for p in dropped_paths:
@@ -845,8 +849,21 @@ def expand_dropped_paths(
                 continue
             if is_recognized_key_or_tsv_drop(p):
                 top_keys.append(p.resolve())
-            else:
-                top_roms.append(p.resolve())
+                continue
+            resolved = p.resolve()
+            owner_desc = find_claiming_descriptor_in_dir(p, p.parent)
+            if owner_desc is not None:
+                if owner_desc.is_file():
+                    target = owner_desc.resolve()
+                    if target not in seen_top_roms:
+                        seen_top_roms.add(target)
+                        top_roms.append(target)
+                continue
+            if is_secondary_multipart_volume(p):
+                continue
+            if resolved not in seen_top_roms:
+                seen_top_roms.add(resolved)
+                top_roms.append(resolved)
 
     for kp in top_keys:
         batches.append(("single", [kp], None))
@@ -1162,14 +1179,14 @@ class PipelineWatcher:
             if u_info.family_ids:
                 remaining_untagged_switch.append((u_path, u_info))
                 continue
-            raw_u_name = u_path.name if u_path.is_dir() else u_path.stem
+            raw_u_name = u_path.name if u_path.is_dir() else strip_archive_suffixes(u_path.name)
             u_stem = sanitize_rom_stem(raw_u_name).lower()
             u_key = _normalize_switch_title_key(raw_u_name)
             matched_fam: str | None = None
             if u_stem or u_key:
                 for fam_id, bucket_pairs in switch_buckets.items():
                     for bp, _ in bucket_pairs:
-                        b_raw = bp.name if bp.is_dir() else bp.stem
+                        b_raw = bp.name if bp.is_dir() else strip_archive_suffixes(bp.name)
                         if u_stem and sanitize_rom_stem(b_raw).lower() == u_stem:
                             matched_fam = fam_id
                             break
@@ -1202,7 +1219,7 @@ class PipelineWatcher:
 
         untagged_hold_keys: set[str] = set()
         for u_path, _ in remaining_untagged_switch:
-            raw_u_name = u_path.name if u_path.is_dir() else u_path.stem
+            raw_u_name = u_path.name if u_path.is_dir() else strip_archive_suffixes(u_path.name)
             u_key = _normalize_switch_title_key(raw_u_name) or u_path.name.lower()
             untagged_hold_keys.add(u_key)
             if active_downloads:
@@ -1304,7 +1321,7 @@ class PipelineWatcher:
                 else:
                     title_hints: list[str] = []
                     for p_item, _ in pairs:
-                        raw_item_name = p_item.name if p_item.is_dir() else p_item.stem
+                        raw_item_name = p_item.name if p_item.is_dir() else strip_archive_suffixes(p_item.name)
                         cleaned_hint = sanitize_rom_stem(raw_item_name)
                         if cleaned_hint and cleaned_hint not in title_hints:
                             title_hints.append(cleaned_hint)

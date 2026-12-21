@@ -3,6 +3,18 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [1.1.1] - 2026-12-21
+
+### Fixed
+- **Multi-Part Split Switch Updates in Drop Zone & Auto Forge (`src/switch_bundler.py`, `src/watcher.py`, `src/archive_handler.py`, `src/router.py`, `tests/test_switch_bundler.py`):**
+  - Updated `probe_switch_source()` to skip secondary multi-volume archive parts (`.part2.rar`, `.r00`, `.7z.002`) for both files and directory children so folders containing split Switch updates route through `ingest_switch_bundle()` and watcher family bundling instead of falling through.
+  - Updated `expand_dropped_paths()` to collapse dropped secondary multi-volume parts and companion tracks onto their owning primary target, preventing `.part2.rar` / `.7z.002` from queuing as separate failing jobs.
+  - Added `has_contiguous_multipart_volumes()` in `probe_target_snapshot()` so Auto Forge waits until at least 2 contiguous volumes are present before forging a split archive, and stopped `_probe_switch_file_cached()` from caching transient `ArchiveError` failures as `None` when volume 1 arrives before volume 2.
+  - Switched Switch title-stem matching and NAS donor hints to `strip_archive_suffixes()` so `.part1` / `.7z` suffixes never pollute title lookups.
+- **Redump PS3 Keys `.7z`/`.rar` Bundle Import & Bulk Loose `.key` Consolidation (`src/keys_manager.py`, `src/gui/keys_panel.py`, `src/gui/dialogs.py`, `tests/test_keys_manager.py`):**
+  - Added `.7z` and `.rar` key-bundle support to `is_recognized_key_or_tsv_drop()` and `import_key_files()` (with Zip-Slip validation via bundled/system `7z`), consolidating bulk Redump PS3 `.key`/`.dkey` packs (such as `REDUMP_KEY.7z`) directly into `tools/ps3/dkeys/dkeys.txt` in one atomic write.
+  - Added bulk loose `.dkey`/`.key` consolidation (`>= 10` files) into `tools/ps3/dkeys/dkeys.txt`, updated GUI key file picker filters/hints to include `*.dkey *.key *.zip *.7z *.rar`, and added a clear skip explanation when a PS3 NoPayStation `.tsv` (PSN RAP database) is dropped instead of Redump disc keys.
+
 ## [1.1.0] - 2026-12-12
 
 ### Added

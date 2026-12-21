@@ -13,7 +13,13 @@ import tempfile
 from typing import BinaryIO
 import zipfile
 
-from src.archive_handler import ArchiveError, is_archive, list_archive_entries
+from src.archive_handler import (
+    ArchiveError,
+    is_archive,
+    is_secondary_multipart_volume,
+    list_archive_entries,
+    strip_archive_suffixes,
+)
 from src.constants import (
     is_ignored_metadata_file as _is_ignored_metadata_file,
     is_ignored_metadata_name as _is_ignored_metadata_name,
@@ -997,10 +1003,10 @@ def _probe_switch_file_cached(
 
     # 2. Archive (`.zip`, `.7z`, `.rar`)
     if is_archive(resolved_path):
-        try:
-            entries = list_archive_entries(resolved_path, seven_zip_bin)
-        except ArchiveError:
-            return None
+        # Let ArchiveError propagate out of the LRU cache so a transient incomplete
+        # multi-volume archive (e.g. `.7z.001` before `.002` arrives) never poisons
+        # the cache with `None` once the remaining volumes appear.
+        entries = list_archive_entries(resolved_path, seven_zip_bin)
 
         actionable = [
             e for e in entries
@@ -1114,6 +1120,8 @@ def probe_switch_source(path: Path, config: PipelineConfig) -> SwitchSourceInfo 
 
     # 1 & 2. Loose Switch package or Archive (cached by `(resolved_path, mtime_ns, size)`)
     if path.is_file():
+        if is_secondary_multipart_volume(path):
+            return None
         ext = path.suffix.lower()
         if ext not in SWITCH_PACKAGE_EXTENSIONS and not is_archive(path):
             return None
@@ -1124,13 +1132,16 @@ def probe_switch_source(path: Path, config: PipelineConfig) -> SwitchSourceInfo 
             return None
         sw_keys = config.binaries.squirrel_keys
         resolved_keys = sw_keys.resolve() if sw_keys is not None and sw_keys.is_file() else None
-        info = _probe_switch_file_cached(
-            resolved,
-            st.st_mtime_ns,
-            st.st_size,
-            config.binaries.seven_zip,
-            resolved_keys,
-        )
+        try:
+            info = _probe_switch_file_cached(
+                resolved,
+                st.st_mtime_ns,
+                st.st_size,
+                config.binaries.seven_zip,
+                resolved_keys,
+            )
+        except ArchiveError:
+            return None
         if info is not None and info.path != path:
             return replace(info, path=path)
         return info
@@ -1145,6 +1156,8 @@ def probe_switch_source(path: Path, config: PipelineConfig) -> SwitchSourceInfo 
         sub_infos: list[SwitchSourceInfo] = []
         for child in children:
             if _is_ignored_metadata_file(child):
+                continue
+            if is_secondary_multipart_volume(child):
                 continue
             ext = child.suffix.lower()
             if ext in _SWITCH_IGNORED_SIDECARS:
@@ -1244,7 +1257,7 @@ def group_candidates_with_switch_families(
         # Hard veto: NEVER title-match a candidate that already has known family_ids!
         if info is None or info.primary_family_id is not None or info.family_ids:
             continue
-        raw_cand_name = cand.name if cand.is_dir() else cand.stem
+        raw_cand_name = cand.name if cand.is_dir() else strip_archive_suffixes(cand.name)
         cand_stem = sanitize_rom_stem(raw_cand_name).lower()
         cand_key = _normalize_switch_title_key(raw_cand_name)
         if not cand_stem and not cand_key:
@@ -1252,7 +1265,7 @@ def group_candidates_with_switch_families(
         for fam_id, bucket_members in family_buckets.items():
             matched = False
             for m in bucket_members:
-                m_raw = m.path.name if m.path.is_dir() else m.path.stem
+                m_raw = m.path.name if m.path.is_dir() else strip_archive_suffixes(m.path.name)
                 if sanitize_rom_stem(m_raw).lower() == cand_stem:
                     matched = True
                     break

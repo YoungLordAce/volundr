@@ -528,7 +528,7 @@ class _KeyFileDropZone(QFrame):
         self._lbl_title.setStyleSheet("font-weight: 700; font-size: 13px; color: #e2e8f0; border: none;")
         self._lbl_sub = QLabel(
             "Supports PSV_GAMES.tsv, PSV_UPDATES.tsv, PSV_DLCS.tsv, boot9.bin, aes_keys.txt, "
-            "seeddb.bin, prod.keys, *.dkey, *.key, dkeys.txt, or .zip bundles"
+            "seeddb.bin, prod.keys, *.dkey, *.key, dkeys.txt, or .zip/.7z/.rar bundles"
         )
         self._lbl_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._lbl_sub.setWordWrap(True)
@@ -685,7 +685,7 @@ class MissingKeyDialog(QDialog):
             self,
             "Select Console Key, License .tsv, or PS3 Disc Key File(s)",
             str(Path.home()),
-            "Keys & Licenses (*.keys *.txt *.bin *.tsv *.dkey *.key *.zip);;All Files (*.*)",
+            "Keys & Licenses (*.keys *.txt *.bin *.tsv *.dkey *.key *.zip *.7z *.rar);;All Files (*.*)",
         )
         if files:
             self._import_and_retry([Path(f) for f in files])

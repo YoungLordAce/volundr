@@ -21,10 +21,11 @@ import shutil
 import tempfile
 import zipfile
 
-from src.archive_handler import ArchiveEntry, ArchiveError, validate_safe_entries
+from src.archive_handler import ArchiveEntry, ArchiveError, list_archive_entries, validate_safe_entries
 from src.constants import PS3_DKEY_EXTENSIONS, is_ignored_metadata_file, is_ignored_metadata_name
 from src.models import PipelineConfig
 from src.ps3_decrypt import is_valid_dkey_file, read_dkey_file
+from src.runner import run_capture
 
 # Canonical destinations inside `<project_root>/tools/`
 SWITCH_KEYS_RELPATH = Path("tools/nscb/ztools/prod.keys")
@@ -163,6 +164,21 @@ def _looks_like_psvita_tsv(file_path: Path) -> bool:
     return ("zrif" in header and ("title id" in header or "content id" in header)) or (
         _PSV_TSV_NAME_RE.match(file_path.name) is not None and "title id" in header
     )
+
+
+def _looks_like_ps3_nopaystation_tsv(file_path: Path) -> bool:
+    """Detect a NoPayStation PS3 `.tsv` (PSN `.pkg`/RAP table, not PS3 Redump disc `.dkey`s)."""
+    if file_path.suffix.lower() != ".tsv":
+        return False
+    try:
+        with file_path.open("rb") as fh:
+            first_line = fh.readline(4096)
+    except OSError:
+        return False
+    if b"\t" not in first_line:
+        return False
+    header = first_line.decode("utf-8", errors="ignore").lower()
+    return "rap" in header and "zrif" not in header and ("title id" in header or "content id" in header)
 
 
 def classify_key_or_tsv_file(file_path: Path) -> ClassifiedKeyFile | None:
@@ -322,6 +338,69 @@ def _merge_ps3_keys_into_index(entries: dict[str, str], index_path: Path) -> int
     return len(existing)
 
 
+_KEY_BUNDLE_ARCHIVE_EXTS: frozenset[str] = frozenset({".zip", ".7z", ".rar"})
+
+
+def _find_seven_zip_bin(project_root: Path | None = None) -> Path | None:
+    """Locate bundled `tools/7z/7zz` (or `7z`) or a system `7zz`/`7z`/`7za` binary on PATH."""
+    roots: list[Path] = []
+    if project_root is not None:
+        roots.append(project_root.resolve())
+    repo_root = Path(__file__).resolve().parent.parent
+    if repo_root not in roots:
+        roots.append(repo_root)
+    for root in roots:
+        for rel in (
+            "tools/7z/7zz.exe",
+            "tools/7z/7zz",
+            "tools/7z/7z.exe",
+            "tools/7z/7z",
+            "tools/7z/7za.exe",
+            "tools/7z/7za",
+        ):
+            cand = root / rel
+            if cand.is_file():
+                return cand
+    for name in ("7zz", "7z", "7za"):
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+    return None
+
+
+def _are_key_only_archive_entries(entries: list[tuple[str, int]]) -> bool:
+    """Return True if `(path, size)` archive file entries look solely like console key/TSV files."""
+    if not entries:
+        return False
+
+    recognized_names = {"prod.keys", "keys.txt", "boot9.bin", "aes_keys.txt", "seeddb.bin", "dkeys.txt"}
+    # Bulk Redump PS3 Keys `.zip`/`.7z`/`.rar` packs contain thousands of 16-byte `.key`/`.dkey` files
+    all_ps3_keys = all(
+        PurePosixPath(path).name.lower().endswith((".dkey", ".key", ".txt", ".md", ".url", ".nfo"))
+        and size <= 512
+        for path, size in entries
+    ) and any(
+        PurePosixPath(path).name.lower().endswith((".dkey", ".key"))
+        for path, _size in entries
+    )
+    if all_ps3_keys and len(entries) <= 25000:
+        return True
+
+    if len(entries) > 25:
+        return False
+
+    found_key_like = False
+    for path, _size in entries:
+        leaf = PurePosixPath(path).name.lower()
+        if leaf in recognized_names or leaf.endswith((".tsv", ".dkey", ".key")):
+            found_key_like = True
+        elif leaf.endswith((".txt", ".md", ".url", ".nfo")):
+            continue  # Readme/notes alongside keys are fine
+        else:
+            return False
+    return found_key_like
+
+
 def _is_key_only_zip(zip_path: Path) -> bool:
     """
     Return True if `zip_path` is a `.zip` archive whose meaningful entries look solely
@@ -334,8 +413,9 @@ def _is_key_only_zip(zip_path: Path) -> bool:
         if zip_path.stat().st_size > 32 * 1024 * 1024:
             return False  # Key/TSV bundles are tiny; never peek multi-GB ROM zips here
         with zipfile.ZipFile(zip_path, "r") as zf:
-            file_infos = [
-                info for info in zf.infolist()
+            entries = [
+                (info.filename, info.file_size)
+                for info in zf.infolist()
                 if not info.is_dir()
                 and not is_ignored_metadata_name(PurePosixPath(info.filename).name)
                 and not info.filename.startswith("__MACOSX/")
@@ -343,48 +423,49 @@ def _is_key_only_zip(zip_path: Path) -> bool:
     except (OSError, zipfile.BadZipFile):
         return False
 
-    if not file_infos:
+    return _are_key_only_archive_entries(entries)
+
+
+def _is_key_only_7z_or_rar(archive_path: Path, seven_zip_bin: Path | None = None) -> bool:
+    """Return True if a small `.7z`/`.rar` archive contains solely console key/TSV files."""
+    if not archive_path.is_file() or archive_path.suffix.lower() not in (".7z", ".rar"):
         return False
-
-    recognized_names = {"prod.keys", "keys.txt", "boot9.bin", "aes_keys.txt", "seeddb.bin", "dkeys.txt"}
-    # Bulk Redump PS3 Keys `.zip` packs contain thousands of 16-byte `.key`/`.dkey` files
-    all_ps3_keys = all(
-        PurePosixPath(info.filename).name.lower().endswith((".dkey", ".key", ".txt", ".md", ".url", ".nfo"))
-        and info.file_size <= 512
-        for info in file_infos
-    ) and any(
-        PurePosixPath(info.filename).name.lower().endswith((".dkey", ".key"))
-        for info in file_infos
-    )
-    if all_ps3_keys and len(file_infos) <= 25000:
-        return True
-
-    if len(file_infos) > 25:
-        return False
-
-    found_key_like = False
-    for info in file_infos:
-        leaf = PurePosixPath(info.filename).name.lower()
-        if leaf in recognized_names or leaf.endswith((".tsv", ".dkey", ".key")):
-            found_key_like = True
-        elif leaf.endswith((".txt", ".md", ".url", ".nfo")):
-            continue  # Readme/notes alongside keys are fine
-        else:
+    try:
+        if archive_path.stat().st_size > 32 * 1024 * 1024:
             return False
-    return found_key_like
+    except OSError:
+        return False
+    sz_bin = seven_zip_bin or _find_seven_zip_bin()
+    if sz_bin is None:
+        return False
+    try:
+        raw_entries = list_archive_entries(archive_path, sz_bin)
+    except ArchiveError:
+        return False
+    entries = [
+        (e.path, e.size)
+        for e in raw_entries
+        if not e.is_dir
+        and not is_ignored_metadata_name(PurePosixPath(e.path).name)
+        and not e.path.startswith("__MACOSX/")
+    ]
+    return _are_key_only_archive_entries(entries)
 
 
-def is_recognized_key_or_tsv_drop(path: Path) -> bool:
+def is_recognized_key_or_tsv_drop(path: Path, seven_zip_bin: Path | None = None) -> bool:
     """
     Fast check used by `router.py` / `watcher.py` to detect when a user drops a console key,
-    `.tsv` license DB, or small key-only `.zip` bundle directly into `drop/`.
+    `.tsv` license DB, or small key-only `.zip`/`.7z`/`.rar` bundle directly into `drop/`.
     """
     if not path.is_file():
         return False
     if classify_key_or_tsv_file(path) is not None:
         return True
-    if path.suffix.lower() == ".zip":
+    ext = path.suffix.lower()
+    if ext == ".zip":
         return _is_key_only_zip(path)
+    if ext in (".7z", ".rar"):
+        return _is_key_only_7z_or_rar(path, seven_zip_bin=seven_zip_bin)
     return False
 
 
@@ -453,10 +534,40 @@ def _extract_safe_zip_for_keys(zip_path: Path, extract_dir: Path) -> list[Path]:
     return extracted
 
 
-def import_key_files(paths: list[Path], project_root: Path) -> KeyImportResult:
+def _extract_safe_7z_for_keys(archive_path: Path, extract_dir: Path, seven_zip_bin: Path) -> list[Path]:
+    entries = list_archive_entries(archive_path, seven_zip_bin)
+    validate_safe_entries(entries, extract_dir)
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        str(seven_zip_bin),
+        "x",
+        "-y",
+        "-sccUTF-8",
+        f"-o{extract_dir}",
+        str(archive_path),
+    ]
+    proc = run_capture(cmd, timeout=180.0)
+    if proc.returncode != 0:
+        detail = ((proc.stderr if isinstance(proc.stderr, str) else "") or (proc.stdout if isinstance(proc.stdout, str) else "")).strip()
+        raise ArchiveError(f"`7z x` failed on `{archive_path.name}` (exit {proc.returncode}): {detail}")
+    return [
+        f for f in sorted(extract_dir.rglob("*"))
+        if f.is_file()
+        and not is_ignored_metadata_file(f)
+        and "__MACOSX" not in f.relative_to(extract_dir).parts
+    ]
+
+
+def import_key_files(
+    paths: list[Path],
+    project_root: Path,
+    *,
+    seven_zip_bin: Path | None = None,
+) -> KeyImportResult:
     """
-    Validate and import any mix of loose key/TSV files and `.zip` bundles into
-    `<project_root>/tools/`, auto-syncing `prod.keys` -> `keys.txt` for Switch.
+    Validate and import any mix of loose key/TSV files and `.zip`/`.7z`/`.rar` bundles into
+    `<project_root>/tools/`, auto-syncing `prod.keys` -> `keys.txt` for Switch and consolidating
+    bulk Redump PS3 `.dkey`/`.key` packs into `tools/ps3/dkeys/dkeys.txt`.
     """
     root = project_root.resolve()
     imported: list[ImportedKeyItem] = []
@@ -467,12 +578,13 @@ def import_key_files(paths: list[Path], project_root: Path) -> KeyImportResult:
         tmp_root = Path(tmp_dir)
         candidates: list[tuple[Path, str]] = []  # (path_on_disk, display_source_name)
 
-        for raw_p in paths:
+        for arc_idx, raw_p in enumerate(paths):
             p = raw_p.expanduser().resolve()
             if not p.is_file():
                 errors.append((raw_p.name, "File does not exist"))
                 continue
-            if p.suffix.lower() == ".zip":
+            ext = p.suffix.lower()
+            if ext == ".zip":
                 # Fast path: bulk Redump PS3 Keys `.zip` (e.g. 4,460 `.key`/`.dkey` files) ->
                 # consolidate directly in memory into `tools/ps3/dkeys/dkeys.txt` in one atomic write!
                 bulk_ps3_keys: dict[str, str] = {}
@@ -516,7 +628,7 @@ def import_key_files(paths: list[Path], project_root: Path) -> KeyImportResult:
                         errors.append((p.name, f"Failed writing PS3 dkeys.txt: {exc}"))
                     continue
 
-                sub = tmp_root / f"arc_{len(candidates)}"
+                sub = tmp_root / f"arc_{arc_idx}"
                 sub.mkdir(parents=True, exist_ok=True)
                 try:
                     extracted = _extract_safe_zip_for_keys(p, sub)
@@ -529,17 +641,112 @@ def import_key_files(paths: list[Path], project_root: Path) -> KeyImportResult:
                         candidates.append((inner, f"{p.name}/{inner.name}"))
                         found_any = True
                 if not found_any:
-                    skipped.append((p.name, "No recognized console key, PSV_*.tsv, or PS3 .dkey/.key files found inside zip"))
+                    skipped.append((p.name, "No recognized console key, PSV_*.tsv, or PS3 .dkey/.key files found inside archive"))
+            elif ext in (".7z", ".rar"):
+                sz_bin = seven_zip_bin or _find_seven_zip_bin(root)
+                if sz_bin is None:
+                    errors.append((p.name, f"7z binary not found; cannot extract `{ext}` key bundle"))
+                    continue
+                sub = tmp_root / f"arc_{arc_idx}"
+                try:
+                    extracted = _extract_safe_7z_for_keys(p, sub, sz_bin)
+                except (ArchiveError, OSError) as exc:
+                    errors.append((p.name, f"Could not read {ext} archive: {exc}"))
+                    continue
+
+                key_files = [
+                    f for f in extracted
+                    if f.suffix.lower() in PS3_DKEY_EXTENSIONS
+                    and f.stat().st_size <= 512
+                ]
+                bulk_ps3_keys = {}
+                if len(key_files) >= 10:
+                    for kf in key_files:
+                        try:
+                            key_hex = _parse_dkey_bytes(kf.read_bytes())
+                        except OSError:
+                            key_hex = None
+                        if key_hex:
+                            stem = kf.stem.strip()
+                            if stem:
+                                bulk_ps3_keys[stem] = key_hex
+
+                found_any = False
+                if bulk_ps3_keys:
+                    try:
+                        dkeys_txt = (root / PS3_DKEYS_RELDIR / "dkeys.txt").resolve()
+                        _merge_ps3_keys_into_index(bulk_ps3_keys, dkeys_txt)
+                        imported.append(
+                            ImportedKeyItem(
+                                kind=KEY_KIND_PS3_DKEY,
+                                source_name=p.name,
+                                dest_path=dkeys_txt,
+                                label=f"PS3 Redump Disc Keys ({len(bulk_ps3_keys):,} keys -> dkeys.txt)",
+                            )
+                        )
+                        found_any = True
+                    except OSError as exc:
+                        errors.append((p.name, f"Failed writing PS3 dkeys.txt: {exc}"))
+
+                key_file_set = set(key_files) if bulk_ps3_keys else set()
+                for inner in extracted:
+                    if inner in key_file_set:
+                        continue
+                    if classify_key_or_tsv_file(inner) is not None:
+                        candidates.append((inner, f"{p.name}/{inner.name}"))
+                        found_any = True
+                if not found_any:
+                    skipped.append((p.name, f"No recognized console key, PSV_*.tsv, or PS3 .dkey/.key files found inside {ext} archive"))
             else:
                 candidates.append((p, p.name))
 
+        # Bulk loose `.dkey`/`.key` consolidation (e.g. user extracted a Redump pack and selected all files)
+        loose_ps3_cands = [
+            (cand_path, display_name)
+            for cand_path, display_name in candidates
+            if cand_path.suffix.lower() in PS3_DKEY_EXTENSIONS and is_valid_dkey_file(cand_path)
+        ]
+        bulk_loose_set: set[Path] = set()
+        if len(loose_ps3_cands) >= 10:
+            bulk_loose_keys: dict[str, str] = {}
+            for cand_path, _ in loose_ps3_cands:
+                key_hex = read_dkey_file(cand_path)
+                if key_hex:
+                    stem = cand_path.stem.strip()
+                    if stem:
+                        bulk_loose_keys[stem] = key_hex
+                        bulk_loose_set.add(cand_path)
+            if bulk_loose_keys:
+                try:
+                    dkeys_txt = (root / PS3_DKEYS_RELDIR / "dkeys.txt").resolve()
+                    _merge_ps3_keys_into_index(bulk_loose_keys, dkeys_txt)
+                    imported.append(
+                        ImportedKeyItem(
+                            kind=KEY_KIND_PS3_DKEY,
+                            source_name=f"{len(bulk_loose_keys):,} .dkey/.key files",
+                            dest_path=dkeys_txt,
+                            label=f"PS3 Redump Disc Keys ({len(bulk_loose_keys):,} keys -> dkeys.txt)",
+                        )
+                    )
+                except OSError as exc:
+                    errors.append(("dkeys.txt", f"Failed writing PS3 dkeys.txt: {exc}"))
+                    bulk_loose_set.clear()
+
         for cand_path, display_name in candidates:
+            if cand_path in bulk_loose_set:
+                continue
             classified = classify_key_or_tsv_file(cand_path)
             if classified is None:
-                skipped.append((
-                    display_name,
-                    "Not a recognized key or license file (expected prod.keys, aes_keys.txt, boot9.bin, seeddb.bin, PSV_*.tsv, or PS3 .dkey/.key/dkeys.txt)",
-                ))
+                if _looks_like_ps3_nopaystation_tsv(cand_path):
+                    skipped.append((
+                        display_name,
+                        "PS3 NoPayStation .tsv (PSN RAP database) is not used for PS3 Redump ISO decryption — import Redump PS3 Disc Keys (.dkey/.key/.zip/.7z/.rar or dkeys.txt) instead.",
+                    ))
+                else:
+                    skipped.append((
+                        display_name,
+                        "Not a recognized key or license file (expected prod.keys, aes_keys.txt, boot9.bin, seeddb.bin, PSV_*.tsv, or PS3 .dkey/.key/dkeys.txt)",
+                    ))
                 continue
             try:
                 item = _install_classified(classified, root)
@@ -747,7 +954,7 @@ def get_key_slot_statuses(config: PipelineConfig) -> tuple[KeySlotStatus, ...]:
         ps3_installed = False
         ps3_state = "optional"
         ps3_badge = "Optional"
-        ps3_detail = "Not imported yet (drop Redump PS3 Keys .zip, .dkey/.key files, or dkeys.txt)"
+        ps3_detail = "Not imported yet (drop Redump PS3 Keys .zip/.7z/.rar, .dkey/.key files, or dkeys.txt)"
 
     return (
         KeySlotStatus(
@@ -757,7 +964,7 @@ def get_key_slot_statuses(config: PipelineConfig) -> tuple[KeySlotStatus, ...]:
             installed=sw_path is not None,
             detail=f"Ready ({sw_path.name})" if sw_path else "Not imported yet",
             benefit="Merges Base Game + Updates + DLC into one clean .xci when dropped together.",
-            file_filter="Switch Keys (prod.keys keys.txt *.zip);;All Files (*)",
+            file_filter="Switch Keys (prod.keys keys.txt *.zip *.7z *.rar);;All Files (*)",
             state="ready" if sw_path is not None else "missing",
             badge_text="Ready ✓" if sw_path is not None else "Missing",
         ),
@@ -768,7 +975,7 @@ def get_key_slot_statuses(config: PipelineConfig) -> tuple[KeySlotStatus, ...]:
             installed=ctr_installed,
             detail=ctr_detail,
             benefit="Decrypts encrypted .3ds & eShop .cia games (boot9.bin covers all keys; decrypted .3ds/.cci work without keys).",
-            file_filter="3DS Keys (boot9.bin aes_keys.txt *.zip);;All Files (*)",
+            file_filter="3DS Keys (boot9.bin aes_keys.txt *.zip *.7z *.rar);;All Files (*)",
             state=ctr_state,
             badge_text=ctr_badge,
         ),
@@ -779,7 +986,7 @@ def get_key_slot_statuses(config: PipelineConfig) -> tuple[KeySlotStatus, ...]:
             installed=seed_path is not None,
             detail=f"Ready ({seed_path.name})" if seed_path else "Not imported yet",
             benefit="Only needed for newer (9.6+) encrypted eShop .cia games to convert to .cci.",
-            file_filter="3DS SeedDB (seeddb.bin *.zip);;All Files (*)",
+            file_filter="3DS SeedDB (seeddb.bin *.zip *.7z *.rar);;All Files (*)",
             state="ready" if seed_path is not None else "optional",
             badge_text="Ready ✓" if seed_path is not None else "Optional",
         ),
@@ -790,18 +997,18 @@ def get_key_slot_statuses(config: PipelineConfig) -> tuple[KeySlotStatus, ...]:
             installed=vita_installed,
             detail=vita_detail,
             benefit="Only needed for raw .pkg files without work.bin (.vpk & NoNpDrm .zip work without .tsv).",
-            file_filter="PS Vita License DB (*.tsv *.zip);;All Files (*)",
+            file_filter="PS Vita License DB (*.tsv *.zip *.7z *.rar);;All Files (*)",
             state=vita_state,
             badge_text=vita_badge,
         ),
         KeySlotStatus(
             slot_id=KEY_KIND_PS3_DKEY,
             console="PlayStation 3",
-            file_hint="*.dkey / *.key / Redump Keys .zip",
+            file_hint="*.dkey / *.key / Redump Keys .zip/.7z/.rar",
             installed=ps3_installed,
             detail=ps3_detail,
             benefit="Decrypts encrypted Redump PS3 .iso images into emulator-ready .iso, JB folder, or .chd (decrypted ISOs & JB folders work without keys).",
-            file_filter="PS3 Disc Keys (*.dkey *.key dkeys.txt *.zip);;All Files (*)",
+            file_filter="PS3 Disc Keys (*.dkey *.key dkeys.txt *.zip *.7z *.rar);;All Files (*)",
             state=ps3_state,
             badge_text=ps3_badge,
         ),

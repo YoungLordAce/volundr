@@ -2069,7 +2069,7 @@ def ingest_switch_bundle(
 
     from src.switch_bundler import _normalize_switch_title_key
 
-    primary_raw_name = srcs[0].name if srcs[0].is_dir() else srcs[0].stem
+    primary_raw_name = srcs[0].name if srcs[0].is_dir() else strip_archive_suffixes(srcs[0].name)
 
     # Fast pre-extraction guard: if sources contain ONLY Updates/DLCs and NAS has no Base donor, defer!
     if (

@@ -1149,6 +1149,124 @@ class SwitchBundlerTests(unittest.TestCase):
             self.assertTrue(shortened.name.startswith("01_"))
             self.assertTrue(shortened.name.endswith(".nsp"))
 
+    def test_multipart_switch_update_drop_folder_watcher_and_cache_resilience(self) -> None:
+        """
+        Regression test for split multi-volume Switch updates (`.part1.rar`/`.part2.rar` and
+        `.7z.001`/`.7z.002`) across Drop Zone (`expand_dropped_paths`), folder drops
+        (`probe_switch_source` on a directory), Auto Forge stability (`probe_target_snapshot`),
+        and LRU cache resilience when volume 1 arrives before volume 2.
+        """
+        import subprocess
+        from src.router import ingest_target
+        from src.watcher import expand_dropped_paths, probe_target_snapshot
+
+        seven_zip = self.base_config.binaries.seven_zip
+        if not seven_zip:
+            self.skipTest("Requires 7z")
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            root = Path(tmp_root)
+            cfg = self._make_isolated_config(root)
+            drop = cfg.paths.watch_dir
+            nas_switch = cfg.paths.library_root / "switch"
+            drop.mkdir(parents=True, exist_ok=True)
+            nas_switch.mkdir(parents=True, exist_ok=True)
+
+            # 1. `probe_target_snapshot` must wait while `.part1.rar` is missing `.part2.rar`,
+            #    and `expand_dropped_paths` must collapse dropped `.part1.rar` + `.part2.rar`.
+            rar_dir = root / "downloads"
+            rar_dir.mkdir()
+            rar_p1 = rar_dir / "My Time at Sandrock Update.part1.rar"
+            rar_p2 = rar_dir / "My Time at Sandrock Update.part2.rar"
+            rar_p1.write_bytes(b"Rar!\x1a\x07\x00" + b"A" * 128)
+
+            ready_missing_p2, _ = probe_target_snapshot(rar_p1)
+            self.assertFalse(ready_missing_p2, "Primary `.part1.rar` must wait until `.part2.rar` arrives")
+
+            rar_p2.write_bytes(b"B" * 128)
+            ready_both, sig_both = probe_target_snapshot(rar_p1)
+            self.assertTrue(ready_both)
+            self.assertEqual(sig_both[0], 2)
+
+            batches_both = expand_dropped_paths([rar_p1, rar_p2], cfg)
+            self.assertEqual(len(batches_both), 1)
+            self.assertEqual(batches_both[0][1], [rar_p1.resolve()])
+
+            batches_p2_only = expand_dropped_paths([rar_p2], cfg)
+            self.assertEqual(len(batches_p2_only), 1)
+            self.assertEqual(batches_p2_only[0][1], [rar_p1.resolve()])
+
+            orphan_p2 = root / "orphan_dir" / "Orphan.part2.rar"
+            orphan_p2.parent.mkdir()
+            orphan_p2.write_bytes(b"C" * 64)
+            self.assertEqual(expand_dropped_paths([orphan_p2], cfg), [])
+
+            # 2. Real split `.7z.001` + `.7z.002` Switch Update: verify no LRU cache poisoning
+            #    when `.7z.001` is probed before `.7z.002` arrives, and verify folder probing + merge.
+            upd_folder = drop / "SandrockUpdate"
+            upd_folder.mkdir()
+            src_upd_nsp = root / "My Time at Sandrock [0100123456780800][v131072].nsp"
+            # Make payload > 8 KiB so `7z -v4k` splits cleanly into `.7z.001` + `.7z.002`
+            pfs0 = _build_minimal_pfs0_with_tik("01001234567808000000000000000000")
+            src_upd_nsp.write_bytes(pfs0 + (b"\x55" * 10240))
+
+            split_base = upd_folder / "My Time at Sandrock Update v131072.7z"
+            subprocess.run(
+                [str(seven_zip), "a", "-mx=0", "-v4k", "-y", str(split_base), str(src_upd_nsp)],
+                check=True,
+                capture_output=True,
+            )
+            part1 = upd_folder / "My Time at Sandrock Update v131072.7z.001"
+            part2 = upd_folder / "My Time at Sandrock Update v131072.7z.002"
+            self.assertTrue(part1.is_file())
+            self.assertTrue(part2.is_file())
+
+            # Temporarily hide `.002` and probe `.001`: must return None WITHOUT poisoning cache!
+            hidden_p2 = root / "hidden_part2"
+            part2.rename(hidden_p2)
+            self.assertIsNone(probe_switch_source(part1, cfg))
+            self.assertFalse(probe_target_snapshot(part1)[0])
+
+            # Restore `.002`: probing `.001` AND the parent folder must both succeed immediately!
+            hidden_p2.rename(part2)
+            self.assertTrue(probe_target_snapshot(part1)[0])
+            self.assertIsNone(probe_switch_source(part2, cfg))
+
+            info_p1 = probe_switch_source(part1, cfg)
+            self.assertIsNotNone(info_p1)
+            assert info_p1 is not None
+            self.assertEqual(info_p1.primary_family_id, "0100123456780000")
+            self.assertEqual(info_p1.roles, frozenset({SwitchContentRole.UPDATE}))
+
+            info_dir = probe_switch_source(upd_folder, cfg)
+            self.assertIsNotNone(info_dir, "Folder containing split Switch archive must probe as Switch!")
+            assert info_dir is not None
+            self.assertEqual(info_dir.primary_family_id, "0100123456780000")
+            self.assertEqual(info_dir.roles, frozenset({SwitchContentRole.UPDATE}))
+
+            # Place NAS Base donor and verify `ingest_target(upd_folder)` extracts both parts & merges!
+            nas_base = nas_switch / "My Time at Sandrock [0100123456780000][v0].nsp"
+            nas_base.write_bytes(_build_minimal_pfs0_with_tik("01001234567800000000000000000000"))
+
+            def _fake_merge(item, job_dir: Path, _config):
+                out_xci = job_dir / "My Time at Sandrock [0100123456780000] [v131072] (1G+1U).xci"
+                out_xci.write_bytes(b"MERGED_SPLIT_UPDATE" * 128)
+                return ConversionArtifact(
+                    system_id="switch",
+                    output_files=(out_xci,),
+                    converted=True,
+                    tool_used="squirrel",
+                )
+
+            with patch("src.router.convert_identified_item", side_effect=_fake_merge) as mock_conv:
+                outcome = ingest_target(upd_folder, cfg, dry_run=False)
+                self.assertEqual(mock_conv.call_count, 1)
+
+            self.assertEqual(len(outcome.routed_files), 1)
+            self.assertTrue(
+                (nas_switch / "My Time at Sandrock [0100123456780000] [v131072] (1G+1U).xci").is_file()
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -305,6 +305,26 @@ def is_secondary_multipart_volume(path: Path) -> bool:
     return False
 
 
+def has_contiguous_multipart_volumes(parts: list[Path]) -> bool:
+    """
+    Return True if `parts` (from `classify_multipart_archive`) contains at least 2 volumes
+    with no missing gaps in the volume sequence (e.g. `part1` + `part3` missing `part2` -> False).
+    """
+    if len(parts) < 2:
+        return False
+    first_name = parts[0].name
+    if _PART_RAR_RE.match(first_name):
+        nums = [int(m.group("digits")) for p in parts if (m := _PART_RAR_RE.match(p.name))]
+        return len(nums) == len(parts) and nums == list(range(1, len(nums) + 1))
+    if _SPLIT_NUM_ARCHIVE_RE.match(first_name):
+        nums = [int(m.group("digits")) for p in parts if (m := _SPLIT_NUM_ARCHIVE_RE.match(p.name))]
+        return len(nums) == len(parts) and nums == list(range(1, len(nums) + 1))
+    if parts[0].suffix.lower() == ".rar":
+        r_nums = [int(m.group("digits")) for p in parts[1:] if (m := _LEGACY_RAR_VOL_RE.match(p.name))]
+        return len(r_nums) == len(parts) - 1 and r_nums == list(range(0, len(r_nums)))
+    return True
+
+
 def strip_archive_suffixes(filename: str) -> str:
     """
     Strip multi-volume and single-stream archive suffixes to recover the clean outer title stem:

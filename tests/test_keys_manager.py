@@ -461,6 +461,75 @@ class KeysManagerTests(unittest.TestCase):
             self.assertEqual(slots[KEY_KIND_PS3_DKEY].state, "ready")
             self.assertIn("21 keys", slots[KEY_KIND_PS3_DKEY].badge_text)
 
+    def test_ps3_redump_7z_pack_bulk_loose_keys_and_ps3_nps_tsv_guidance(self) -> None:
+        """
+        Verify Redump PS3 Keys `.7z` packs and bulk loose `.key` selections consolidate into
+        `tools/ps3/dkeys/dkeys.txt`, while PS3 NoPayStation `.tsv` (PSN RAP DB) is skipped with
+        a clear explanation.
+        """
+        import subprocess
+        from src.keys_manager import KEY_KIND_PS3_DKEY, _find_seven_zip_bin, is_recognized_key_or_tsv_drop
+        from src.ps3_decrypt import find_ps3_dkey
+
+        sz_bin = _find_seven_zip_bin()
+        if sz_bin is None:
+            self.skipTest("Requires 7z")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._make_isolated_config(root)
+
+            # 1. Redump PS3 Keys `.7z` pack (`REDKEY/*.key`)
+            src_dir = root / "pack_src" / "REDKEY"
+            src_dir.mkdir(parents=True)
+            for idx in range(15):
+                (src_dir / f"Redump PS3 Game {idx:02d} (USA).key").write_bytes(bytes([idx + 1] * 16))
+
+            redump_7z = root / "REDUMP_KEY.7z"
+            subprocess.run(
+                [str(sz_bin), "a", "-y", str(redump_7z), str(src_dir)],
+                check=True,
+                capture_output=True,
+            )
+            self.assertTrue(is_recognized_key_or_tsv_drop(redump_7z, seven_zip_bin=sz_bin))
+            res_7z = import_key_files([redump_7z], root, seven_zip_bin=sz_bin)
+            self.assertEqual(res_7z.errors, ())
+            self.assertEqual(len(res_7z.imported), 1)
+            self.assertEqual(res_7z.imported[0].kind, KEY_KIND_PS3_DKEY)
+            self.assertIn("15 keys", res_7z.imported[0].label)
+
+            fake_iso = root / "Redump PS3 Game 05 (USA).iso"
+            fake_iso.write_bytes(b"\x00" * 64)
+            found_hex, _ = find_ps3_dkey(fake_iso, cfg)
+            self.assertEqual(found_hex, "06" * 16)
+
+            # 2. Bulk loose `.key` files (>= 10) consolidate into dkeys.txt instead of scattering files
+            loose_dir = root / "loose_bulk"
+            loose_dir.mkdir()
+            loose_paths = []
+            for idx in range(12):
+                kp = loose_dir / f"Loose PS3 Game {idx:02d} (USA).key"
+                kp.write_bytes(bytes([0xA0 + idx] * 16))
+                loose_paths.append(kp)
+            res_bulk = import_key_files(loose_paths, root)
+            self.assertEqual(res_bulk.errors, ())
+            self.assertEqual(len(res_bulk.imported), 1)
+            self.assertIn("12 keys", res_bulk.imported[0].label)
+            self.assertFalse((root / "tools" / "ps3" / "dkeys" / "Loose PS3 Game 00 (USA).key").exists())
+
+            # 3. PS3 NoPayStation `.tsv` (RAP table) is rejected with a specific, helpful message
+            ps3_tsv = root / "PS3_GAMES (1).tsv"
+            ps3_tsv.write_text(
+                "Title ID\tRegion\tName\tPKG direct link\tRAP\tContent ID\n"
+                "NPEB00113\tEU\tCall of Duty Classic\thttp://example.invalid/a.pkg\t1763B2473C1553028847437992400021\tEP0002-NPEB00113_00-TEST\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(is_recognized_key_or_tsv_drop(ps3_tsv))
+            res_tsv = import_key_files([ps3_tsv], root)
+            self.assertEqual(res_tsv.imported, ())
+            self.assertEqual(len(res_tsv.skipped), 1)
+            self.assertIn("PS3 NoPayStation .tsv", res_tsv.skipped[0][1])
+
 
 if __name__ == "__main__":
     unittest.main()
