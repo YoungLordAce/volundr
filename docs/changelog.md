@@ -3,6 +3,13 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [1.1.2] - 2026-12-21
+
+### Fixed
+- **Windows 7-Zip Discovery in Console Key Importer (`src/keys_manager.py`, `src/gui/keys_panel.py`, `src/router.py`, `src/web/server.py`, `tests/test_keys_manager.py`):**
+  - Extended `_find_seven_zip_bin()` to check standard Windows 7-Zip install directories (`%ProgramFiles%\7-Zip`, `%ProgramFiles(x86)%\7-Zip`, `%ProgramW6432%\7-Zip`, `%LOCALAPPDATA%\Programs\7-Zip`, and literal `C:\Program Files\7-Zip` / `C:\Program Files (x86)\7-Zip`) when 7-Zip is installed without being added to `%PATH%`.
+  - Passed `config.binaries.seven_zip` through `KeysImportPanel`, `router.py`, and `web/server.py` into `import_key_files()` and `is_recognized_key_or_tsv_drop()`, and updated the Tools & Keys drop-zone labels and tooltip to reflect `.zip/.7z/.rar` archive bundles.
+
 ## [1.1.1] - 2026-12-21
 
 ### Fixed
