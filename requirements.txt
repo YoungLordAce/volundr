@@ -4,3 +4,4 @@ watchdog>=4.0.0
 rich>=13.7.0
 pycryptodome>=3.19.0
 pyctr>=0.7.0
+zstandard>=0.22.0; python_version < "3.14"

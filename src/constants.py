@@ -313,7 +313,7 @@ DEFAULT_TOOL_RELPATHS: dict[str, dict[str, tuple[str, ...]]] = {
 # When present directly inside `watch_dir`, their children are processed individually
 # instead of treating the entire platform folder as one game unit.
 WATCH_PLATFORM_BUCKETS: frozenset[str] = frozenset({
-    "psx", "ps1", "ps2", "ps3", "psp", "psvita", "vita", "switch", "switch-2", "gc", "ngc", "gamecube",
+    "psx", "ps1", "ps2", "ps3", "psp", "psvita", "vita", "switch", "switch-2", "switch2", "nsw2", "gc", "ngc", "gamecube",
     "wii", "wiiu", "3ds", "nds", "n64", "snes", "sfam", "nes", "famicom", "fds", "satellaview", "g-and-w",
     "gba", "gb", "gbc", "virtualboy", "saturn", "dreamcast", "dc", "segacd", "sg1000",
     "pcenginecd", "pcengine", "tg16", "turbografx-cd", "turbografx-16-slash-pc-engine-cd", "turbografx16--1",
@@ -333,6 +333,9 @@ WATCH_PLATFORM_BUCKET_SYSTEM_MAP: dict[str, str] = {
     "psvita": "psvita",
     "vita": "psvita",
     "switch": "switch",
+    "switch-2": "switch2",
+    "switch2": "switch2",
+    "nsw2": "switch2",
     "gc": "gc",
     "ngc": "gc",
     "gamecube": "gc",
@@ -423,6 +426,7 @@ DEFAULT_BUILTIN_SYSTEMS: dict[str, tuple[str, str]] = {
     "wii": ("wii", "extract"),
     "wiiu": ("wiiu", "extract"),
     "switch": ("switch", "extract"),
+    "switch2": ("switch-2", "extract"),
     # Nintendo handhelds
     "gb": ("gb", "extract"),
     "gbc": ("gbc", "extract"),

@@ -3,6 +3,15 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [1.2.0] - 2026-12-28
+
+### Added
+- **Nintendo Switch 2 (`switch2` → `switch-2/`) Support & Pure-Python NUP v1 Engine (`src/nup_format.py`, `src/switch_bundler.py`, `src/identifier.py`, `src/converter.py`, `src/watcher.py`, `src/router.py`, `src/constants.py`, `src/models.py`, `src/config_loader.py`, `src/gui/dialogs.py`, `tests/test_switch2_nup.py`):**
+  - Registered `switch2` as a built-in system (`folder = "switch-2"`, matching RomM's official platform slug) with `drop/switch-2/`, `drop/switch2/`, and `drop/nsw2/` bucket mapping and configurable `[conversion].switch2_nup_compression_level` (0–19, default `3`, also exposed in Advanced Settings).
+  - Implemented a zero-external-binary, pure-Python NUP v1 (`NUP\x01`, `a55uka/nup`) reader, SHA-256 TOC verifier, packer, and merger using Python 3.14+ stdlib `compression.zstd` (with `zstandard` fallback on Python 3.11–3.13).
+  - Supports grouping and merging Switch 2 (`04...` TitleID family) Base + Update + DLC `.nup` containers, unencrypted plaintext `.nsp` packages (e.g. *NSP Box* DLC/Updates), and extracted `exefs/` + `romfs/` (`main.npdm`) folders into a single verified `.nup` with zero-recompression extent stream-copying and SHA-256 deduplication.
+  - Full Switch 1 pipeline parity: automatic NAS Base donor lookup in `switch-2/`, orphan Update/DLC holding until Base arrives, duplicate/older update skip guard with downgrade confirmation (preserving Base + DLC), superseded `.nup` cleanup, and safe passthrough routing for encrypted Switch 2 `.nsp`/`.xci` dumps (never invoking `squirrel.exe`).
+
 ## [1.1.2] - 2026-12-21
 
 ### Fixed

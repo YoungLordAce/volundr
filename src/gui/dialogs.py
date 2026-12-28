@@ -142,6 +142,13 @@ class AdvancedSettingsDialog(QDialog):
         self._chk_decomp_nsz = QCheckBox("Decompress .nsz / .xcz to uncompressed .nsp / .xci")
         nin_form.addRow(self._chk_decomp_nsz)
 
+        self._spin_switch2_nup_lvl = QSpinBox()
+        self._spin_switch2_nup_lvl.setRange(0, 19)
+        self._spin_switch2_nup_lvl.setToolTip(
+            "Zstandard compression level for Nintendo Switch 2 .nup packing (0 = raw, 3 = default, 19 = max)"
+        )
+        nin_form.addRow("Switch 2 .nup compression level:", self._spin_switch2_nup_lvl)
+
         self._chk_3ds_cci = QCheckBox("Rename decrypted .3ds cartridge dumps to .cci (for Azahar)")
         nin_form.addRow(self._chk_3ds_cci)
 
@@ -256,6 +263,7 @@ class AdvancedSettingsDialog(QDialog):
         if sw_idx >= 0:
             self._combo_switch_fmt.setCurrentIndex(sw_idx)
         self._chk_decomp_nsz.setChecked(c.decompress_nsz)
+        self._spin_switch2_nup_lvl.setValue(c.switch2_nup_compression_level)
         self._chk_3ds_cci.setChecked(c.rename_3ds_to_cci)
         self._chk_cia_to_cci.setChecked(c.cia_games_to_cci)
         self._edit_cia_dir.setText(c.cia_subdir)
@@ -297,6 +305,7 @@ class AdvancedSettingsDialog(QDialog):
             "rvz_compression_level": int(self._spin_rvz_lvl.value()),
             "switch_merge_format": str(self._combo_switch_fmt.currentData() or "xci"),
             "decompress_nsz": self._chk_decomp_nsz.isChecked(),
+            "switch2_nup_compression_level": int(self._spin_switch2_nup_lvl.value()),
             "rename_3ds_to_cci": self._chk_3ds_cci.isChecked(),
             "cia_games_to_cci": self._chk_cia_to_cci.isChecked(),
             "cia_subdir": self._edit_cia_dir.text().strip() or "_cia_install",

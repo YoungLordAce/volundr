@@ -438,6 +438,7 @@ ENV_OVERRIDE_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("conversion", "rvz_compression_level", "VOLUNDR_RVZ_COMPRESSION_LEVEL", "int"),
     ("conversion", "switch_merge_format", "VOLUNDR_SWITCH_MERGE_FORMAT", "str"),
     ("conversion", "decompress_nsz", "VOLUNDR_DECOMPRESS_NSZ", "bool"),
+    ("conversion", "switch2_nup_compression_level", "VOLUNDR_SWITCH2_NUP_COMPRESSION_LEVEL", "int"),
     ("conversion", "rename_3ds_to_cci", "VOLUNDR_RENAME_3DS_TO_CCI", "bool"),
     ("conversion", "cia_games_to_cci", "VOLUNDR_CIA_GAMES_TO_CCI", "bool"),
     ("conversion", "cia_subdir", "VOLUNDR_CIA_SUBDIR", "str"),
@@ -693,6 +694,10 @@ def load_config(
     if merge_fmt not in ("xci", "nsp"):
         raise ConfigError("`conversion.switch_merge_format` must be 'xci' or 'nsp'.")
 
+    nup_level = int(conv_raw.get("switch2_nup_compression_level", 3))
+    if not (0 <= nup_level <= 19):
+        raise ConfigError("`conversion.switch2_nup_compression_level` must be between 0 and 19.")
+
     pbp_level = int(conv_raw.get("psx_pbp_compression_level", 5))
     if not (0 <= pbp_level <= 9):
         raise ConfigError("`conversion.psx_pbp_compression_level` must be between 0 and 9.")
@@ -717,6 +722,7 @@ def load_config(
         rvz_compression_level=int(conv_raw.get("rvz_compression_level", 5)),
         switch_merge_format=merge_fmt,
         decompress_nsz=bool(conv_raw.get("decompress_nsz", True)),
+        switch2_nup_compression_level=nup_level,
         rename_3ds_to_cci=bool(conv_raw.get("rename_3ds_to_cci", True)),
         cia_games_to_cci=bool(conv_raw.get("cia_games_to_cci", True)),
         cia_subdir=str(conv_raw.get("cia_subdir", "_cia_install")).strip("/\\"),

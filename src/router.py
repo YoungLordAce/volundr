@@ -33,6 +33,7 @@ from src.constants import (
     resolve_platform_hint_for_path,
 )
 from src.converter import (
+    Switch2Strategy,
     build_dry_run_artifact,
     convert_identified_item,
     effective_rom_stem,
@@ -88,10 +89,18 @@ from src.keys_manager import (
     import_key_files,
     is_recognized_key_or_tsv_drop,
 )
+from src.nup_format import (
+    NUP_KIND_BASE,
+    NupError,
+    inspect_main_npdm,
+    inspect_nup_file,
+    inspect_plaintext_nsp,
+)
 from src.ps3_decrypt import find_ps3_dkey
 from src.switch_bundler import (
     SwitchContentRole,
     _extract_switch_tids_with_source,
+    _nup_kind_to_role,
     classify_switch_title_id,
     extract_switch_title_ids_from_file,
     find_nas_switch_family_files,
@@ -99,6 +108,7 @@ from src.switch_bundler import (
     has_explicit_addon_only_tag,
     has_explicit_base_tag,
     is_redundant_switch_update,
+    is_switch2_title_id,
     probe_switch_source,
     switch_package_sort_key,
 )
@@ -2051,21 +2061,35 @@ def ingest_switch_bundle(
         if not s.exists():
             raise RoutingError(f"Source path does not exist: {s}")
 
-    if "switch" not in config.systems:
-        raise RoutingError("`systems.switch` is not configured in config.toml.")
-
-    library_root = _resolve_active_library_root(config, dry_run=dry_run)
-    switch_dest_dir = library_root / config.systems["switch"].folder
-
     probed_infos = [probe_switch_source(s, config) for s in srcs]
     all_fams: list[str] = []
     combined_roles: set[SwitchContentRole] = set()
-    for info in probed_infos:
+    is_switch2_batch = False
+    for s_path, info in zip(srcs, probed_infos):
+        if resolve_platform_hint_for_path(s_path, config.paths.watch_dir, systems=config.systems) == "switch2":
+            is_switch2_batch = True
+        if s_path.is_file() and s_path.suffix.lower() == ".nup":
+            is_switch2_batch = True
         if info is not None:
+            if info.platform == "switch2":
+                is_switch2_batch = True
             for f in info.family_ids:
                 if f not in all_fams:
                     all_fams.append(f)
             combined_roles.update(info.roles)
+
+    if is_switch2_batch and "switch2" in config.systems:
+        target_sys_id = "switch2"
+    elif "switch" in config.systems:
+        target_sys_id = "switch"
+    elif "switch2" in config.systems:
+        target_sys_id = "switch2"
+    else:
+        raise RoutingError("Neither `systems.switch` nor `systems.switch2` is configured in config.toml.")
+
+    library_root = _resolve_active_library_root(config, dry_run=dry_run)
+    switch_dest_dir = library_root / config.systems[target_sys_id].folder
+    plat_label = "Switch 2" if target_sys_id == "switch2" else "Switch"
 
     from src.switch_bundler import _normalize_switch_title_key
 
@@ -2087,8 +2111,8 @@ def ingest_switch_bundle(
                 source_path=srcs[0],
                 additional_sources=tuple(srcs[1:]),
                 post_action_taken=(
-                    f"deferred (Switch Update/DLC [{fam_only}] waiting for Base game "
-                    f"in `{config.paths.watch_dir.name}/` or NAS `{config.systems['switch'].folder}/`)"
+                    f"deferred ({plat_label} Update/DLC [{fam_only}] waiting for Base game "
+                    f"in `{config.paths.watch_dir.name}/` or NAS `{config.systems[target_sys_id].folder}/`)"
                 ),
                 dry_run=dry_run,
             )
@@ -2163,20 +2187,20 @@ def ingest_switch_bundle(
             stem_for_pred = (
                 donor_or_primary.name if donor_or_primary.is_dir() else donor_or_primary.stem
             )
-            predicted = (
-                switch_dest_dir
-                / f"{stem_for_pred} [Merged].{config.conversion.switch_merge_format}"
-            )
+            pred_ext = "nup" if target_sys_id == "switch2" else config.conversion.switch_merge_format
+            predicted = switch_dest_dir / f"{stem_for_pred} [Merged].{pred_ext}"
             superseded = tuple(p for p in existing_nas if p != predicted)
         else:
             ext = srcs[0].suffix.lower()
-            if ext in COMPRESSED_SWITCH_EXTENSIONS and config.conversion.decompress_nsz:
+            if target_sys_id == "switch2" and srcs[0].is_dir():
+                predicted = switch_dest_dir / f"{srcs[0].name} [Merged].nup"
+            elif target_sys_id == "switch" and ext in COMPRESSED_SWITCH_EXTENSIONS and config.conversion.decompress_nsz:
                 out_ext = ".nsp" if ext == ".nsz" else ".xci"
                 predicted = switch_dest_dir / f"{srcs[0].stem}{out_ext}"
             elif ext in SWITCH_EXTENSIONS:
                 predicted = switch_dest_dir / srcs[0].name
             else:
-                predicted = switch_dest_dir / f"{srcs[0].stem}.nsp"
+                predicted = switch_dest_dir / (f"{srcs[0].stem}.nup" if target_sys_id == "switch2" else f"{srcs[0].stem}.nsp")
             superseded = ()
 
         return RoutingOutcome(
@@ -2203,11 +2227,15 @@ def ingest_switch_bundle(
         # 1. Inspect all archives in the bundle upfront and verify combined staging space
         archives_to_extract: list[tuple[str, Path]] = []
         loose_candidates: list[Path] = []
+        switch2_dump_dirs: list[Path] = []
 
         for idx, s in enumerate(srcs):
             if s.is_file() and is_archive(s) and not is_secondary_multipart_volume(s):
                 archives_to_extract.append((f"src_{idx}", s))
             elif s.is_dir():
+                if (s / "exefs" / "main.npdm").is_file() or (s / "base" / "exefs" / "main.npdm").is_file():
+                    switch2_dump_dirs.append(s)
+                    continue
                 for child in sorted(p for p in s.rglob("*") if p.is_file()):
                     if is_secondary_multipart_volume(child) or is_ignored_metadata_file(child):
                         continue
@@ -2257,10 +2285,22 @@ def ingest_switch_bundle(
             for extr_file in sorted(p for p in extracted_sub.rglob("*") if p.is_file()):
                 _collect_candidate_file(extr_file)
 
-        # 3. Group Switch packages by Horizon OS `family_id`
+        # 3. Group Switch / Switch 2 packages by Horizon OS `family_id`
         sw_keys = config.binaries.squirrel_keys
         family_map: dict[str, list[Path]] = {}
         untagged_switch: list[Path] = []
+        for dump_dir in switch2_dump_dirs:
+            npdm = (
+                dump_dir / "exefs" / "main.npdm"
+                if (dump_dir / "exefs" / "main.npdm").is_file()
+                else dump_dir / "base" / "exefs" / "main.npdm"
+            )
+            npdm_tid = inspect_main_npdm(npdm)
+            if npdm_tid:
+                fam_id, _ = classify_switch_title_id(npdm_tid)
+                family_map.setdefault(fam_id, []).append(dump_dir)
+            else:
+                untagged_switch.append(dump_dir)
         for sw_file in gathered_switch_files:
             tids = extract_switch_title_ids_from_file(sw_file, keys_path=sw_keys)
             if tids:
@@ -2289,10 +2329,36 @@ def ingest_switch_bundle(
                     remaining_untagged.append(u_pkg)
             untagged_switch = remaining_untagged
 
-        # 4. Convert & atomically route each Switch family
+        # 4. Convert & atomically route each Switch / Switch 2 family
         for fam_id, pkg_list in family_map.items():
+            fam_is_sw2 = (
+                (is_switch2_title_id(fam_id) or target_sys_id == "switch2" or any(p.suffix.lower() == ".nup" or p.is_dir() for p in pkg_list))
+                and "switch2" in config.systems
+            )
+            fam_sys_id = "switch2" if fam_is_sw2 else "switch"
+            fam_dest_dir = library_root / config.systems[fam_sys_id].folder
+            fam_plat_label = "Switch 2" if fam_is_sw2 else "Switch"
+
             has_base_pkg = False
             for pkg in pkg_list:
+                if pkg.is_dir():
+                    has_base_pkg = True
+                    break
+                if pkg.suffix.lower() == ".nup":
+                    try:
+                        if inspect_nup_file(pkg, verify_toc_hash=False).has_base:
+                            has_base_pkg = True
+                            break
+                        continue
+                    except NupError:
+                        pass
+                if pkg.suffix.lower() == ".nsp":
+                    pt = inspect_plaintext_nsp(pkg)
+                    if pt.is_plaintext:
+                        if pt.kind == NUP_KIND_BASE:
+                            has_base_pkg = True
+                            break
+                        continue
                 tids, from_binary = _extract_switch_tids_with_source(pkg, keys_path=sw_keys)
                 if from_binary:
                     # Authoritative binary headers (PFS0/HFS0/NCA) NEVER let filename tags override role
@@ -2314,25 +2380,37 @@ def ingest_switch_bundle(
                     break
 
             nas_donor, existing_nas_files = find_nas_switch_family_files(
-                switch_dest_dir,
+                fam_dest_dir,
                 fam_id,
                 config,
                 game_title_hint=sanitize_rom_stem(primary_raw_name),
             )
 
+            is_downgrade_needed = False
             if not has_base_pkg:
                 if nas_donor is None:
                     deferred_notes.append(
                         f"deferred [{fam_id}] (waiting for Base game in "
-                        f"`{config.paths.watch_dir.name}/` or NAS `{config.systems['switch'].folder}/`)"
+                        f"`{config.paths.watch_dir.name}/` or NAS `{config.systems[fam_sys_id].folder}/`)"
                     )
                     continue
 
                 # Post-extraction duplicate/older update guard (catches updates extracted from
                 # archives whose outer filename lacked a `[v...]` tag).
-                is_downgrade_needed = False
                 pkg_roles: set[SwitchContentRole] = set()
                 for pkg in pkg_list:
+                    if pkg.suffix.lower() == ".nup":
+                        try:
+                            ni = inspect_nup_file(pkg, verify_toc_hash=False)
+                            pkg_roles.update(_nup_kind_to_role(p.kind) for p in ni.packages)
+                            continue
+                        except NupError:
+                            pass
+                    if pkg.suffix.lower() == ".nsp":
+                        pt = inspect_plaintext_nsp(pkg)
+                        if pt.is_plaintext:
+                            pkg_roles.add(_nup_kind_to_role(pt.kind))
+                            continue
                     pkg_tids = extract_switch_title_ids_from_file(pkg, keys_path=sw_keys)
                     for t in pkg_tids:
                         _, r_pkg = classify_switch_title_id(t)
@@ -2354,7 +2432,7 @@ def ingest_switch_bundle(
                                     nas_donor_name=nas_donor.name,
                                     source_name=srcs[0].name,
                                     reason=(
-                                        f"Incoming Switch update v{inc_ver} is older than existing v{nas_ver} "
+                                        f"Incoming {fam_plat_label} update v{inc_ver} is older than existing v{nas_ver} "
                                         f"in `{nas_donor.name}`. Confirm to downgrade (preserves Base game + DLC)."
                                     ),
                                 )
@@ -2362,13 +2440,13 @@ def ingest_switch_bundle(
                             continue
                         else:
                             skipped_notes.append(
-                                f"skipped duplicate/older Switch update [{fam_id}] "
+                                f"skipped duplicate/older {fam_plat_label} update [{fam_id}] "
                                 f"(v{inc_ver} <= NAS v{nas_ver} in `{nas_donor.name}`)"
                             )
                             continue
 
-                # Check if merging with NAS donor requires prod.keys before copying donor
-                if hold_on_missing_key and sw_keys is None:
+                # Check if merging with NAS donor requires prod.keys (Switch 1 only; Switch 2 NUP is unencrypted)
+                if not fam_is_sw2 and hold_on_missing_key and sw_keys is None:
                     missing_keys.append(
                         MissingKeyRequirement(
                             key_kind=KEY_KIND_SWITCH,
@@ -2383,13 +2461,13 @@ def ingest_switch_bundle(
                     )
                     continue
 
-                # Copy NAS Base/Merged donor into local staging so squirrel merges at NVMe speed
+                # Copy NAS Base/Merged donor into local staging so merging runs at local NVMe speed
                 donor_dir = job_dir / f"nas_donor_{fam_id}"
                 donor_dir.mkdir(parents=True, exist_ok=True)
                 staged_donor = donor_dir / nas_donor.name
                 with nas_donor.open("rb") as fsrc, staged_donor.open("wb") as fdst:
                     shutil.copyfileobj(fsrc, fdst, length=COPY_BUFFER_BYTES)
-                if is_downgrade_needed:
+                if is_downgrade_needed and not fam_is_sw2:
                     stripped_base_and_dlc = strip_switch_updates_from_donor(
                         staged_donor,
                         donor_dir,
@@ -2402,7 +2480,14 @@ def ingest_switch_bundle(
             ordered_pkgs = sorted(pkg_list, key=lambda p: switch_package_sort_key(p, keys_path=sw_keys))
             is_multi = len(ordered_pkgs) >= 2
             has_comp = any(p.suffix.lower() in COMPRESSED_SWITCH_EXTENSIONS for p in ordered_pkgs)
-            if hold_on_missing_key and sw_keys is None and (is_multi or (has_comp and config.conversion.decompress_nsz)):
+            has_nup = any(p.suffix.lower() == ".nup" for p in ordered_pkgs)
+            if (
+                not fam_is_sw2
+                and not has_nup
+                and hold_on_missing_key
+                and sw_keys is None
+                and (is_multi or (has_comp and config.conversion.decompress_nsz))
+            ):
                 missing_keys.append(
                     MissingKeyRequirement(
                         key_kind=KEY_KIND_SWITCH,
@@ -2420,26 +2505,42 @@ def ingest_switch_bundle(
             conv_sub.mkdir(parents=True, exist_ok=True)
 
             id_item = IdentificationResult(
-                system_id="switch",
+                system_id=fam_sys_id,
                 method=DetectionMethod.UNAMBIGUOUS_EXTENSION,
                 confidence="high",
-                reason=f"Switch family [{fam_id}] ({len(ordered_pkgs)} package(s))",
+                reason=f"{fam_plat_label} family [{fam_id}] ({len(ordered_pkgs)} package(s))",
                 primary_file=ordered_pkgs[0],
                 companion_files=tuple(ordered_pkgs[1:]),
                 is_compressed_switch=has_comp,
                 is_multifile_switch=is_multi,
             )
-            artifact = convert_identified_item(id_item, conv_sub, config)
+            if fam_is_sw2 and is_downgrade_needed:
+                artifact = Switch2Strategy().execute(
+                    id_item,
+                    conv_sub,
+                    config,
+                    strip_existing_updates_from_first=True,
+                )
+            else:
+                artifact = convert_identified_item(id_item, conv_sub, config)
             r_f, m_f = route_converted_artifact(
                 artifact, library_root, config, dry_run=False, overwrite_policy="upgrade"
             )
             routed_files.extend(r_f)
             m3u_files.extend(m_f)
 
-            # Once the newly merged `.xci` is verified on NAS, remove superseded split/older family files
+            # Once the newly merged container is verified on NAS, remove superseded split/older family files
             # SAFETY GUARD: Never delete an existing Base or Merged game on NAS if the newly routed
             # package is only an add-on (0G, e.g. `(1U+2D)` or `(5D)`) or lacks a Base game!
-            new_is_addon_only = any(has_explicit_addon_only_tag(p.name) for p in r_f)
+            def _is_routed_addon_only(p: Path) -> bool:
+                if p.suffix.lower() == ".nup":
+                    try:
+                        return not inspect_nup_file(p, verify_toc_hash=False).has_base
+                    except NupError:
+                        pass
+                return has_explicit_addon_only_tag(p.name)
+
+            new_is_addon_only = any(_is_routed_addon_only(p) for p in r_f)
             if is_multi and not new_is_addon_only and r_f and all(p.is_file() and p.stat().st_size > 0 for p in r_f):
                 routed_resolved = {p.resolve() for p in r_f}
                 for old_nas in existing_nas_files:
@@ -2559,7 +2660,7 @@ def group_ingestion_batches(
             continue
 
         item = group[0]
-        if "switch" in config.systems and probe_switch_source(item, config) is not None:
+        if ("switch" in config.systems or "switch2" in config.systems) and probe_switch_source(item, config) is not None:
             ordered_slots.append(("single", [item]))
             continue
 
@@ -2982,8 +3083,8 @@ def ingest_target(
                 ),
             )
 
-    # Delegate Switch packages, Switch archives, and Switch folders to the family-aware bundler
-    if "switch" in config.systems and probe_switch_source(src, config) is not None:
+    # Delegate Switch / Switch 2 packages, archives, and folders to the family-aware bundler
+    if ("switch" in config.systems or "switch2" in config.systems) and probe_switch_source(src, config) is not None:
         return ingest_switch_bundle(
             [src],
             config,

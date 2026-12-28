@@ -222,6 +222,7 @@ class ConversionSettings:
     rvz_compression_level: int = 5
     switch_merge_format: str = "xci"
     decompress_nsz: bool = True
+    switch2_nup_compression_level: int = 3
     rename_3ds_to_cci: bool = True
     cia_games_to_cci: bool = True
     cia_subdir: str = "_cia_install"

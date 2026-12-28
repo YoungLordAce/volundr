@@ -43,10 +43,18 @@ from src.ctr_decrypt import inspect_3ds_header, inspect_cia_header
 from src.models import DetectionMethod, IdentificationResult
 from src.ps3_decrypt import is_ps3_iso_encrypted, is_valid_dkey_file
 from src.runner import run_capture
+from src.nup_format import (
+    NUP_MAGIC,
+    NupError,
+    inspect_nup_file,
+    inspect_plaintext_nsp,
+)
 from src.switch_bundler import (
     classify_switch_title_id,
     extract_switch_title_ids_from_file,
+    extract_title_ids_from_name,
     extract_title_ids_from_pfs0_bytes,
+    is_switch2_title_id,
     switch_package_sort_key,
 )
 from src.stfs import STFS_MAGICS, inspect_stfs
@@ -95,11 +103,12 @@ UNAMBIGUOUS_EXTENSION_MAP: dict[str, str] = {
     ".wux": "wiiu",
     ".wud": "wiiu",
     ".wuhb": "wiiu",
-    # Nintendo Switch
+    # Nintendo Switch & Switch 2
     ".nsp": "switch",
     ".xci": "switch",
     ".nsz": "switch",
     ".xcz": "switch",
+    ".nup": "switch2",
     # Sega cartridges & handhelds
     ".md": "genesis",
     ".gen": "genesis",
@@ -134,7 +143,7 @@ UNAMBIGUOUS_EXTENSION_MAP: dict[str, str] = {
     ".gdi": "dreamcast",
 }
 
-SWITCH_EXTENSIONS: frozenset[str] = frozenset({".nsp", ".xci", ".nsz", ".xcz"})
+SWITCH_EXTENSIONS: frozenset[str] = frozenset({".nsp", ".xci", ".nsz", ".xcz", ".nup"})
 COMPRESSED_SWITCH_EXTENSIONS: frozenset[str] = frozenset({".nsz", ".xcz"})
 
 # Extensions requiring binary magic / header inspection
@@ -1805,24 +1814,66 @@ def _sniff_descriptor_data_tracks(
     return None, last_reason, None, last_path, OpticalMetadata()
 
 
-def _sniff_switch_container(file_path: Path, ext: str) -> IdentificationResult | None:
-    """Detect Nintendo Switch `PFS0` (`.nsp`/`.nsz`) and `HEAD`+`HFS0` (`.xci`/`.xcz`) binary headers."""
+def _sniff_switch_container(
+    file_path: Path,
+    ext: str,
+    platform_hint: str | None = None,
+) -> IdentificationResult | None:
+    """Detect Nintendo Switch / Switch 2 `NUP\\x01` (`.nup`), `PFS0` (`.nsp`/`.nsz`), and `HEAD`+`HFS0` (`.xci`/`.xcz`) headers."""
     try:
         with file_path.open("rb") as fh:
             head = fh.read(0x200)
+            if len(head) >= 4 and head[:4] == NUP_MAGIC:
+                try:
+                    nup_info = inspect_nup_file(file_path, verify_toc_hash=False)
+                    sys_id = "switch2" if (nup_info.platform == "switch2" or platform_hint == "switch2") else "switch"
+                    tid_note = f" [{nup_info.title_ids[0]}]" if nup_info.title_ids else ""
+                    return IdentificationResult(
+                        system_id=sys_id,
+                        method=DetectionMethod.BINARY_MAGIC,
+                        confidence="high",
+                        reason=f"{'Switch 2' if sys_id == 'switch2' else 'Switch'} `NUP\\x01` container ({len(nup_info.packages)} package(s){tid_note})",
+                        primary_file=file_path,
+                        product_serial=nup_info.title_ids[0] if nup_info.title_ids else None,
+                    )
+                except NupError:
+                    name_tids = extract_title_ids_from_name(file_path.name)
+                    sys_id = (
+                        "switch"
+                        if (name_tids and not any(is_switch2_title_id(t) for t in name_tids) and platform_hint != "switch2")
+                        else "switch2"
+                    )
+                    tid_note = f" [{name_tids[0]}]" if name_tids else ""
+                    return IdentificationResult(
+                        system_id=sys_id,
+                        method=DetectionMethod.BINARY_MAGIC,
+                        confidence="high",
+                        reason=f"{'Switch 2' if sys_id == 'switch2' else 'Switch'} `NUP\\x01` header{tid_note}",
+                        primary_file=file_path,
+                        product_serial=name_tids[0] if name_tids else None,
+                    )
+
             if len(head) >= 16 and head[:4] == b"PFS0":
                 num_files = int.from_bytes(head[4:8], "little")
                 str_table_size = int.from_bytes(head[8:12], "little")
                 if 0 < num_files <= 4096 and 0 < str_table_size <= 262144:
                     fh.seek(0)
                     pfs0_tids = extract_title_ids_from_pfs0_bytes(fh.read(131072))
+                    if not pfs0_tids and ext == ".nsp":
+                        pt_info = inspect_plaintext_nsp(file_path)
+                        if pt_info.title_ids:
+                            pfs0_tids = pt_info.title_ids
+                    if not pfs0_tids:
+                        pfs0_tids = extract_title_ids_from_name(file_path.name)
+                    is_sw2 = platform_hint == "switch2" or any(is_switch2_title_id(t) for t in pfs0_tids)
+                    sys_id = "switch2" if is_sw2 else "switch"
                     is_comp = ext in COMPRESSED_SWITCH_EXTENSIONS
                     tid_note = f" [{pfs0_tids[0]}]" if pfs0_tids else ""
                     return IdentificationResult(
-                        system_id="switch",
+                        system_id=sys_id,
                         method=DetectionMethod.BINARY_MAGIC,
                         confidence="high",
-                        reason=f"Switch `PFS0` container header ({num_files} entries{tid_note})",
+                        reason=f"{'Switch 2' if is_sw2 else 'Switch'} `PFS0` container header ({num_files} entries{tid_note})",
                         primary_file=file_path,
                         is_compressed_switch=is_comp,
                         product_serial=pfs0_tids[0] if pfs0_tids else None,
@@ -1845,12 +1896,14 @@ def _sniff_switch_container(file_path: Path, ext: str) -> IdentificationResult |
                     if hfs_magic == b"HFS0":
                         is_comp = ext in COMPRESSED_SWITCH_EXTENSIONS
                         tids = extract_switch_title_ids_from_file(file_path)
+                        is_sw2 = platform_hint == "switch2" or any(is_switch2_title_id(t) for t in tids)
+                        sys_id = "switch2" if is_sw2 else "switch"
                         tid_note = f" [{tids[0]}]" if tids else ""
                         return IdentificationResult(
-                            system_id="switch",
+                            system_id=sys_id,
                             method=DetectionMethod.BINARY_MAGIC,
                             confidence="high",
-                            reason=f"Switch GameCard `HEAD` + `HFS0` header{tid_note}",
+                            reason=f"{'Switch 2' if is_sw2 else 'Switch'} GameCard `HEAD` + `HFS0` header{tid_note}",
                             primary_file=file_path,
                             is_compressed_switch=is_comp,
                             product_serial=tids[0] if tids else None,
@@ -2223,7 +2276,7 @@ def identify_single_file(
             )
 
     # 3c. Tier 1 — Nintendo Switch container binary magic (`PFS0` / `HEAD`+`HFS0`)
-    sw_hit = _sniff_switch_container(file_path, ext)
+    sw_hit = _sniff_switch_container(file_path, ext, platform_hint=platform_hint)
     if sw_hit is not None:
         return sw_hit
 
@@ -2332,6 +2385,12 @@ def identify_single_file(
             )
 
         sys_id = UNAMBIGUOUS_EXTENSION_MAP[ext]
+        if ext in SWITCH_EXTENSIONS:
+            name_tids = extract_title_ids_from_name(file_path.name)
+            if platform_hint == "switch2" or any(is_switch2_title_id(t) for t in name_tids):
+                sys_id = "switch2"
+            elif ext == ".nup" and name_tids and not any(is_switch2_title_id(t) for t in name_tids):
+                sys_id = "switch"
         is_comp_sw = ext in COMPRESSED_SWITCH_EXTENSIONS
         wbfs_companions = find_wbfs_split_companions(file_path) if ext == ".wbfs" else ()
         vita_tid: str | None = None
@@ -3221,8 +3280,9 @@ def _detect_wiiu_encrypted_nus_trees(
 def _detect_switch_family_bundles(
     all_files: list[Path],
     claimed: set[Path],
+    platform_hint: str | None = None,
 ) -> list[IdentificationResult]:
-    """Pass 1: Group multi-file Nintendo Switch bundles by TitleID family (or parent folder if untagged)."""
+    """Pass 1: Group multi-file Nintendo Switch / Switch 2 bundles by TitleID family (or parent folder if untagged)."""
     results: list[IdentificationResult] = []
     switch_files = [p for p in all_files if p.suffix.lower() in SWITCH_EXTENSIONS and p not in claimed]
     switch_groups: dict[tuple[str, str], list[Path]] = {}
@@ -3247,25 +3307,48 @@ def _detect_switch_family_bundles(
             continue
         ordered = sorted(group, key=switch_package_sort_key)
         has_compressed = any(p.suffix.lower() in COMPRESSED_SWITCH_EXTENSIONS for p in ordered)
+        has_nup = any(p.suffix.lower() == ".nup" for p in ordered)
+        is_sw2 = (
+            platform_hint == "switch2"
+            or (key_kind == "tid" and is_switch2_title_id(key_val))
+            or has_nup
+        )
         primary = ordered[0]
         companions = tuple(ordered[1:])
         claimed.update(ordered)
         fam_label = f" [{key_val}]" if key_kind == "tid" else ""
-        results.append(
-            IdentificationResult(
-                system_id="switch",
-                method=DetectionMethod.UNAMBIGUOUS_EXTENSION,
-                confidence="high",
-                reason=(
-                    f"Multi-file Switch bundle{fam_label} ({len(ordered)} files: Base/Update/DLC) "
-                    "ready for single `.xci` merge via squirrel"
-                ),
-                primary_file=primary,
-                companion_files=companions,
-                is_compressed_switch=has_compressed,
-                is_multifile_switch=True,
+        if is_sw2:
+            results.append(
+                IdentificationResult(
+                    system_id="switch2",
+                    method=DetectionMethod.UNAMBIGUOUS_EXTENSION,
+                    confidence="high",
+                    reason=(
+                        f"Multi-file Switch 2 bundle{fam_label} ({len(ordered)} files: Base/Update/DLC) "
+                        "ready for single `.nup` merge"
+                    ),
+                    primary_file=primary,
+                    companion_files=companions,
+                    is_compressed_switch=has_compressed,
+                    is_multifile_switch=True,
+                )
             )
-        )
+        else:
+            results.append(
+                IdentificationResult(
+                    system_id="switch",
+                    method=DetectionMethod.UNAMBIGUOUS_EXTENSION,
+                    confidence="high",
+                    reason=(
+                        f"Multi-file Switch bundle{fam_label} ({len(ordered)} files: Base/Update/DLC) "
+                        "ready for single `.xci` merge via squirrel"
+                    ),
+                    primary_file=primary,
+                    companion_files=companions,
+                    is_compressed_switch=has_compressed,
+                    is_multifile_switch=True,
+                )
+            )
     return results
 
 
@@ -3444,7 +3527,7 @@ def identify_directory(
     results.extend(_detect_psvita_trees(root_resolved, all_files, claimed, project_root=project_root))
     results.extend(_detect_ps3_jb_trees(root_resolved, all_files, claimed))
     results.extend(_detect_xbox360_xex_trees(root_resolved, all_files, claimed))
-    results.extend(_detect_switch_family_bundles(all_files, claimed))
+    results.extend(_detect_switch_family_bundles(all_files, claimed, platform_hint=platform_hint))
     results.extend(_detect_disc_descriptors(all_files, claimed, sizes, platform_hint=platform_hint))
     results.extend(
         _detect_standalone_files(

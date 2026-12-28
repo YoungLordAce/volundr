@@ -95,6 +95,7 @@ rvz_compression = "zstd"
 rvz_compression_level = 5
 switch_merge_format = "xci"
 decompress_nsz = true
+switch2_nup_compression_level = 3
 rename_3ds_to_cci = true
 cia_games_to_cci = true
 cia_subdir = "_cia_install"
@@ -153,6 +154,10 @@ archive_policy = "extract"
 
 [systems.switch]
 folder = "switch"
+archive_policy = "extract"
+
+[systems.switch2]
+folder = "switch-2"
 archive_policy = "extract"
 
 [systems.3ds]

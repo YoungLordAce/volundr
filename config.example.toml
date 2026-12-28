@@ -27,7 +27,7 @@ stability_checks_required = 3
 # Minimum free local disk space (in GiB) required in `staging_dir` before extraction
 min_free_staging_gb = 5.0
 
-# Automatically register all built-in console defaults (50 systems) in addition to any
+# Automatically register all built-in console defaults (51 systems) in addition to any
 # custom `[systems.*]` overrides below. Set `enabled = false` on a specific `[systems.<id>]`
 # table to disable routing for an individual console, or set this to `false` to use ONLY
 # the `[systems.*]` entries explicitly declared below.
@@ -179,6 +179,11 @@ rvz_compression_level = 5
 switch_merge_format = "xci"
 decompress_nsz = true
 
+# Nintendo Switch 2 (`.nup` / plaintext `.nsp` / `exefs`+`romfs`):
+#   - Pure-Python NUP v1 (`NUP\x01`) Base + Update + DLC merging & verification (zero keys required)
+#   - Zstd compression level for newly packed files (0 = raw uncompressed, 3 = balanced default, up to 19)
+switch2_nup_compression_level = 3
+
 # Nintendo 3DS (Azahar / Citra / Cocoon FE):
 #   - Azahar uses `.cci` for decrypted cartridge dumps.
 #   - Base Game `.cia` packages (`00040000...`) auto-convert to decrypted `.cci` in `3ds/` when
@@ -283,6 +288,10 @@ archive_policy = "extract"
 
 [systems.switch]
 folder = "switch"
+archive_policy = "extract"
+
+[systems.switch2]
+folder = "switch-2"
 archive_policy = "extract"
 
 [systems.3ds]

@@ -27,19 +27,30 @@ from src.constants import (
     is_syncthing_temp,
 )
 from src.models import PipelineConfig
+from src.nup_format import (
+    NUP_KIND_ADDON,
+    NUP_KIND_ADDON_UPDATE,
+    NUP_KIND_BASE,
+    NUP_KIND_UPDATE,
+    NupError,
+    inspect_main_npdm,
+    inspect_nup_file,
+    inspect_nup_stream,
+    inspect_plaintext_nsp,
+)
 from src.runner import stream_stdout_slice
 
-SWITCH_PACKAGE_EXTENSIONS: frozenset[str] = frozenset({".nsp", ".xci", ".nsz", ".xcz"})
+SWITCH_PACKAGE_EXTENSIONS: frozenset[str] = frozenset({".nsp", ".xci", ".nsz", ".xcz", ".nup"})
 
-# Horizon OS 64-bit Application / Patch / AOC TitleID masks
+# Horizon OS 64-bit Application / Patch / AOC TitleID masks (shared by Switch 1 `01...` & Switch 2 `04...`)
 SWITCH_FAMILY_MASK = 0xFFFFFFFFFFFFE000
 SWITCH_OFFSET_MASK = 0x0000000000001FFF
 
-_BRACKET_TID_RE = re.compile(r"\[\s*(01[0-9A-Fa-f]{14})\s*\]")
-_ANY_TID_RE = re.compile(r"(?<![0-9A-Fa-f])(01[0-9A-Fa-f]{14})(?![0-9A-Fa-f])")
-_TIK_FILENAME_RE = re.compile(r"^(01[0-9A-Fa-f]{14})[0-9A-Fa-f]{16}\.tik$", re.IGNORECASE)
-_HFS0_TIK_ANY_RE = re.compile(r"(01[0-9A-Fa-f]{14})[0-9A-Fa-f]{16}\.tik\b", re.IGNORECASE)
-_PFS0_XML_TID_RE = re.compile(rb"(?i)<Id>\s*(?:0x)?(01[0-9A-Fa-f]{14})\s*</Id>")
+_BRACKET_TID_RE = re.compile(r"\[\s*((?:01|04)[0-9A-Fa-f]{14})\s*\]")
+_ANY_TID_RE = re.compile(r"(?<![0-9A-Fa-f])((?:01|04)[0-9A-Fa-f]{14})(?![0-9A-Fa-f])")
+_TIK_FILENAME_RE = re.compile(r"^((?:01|04)[0-9A-Fa-f]{14})[0-9A-Fa-f]{16}\.tik$", re.IGNORECASE)
+_HFS0_TIK_ANY_RE = re.compile(r"((?:01|04)[0-9A-Fa-f]{14})[0-9A-Fa-f]{16}\.tik\b", re.IGNORECASE)
+_PFS0_XML_TID_RE = re.compile(rb"(?i)<Id>\s*(?:0x)?((?:01|04)[0-9A-Fa-f]{14})\s*</Id>")
 _HEADER_KEY_RE = re.compile(r"^\s*header_key\s*=\s*([0-9A-Fa-f]{64})\s*(?:#.*)?$")
 _VERSION_TAG_RE = re.compile(r"[\[\(]\s*v(\d+)\s*[\]\)]", re.IGNORECASE)
 
@@ -124,13 +135,14 @@ class SwitchContentRole(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class SwitchSourceInfo:
-    """Lightweight pre-extraction metadata for a Switch ROM file, archive, or folder."""
+    """Lightweight pre-extraction metadata for a Switch / Switch 2 ROM file, archive, or folder."""
 
     path: Path
     family_ids: tuple[str, ...]
     roles: frozenset[SwitchContentRole]
     title_ids: tuple[str, ...]
     package_count: int
+    platform: str = "switch"  # "switch" (01...) or "switch2" (04... / .nup)
 
     @property
     def primary_family_id(self) -> str | None:
@@ -138,8 +150,13 @@ class SwitchSourceInfo:
         return self.family_ids[0] if len(self.family_ids) == 1 else None
 
     @property
+    def is_switch2(self) -> bool:
+        """True if this source belongs to Nintendo Switch 2 (`switch2`)."""
+        return self.platform == "switch2"
+
+    @property
     def has_base(self) -> bool:
-        """True if this source contains a Base game (`0x0000` offset)."""
+        """True if this source contains a Base game (`0x0000` offset or NUP `kind == 0`)."""
         return SwitchContentRole.BASE in self.roles
 
     @property
@@ -148,17 +165,23 @@ class SwitchSourceInfo:
         return bool(self.family_ids) and not self.has_base
 
 
+def is_switch2_title_id(raw_tid: str) -> bool:
+    """Return True if `raw_tid` is a 16-hex Nintendo Switch 2 (Ounce) TitleID (`04...`)."""
+    cleaned = raw_tid.strip().upper()
+    return len(cleaned) == 16 and cleaned.startswith("04")
+
+
 def classify_switch_title_id(raw_tid: str) -> tuple[str, SwitchContentRole]:
     """
-    Classify a 16-character hex Switch TitleID into `(family_base_id, role)`.
+    Classify a 16-character hex Switch (`01...`) or Switch 2 (`04...`) TitleID into `(family_base_id, role)`.
 
     Horizon OS allocates each game an `0x2000` (8192-ID) block aligned to `0xFFFFFFFFFFFFE000`:
-      - `tid & 0x1FFF == 0x0000` -> `BASE`   (e.g. `01002E7016C46000`)
+      - `tid & 0x1FFF == 0x0000` -> `BASE`   (e.g. `01002E7016C46000` / `0400A3A01EE4C000`)
       - `tid & 0x1FFF == 0x0800` -> `UPDATE` (e.g. `01002E7016C46800` -> `01002E7016C46000`)
-      - any other offset         -> `DLC`    (e.g. `01002E7016C47001..7005` -> `01002E7016C46000`)
+      - any other offset         -> `DLC`    (e.g. `0400A3A01EE4D001` -> `0400A3A01EE4C000`)
     """
     cleaned = raw_tid.strip().upper()
-    if len(cleaned) != 16 or not cleaned.startswith("01"):
+    if len(cleaned) != 16 or not cleaned.startswith(("01", "04")):
         raise ValueError(f"Invalid Switch TitleID: {raw_tid!r}")
     tid_int = int(cleaned, 16)
     family_id = f"{tid_int & SWITCH_FAMILY_MASK:016X}"
@@ -259,7 +282,7 @@ def extract_title_ids_from_pfs0_bytes(header: bytes) -> tuple[str, ...]:
     # 2. Inspect embedded `cnmt.xml` payload for `<Id>0x...</Id>` tags (common in ticketless NSPs)
     for m in _PFS0_XML_TID_RE.finditer(header):
         tid = m.group(1).decode("ascii", errors="ignore").upper()
-        if tid.startswith("01") and tid not in found:
+        if tid.startswith(("01", "04")) and tid not in found:
             found.append(tid)
 
     return tuple(found)
@@ -494,7 +517,7 @@ def _scan_container_entries_for_tids(
         xml_scanned += 1
         for m in _PFS0_XML_TID_RE.finditer(xml_bytes):
             tid = m.group(1).decode("ascii", errors="ignore").upper()
-            if tid.startswith("01") and tid not in found:
+            if tid.startswith(("01", "04")) and tid not in found:
                 found.append(tid)
 
     def _has_base_tid(tids_list: list[str]) -> bool:
@@ -506,15 +529,11 @@ def _scan_container_entries_for_tids(
     if found and _has_base_tid(found):
         return tuple(found)
 
-    # 3. Optional Key-Assisted NCA XTS Fallback (`header_key` in prod.keys)
-    # Also runs when `.tik`/`.xml` only listed bundled Update/DLC content so a
-    # ticketless Base Meta NCA inside a Deluxe or externally-merged XCI/NSP is never missed.
-    # IMPORTANT: Only `ContentType == 0x01` (Meta / CNMT) NCAs authoritatively declare which
-    # titles are packaged in a container. Non-Meta NCAs (`0x00` Program/BKTR Patch, `0x02`
-    # Control, `0x03` Manual/Legal) inside a standalone Update NSP carry the Base game's
-    # `ProgramId` (`...000`) at `0x210` and MUST NOT be treated as a Base game!
+    # 3. Plaintext NCA3 + Optional Key-Assisted NCA XTS Fallback (`header_key` in prod.keys)
+    # Plaintext Switch 2 `.nsp` files store unencrypted `NCA3` headers directly at `0x200`
+    # and require zero keys; encrypted Switch 1 NCAs fall back to `header_key` XTS decryption.
     header_key = _load_switch_header_key(keys_path)
-    if header_key is not None:
+    if True:
         def _scan_nca_entry(rel_off: int) -> tuple[str, int] | None:
             sec1_abs = data_start + rel_off + 0x200
             if file_size is not None and sec1_abs + 0x200 > file_size:
@@ -526,13 +545,18 @@ def _scan_container_entries_for_tids(
                 return None
             if len(sec1) != 0x200:
                 return None
-            dec = _decrypt_nca_xts_sector(sec1, header_key, sector_index=1)
-            if dec is None or dec[0:4] not in (b"NCA3", b"NCA2", b"NCA0"):
+            if sec1[0:4] in (b"NCA3", b"NCA2", b"NCA0"):
+                dec = sec1
+            elif header_key is not None:
+                dec = _decrypt_nca_xts_sector(sec1, header_key, sector_index=1)
+                if dec is None or dec[0:4] not in (b"NCA3", b"NCA2", b"NCA0"):
+                    return None
+            else:
                 return None
             content_type = dec[0x05]
             prog_id = int.from_bytes(dec[0x10:0x18], "little")
             tid = f"{prog_id:016X}"
-            return (tid, content_type) if tid.startswith("01") else None
+            return (tid, content_type) if tid.startswith(("01", "04")) else None
 
         cnmt_ncas = sorted(
             (
@@ -696,7 +720,7 @@ def extract_title_ids_from_xci_stream(
 
     for m in _PFS0_XML_TID_RE.finditer(head_blob):
         tid = m.group(1).decode("ascii", errors="ignore").upper()
-        if tid.startswith("01") and tid not in found:
+        if tid.startswith(("01", "04")) and tid not in found:
             found.append(tid)
     if found:
         return tuple(found)
@@ -737,7 +761,14 @@ def _extract_switch_tids_with_source_cached(
     `PFS0`/`HFS0`/`NCA` headers, and `False` when scraped from the filename.
     """
     ext = resolved_path.suffix.lower()
-    if ext in (".nsp", ".nsz") and size > 0:
+    if ext == ".nup" and size > 0:
+        try:
+            nup_info = inspect_nup_file(resolved_path, verify_toc_hash=False)
+            if nup_info.title_ids:
+                return nup_info.title_ids, True
+        except NupError:
+            pass
+    elif ext in (".nsp", ".nsz") and size > 0:
         pfs0_tids = extract_title_ids_from_pfs0(resolved_path, keys_path=keys_path)
         if pfs0_tids:
             return pfs0_tids, True
@@ -804,9 +835,26 @@ def parse_switch_version(name: str) -> int:
 
 def extract_switch_version_from_source(path: Path, config: PipelineConfig) -> int:
     """
-    Extract the highest numeric Switch version tag (`[v...]` / `(v...)`) from a Switch package,
-    archive (peeking its entry list via cache), or directory. Returns 0 if no version tag is found.
+    Extract the highest numeric Switch / Switch 2 version tag (`[v...]` / `(v...)` or binary
+    `.nup` / plaintext `.nsp` package version) from a package, archive, or directory.
+    Returns 0 if no version is found.
     """
+    if path.is_file():
+        ext = path.suffix.lower()
+        if ext == ".nup":
+            try:
+                nup_info = inspect_nup_file(path, verify_toc_hash=False)
+                if nup_info.highest_update_version > 0:
+                    return nup_info.highest_update_version
+                if nup_info.highest_version > 0:
+                    return nup_info.highest_version
+            except NupError:
+                pass
+        elif ext == ".nsp":
+            pt_info = inspect_plaintext_nsp(path)
+            if pt_info.is_plaintext and pt_info.version > 0:
+                return pt_info.version
+
     direct = parse_switch_version(path.name)
     if direct > 0:
         return direct
@@ -849,7 +897,7 @@ def is_redundant_switch_update(
     version (`> 0`) AND every incoming update carries a positive numeric version with
     `max(incoming_versions) <= nas_ver`.
     """
-    nas_ver = parse_switch_version(nas_donor.name)
+    nas_ver = extract_switch_version_from_source(nas_donor, config)
     if nas_ver <= 0 or not incoming_paths:
         return False, 0, nas_ver
 
@@ -861,19 +909,48 @@ def is_redundant_switch_update(
     return (max_inc <= nas_ver), max_inc, nas_ver
 
 
+def _nup_kind_to_role(kind: int) -> SwitchContentRole:
+    if kind == NUP_KIND_BASE:
+        return SwitchContentRole.BASE
+    if kind == NUP_KIND_UPDATE:
+        return SwitchContentRole.UPDATE
+    return SwitchContentRole.DLC
+
+
 def switch_package_sort_key(
     file_path: Path,
     keys_path: Path | None = None,
 ) -> tuple[int, int, int, str]:
     """
-    Deterministic sort key for `mlist.txt` so `BASE` always precedes `UPDATE`, which precedes `DLC`.
+    Deterministic sort key for `mlist.txt` / NUP merging so `BASE` always precedes `UPDATE`,
+    which precedes `DLC`.
     """
-    tids, from_binary = _extract_switch_tids_with_source(file_path, keys_path=keys_path)
     role_priority = {
         SwitchContentRole.BASE: 0,
         SwitchContentRole.UPDATE: 1,
         SwitchContentRole.DLC: 2,
     }
+    ext = file_path.suffix.lower()
+    if ext == ".nup" and file_path.is_file():
+        try:
+            nup_info = inspect_nup_file(file_path, verify_toc_hash=False)
+            if nup_info.packages:
+                best_role = min(
+                    (_nup_kind_to_role(p.kind) for p in nup_info.packages),
+                    key=lambda r: role_priority[r],
+                )
+                tid_int = int(nup_info.packages[0].title_id, 16)
+                ver = nup_info.highest_update_version or nup_info.highest_version or parse_switch_version(file_path.name)
+                return (role_priority[best_role], tid_int, ver, file_path.name.lower())
+        except NupError:
+            pass
+    elif ext == ".nsp" and file_path.is_file():
+        pt = inspect_plaintext_nsp(file_path)
+        if pt.is_plaintext and pt.title_ids:
+            role = _nup_kind_to_role(pt.kind)
+            return (role_priority[role], int(pt.title_ids[0], 16), pt.version or parse_switch_version(file_path.name), file_path.name.lower())
+
+    tids, from_binary = _extract_switch_tids_with_source(file_path, keys_path=keys_path)
     is_addon_tagged = has_explicit_addon_only_tag(file_path.name)
     is_base_tagged = has_explicit_base_tag(file_path.name)
     if tids:
@@ -965,12 +1042,17 @@ def _summarize_tids(
         else:
             roles.add(SwitchContentRole.BASE)
 
+    platform = "switch2" if any(is_switch2_title_id(t) for t in unique_tids) else "switch"
+    if path.suffix.lower() == ".nup" and not unique_tids:
+        platform = "switch2"
+
     return SwitchSourceInfo(
         path=path,
         family_ids=tuple(families),
         roles=frozenset(roles),
         title_ids=tuple(unique_tids),
         package_count=pkg_count,
+        platform=platform,
     )
 
 
@@ -983,13 +1065,50 @@ def _probe_switch_file_cached(
     keys_path: Path | None = None,
 ) -> SwitchSourceInfo | None:
     """
-    Bounded cache (`maxsize=4096`) for probing a single Switch package or archive,
+    Bounded cache (`maxsize=4096`) for probing a single Switch / Switch 2 package or archive,
     keyed on `(resolved_path, mtime_ns, size, seven_zip_bin, keys_path)`.
     """
     ext = resolved_path.suffix.lower()
 
-    # 1. Loose Switch package (`.nsp`, `.xci`, `.nsz`, `.xcz`)
+    # 1a. Loose `.nup` container (authoritative NUP v1 TOC records)
+    if ext == ".nup":
+        try:
+            nup_info = inspect_nup_file(resolved_path, verify_toc_hash=False)
+            roles = frozenset(_nup_kind_to_role(p.kind) for p in nup_info.packages)
+            return SwitchSourceInfo(
+                path=resolved_path,
+                family_ids=nup_info.family_ids,
+                roles=roles,
+                title_ids=nup_info.title_ids,
+                package_count=len(nup_info.packages),
+                platform=nup_info.platform,
+            )
+        except NupError:
+            tids_tuple, from_binary = _extract_switch_tids_with_source_cached(
+                resolved_path, mtime_ns, size, keys_path
+            )
+            return _summarize_tids(
+                list(tids_tuple),
+                [resolved_path.name],
+                resolved_path,
+                pkg_count=1,
+                from_binary=from_binary,
+            )
+
+    # 1b. Loose Switch / Switch 2 package (`.nsp`, `.xci`, `.nsz`, `.xcz`)
     if ext in SWITCH_PACKAGE_EXTENSIONS:
+        if ext == ".nsp" and size > 0:
+            pt = inspect_plaintext_nsp(resolved_path)
+            if pt.is_plaintext and pt.title_ids:
+                plat = "switch2" if any(is_switch2_title_id(t) for t in pt.title_ids) else "switch"
+                return SwitchSourceInfo(
+                    path=resolved_path,
+                    family_ids=pt.family_ids,
+                    roles=frozenset({_nup_kind_to_role(pt.kind)}),
+                    title_ids=pt.title_ids,
+                    package_count=1,
+                    platform=plat,
+                )
         tids_tuple, from_binary = _extract_switch_tids_with_source_cached(
             resolved_path, mtime_ns, size, keys_path
         )
@@ -1029,14 +1148,27 @@ def _probe_switch_file_cached(
         if not tids:
             tids.extend(extract_title_ids_from_name(resolved_path.name))
 
-        # Fast stdlib zip header peek to discover real internal TitleIDs (`.nsp` & `.xci`)
+        # Fast stdlib zip header peek to discover real internal TitleIDs (`.nup`, `.nsp` & `.xci`)
         zip_peeked = False
+        nup_roles_override: set[SwitchContentRole] = set()
+        nup_platform_override: str | None = None
         if ext == ".zip":
             try:
                 with zipfile.ZipFile(resolved_path, "r") as zf:
                     zip_tids: list[str] = []
                     for e in actionable:
-                        if e.suffix in (".nsp", ".nsz"):
+                        if e.suffix == ".nup":
+                            with zf.open(e.path) as zef:
+                                buf = zef.read(262144)
+                                try:
+                                    ni = inspect_nup_stream(io.BytesIO(buf), verify_toc_hash=False)
+                                    zip_tids.extend(ni.title_ids)
+                                    nup_roles_override.update(_nup_kind_to_role(p.kind) for p in ni.packages)
+                                    if ni.platform == "switch2":
+                                        nup_platform_override = "switch2"
+                                except NupError:
+                                    pass
+                        elif e.suffix in (".nsp", ".nsz"):
                             with zf.open(e.path) as zef:
                                 zip_tids.extend(extract_title_ids_from_pfs0_bytes(zef.read(131072)))
                         elif e.suffix in (".xci", ".xcz"):
@@ -1082,7 +1214,16 @@ def _probe_switch_file_cached(
                             continue
                         if not hdr_bytes:
                             continue
-                        if e.suffix in (".nsp", ".nsz"):
+                        if e.suffix == ".nup":
+                            try:
+                                ni = inspect_nup_stream(io.BytesIO(hdr_bytes), verify_toc_hash=False)
+                                streamed_tids.extend(ni.title_ids)
+                                nup_roles_override.update(_nup_kind_to_role(p.kind) for p in ni.packages)
+                                if ni.platform == "switch2":
+                                    nup_platform_override = "switch2"
+                            except NupError:
+                                pass
+                        elif e.suffix in (".nsp", ".nsz"):
                             streamed_tids.extend(extract_title_ids_from_pfs0_bytes(hdr_bytes))
                         elif e.suffix in (".xci", ".xcz"):
                             streamed_tids.extend(
@@ -1098,13 +1239,20 @@ def _probe_switch_file_cached(
                 tids = streamed_tids
                 from_binary = True
 
-        return _summarize_tids(
+        summary = _summarize_tids(
             tids,
             entry_names,
             resolved_path,
             pkg_count=len(actionable),
             from_binary=from_binary,
         )
+        if nup_roles_override or nup_platform_override:
+            return replace(
+                summary,
+                roles=frozenset(nup_roles_override) if nup_roles_override else summary.roles,
+                platform=nup_platform_override or summary.platform,
+            )
+        return summary
 
     return None
 
@@ -1146,8 +1294,23 @@ def probe_switch_source(path: Path, config: PipelineConfig) -> SwitchSourceInfo 
             return replace(info, path=path)
         return info
 
-    # 3. Directory (loose Switch files and/or nested Switch archives)
+    # 3. Directory (loose Switch/Switch 2 files, nested archives, or extracted `exefs/main.npdm`)
     if path.is_dir():
+        # Check for extracted Switch 2 `exefs/main.npdm` dump folder first
+        for npdm_cand in (path / "exefs" / "main.npdm", path / "base" / "exefs" / "main.npdm"):
+            if npdm_cand.is_file():
+                npdm_tid = inspect_main_npdm(npdm_cand)
+                if npdm_tid and is_switch2_title_id(npdm_tid):
+                    fam_id, _ = classify_switch_title_id(npdm_tid)
+                    return SwitchSourceInfo(
+                        path=path,
+                        family_ids=(fam_id,),
+                        roles=frozenset({SwitchContentRole.BASE}),
+                        title_ids=(npdm_tid,),
+                        package_count=1,
+                        platform="switch2",
+                    )
+
         try:
             children = sorted(p for p in path.rglob("*") if p.is_file())
         except OSError:
@@ -1177,6 +1340,7 @@ def probe_switch_source(path: Path, config: PipelineConfig) -> SwitchSourceInfo 
         all_roles: set[SwitchContentRole] = set()
         all_tids: list[str] = []
         total_pkgs = 0
+        plat = "switch"
         for si in sub_infos:
             for f in si.family_ids:
                 if f not in all_fams:
@@ -1186,6 +1350,8 @@ def probe_switch_source(path: Path, config: PipelineConfig) -> SwitchSourceInfo 
                 if t not in all_tids:
                     all_tids.append(t)
             total_pkgs += si.package_count
+            if si.platform == "switch2":
+                plat = "switch2"
 
         return SwitchSourceInfo(
             path=path,
@@ -1193,6 +1359,7 @@ def probe_switch_source(path: Path, config: PipelineConfig) -> SwitchSourceInfo 
             roles=frozenset(all_roles),
             title_ids=tuple(all_tids),
             package_count=total_pkgs,
+            platform=plat,
         )
 
     return None
@@ -1247,6 +1414,7 @@ def group_candidates_with_switch_families(
                 roles=info.roles,
                 title_ids=info.title_ids,
                 package_count=info.package_count,
+                platform=info.platform,
             )
             probed[cand] = augmented
             family_buckets[target_fam].append(augmented)
@@ -1263,6 +1431,9 @@ def group_candidates_with_switch_families(
         if not cand_stem and not cand_key:
             continue
         for fam_id, bucket_members in family_buckets.items():
+            # Never cross-match Switch 1 (`01...`) and Switch 2 (`04...`) by title stem
+            if bucket_members and bucket_members[0].platform != info.platform:
+                continue
             matched = False
             for m in bucket_members:
                 m_raw = m.path.name if m.path.is_dir() else strip_archive_suffixes(m.path.name)
@@ -1279,6 +1450,7 @@ def group_candidates_with_switch_families(
                     roles=info.roles or frozenset({SwitchContentRole.BASE}),
                     title_ids=info.title_ids or (fam_id,),
                     package_count=info.package_count,
+                    platform=bucket_members[0].platform,
                 )
                 probed[cand] = augmented
                 family_buckets[fam_id].append(augmented)
@@ -1345,10 +1517,10 @@ def _find_nas_switch_family_files_cached(
     if not base_donors:
         return None, tuple(matching)
 
-    # Prefer `.xci` (already merged container) -> highest `[v...]` -> largest file size
+    # Prefer `.nup` / `.xci` (already merged container) -> highest version -> largest file size
     base_donors.sort(
         key=lambda item: (
-            0 if item[0].suffix.lower() == ".xci" else 1,
+            0 if item[0].suffix.lower() in (".nup", ".xci") else 1,
             -parse_switch_version(item[0].name),
             -item[1],
         )

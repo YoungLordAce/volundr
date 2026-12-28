@@ -734,8 +734,8 @@ def _is_single_multidisc_file_set(files: list[Path]) -> bool:
 
 
 def _is_single_switch_game_file_set(files: list[Path], config: PipelineConfig) -> bool:
-    """Return True if all `files` are Switch packages/archives belonging to <= 1 TitleID family."""
-    if len(files) < 2 or "switch" not in config.systems:
+    """Return True if all `files` are Switch / Switch 2 packages/archives belonging to <= 1 TitleID family."""
+    if len(files) < 2 or ("switch" not in config.systems and "switch2" not in config.systems):
         return False
     families: set[str] = set()
     for f in files:
@@ -1138,10 +1138,11 @@ class PipelineWatcher:
         multidisc_buckets: dict[str, tuple[str, list[tuple[int, Path]]]] = {}
         immediate_singles: list[Path] = []
 
+        has_any_switch = "switch" in self.config.systems or "switch2" in self.config.systems
         for p in ready_snapshot:
             info = (
                 probe_switch_source(p, self.config)
-                if "switch" in self.config.systems
+                if has_any_switch
                 else None
             )
             if info is not None:
@@ -1300,10 +1301,15 @@ class PipelineWatcher:
                 continue
 
             has_base = any(info.has_base for _, info in pairs)
-            if not has_base and "switch" in self.config.systems:
+            fam_platform = (
+                "switch2"
+                if (any(info.platform == "switch2" for _, info in pairs) and "switch2" in self.config.systems)
+                else "switch"
+            )
+            if not has_base and fam_platform in self.config.systems:
                 now = time.monotonic()
                 try:
-                    switch_dir = self.config.system_dest_dir("switch")
+                    switch_dir = self.config.system_dest_dir(fam_platform)
                     cur_dir_mtime = switch_dir.stat().st_mtime_ns if switch_dir.is_dir() else None
                 except OSError:
                     switch_dir = None
@@ -1346,8 +1352,9 @@ class PipelineWatcher:
                 if hold_key not in self._logged_hold_keys:
                     self._logged_hold_keys.add(hold_key)
                     names = ", ".join(p.name for p, _ in pairs)
+                    plat_label = "Switch 2" if fam_platform == "switch2" else "Switch"
                     self._log(
-                        f"Holding Switch Update/DLC [{fam_id}] ({names}) — "
+                        f"Holding {plat_label} Update/DLC [{fam_id}] ({names}) — "
                         "waiting for Base game to arrive..."
                     )
                 continue

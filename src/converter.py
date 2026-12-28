@@ -45,6 +45,12 @@ from src.models import (
     IdentificationResult,
     PipelineConfig,
 )
+from src.nup_format import (
+    NupError,
+    inspect_nup_file,
+    inspect_plaintext_nsp,
+    merge_to_nup,
+)
 from src.stfs import StfsError, extract_stfs
 from src.xdvdfs import XdvdfsError, extract_xdvdfs
 from src.runner import run_psxpackager, run_streaming
@@ -2330,7 +2336,10 @@ class SwitchStrategy(ConversionStrategy):
     """Strategy for Nintendo Switch (`switch`: Multi-file `.xci` merge OR `.nsz/.xcz` decompression)."""
 
     def matches(self, item: IdentificationResult, config: PipelineConfig) -> bool:
-        return item.system_id == "switch"
+        if item.system_id != "switch":
+            return False
+        all_files = (item.primary_file, *item.companion_files)
+        return not any(p.suffix.lower() == ".nup" for p in all_files)
 
     def plan(
         self,
@@ -2395,6 +2404,196 @@ class SwitchStrategy(ConversionStrategy):
             output_files=(primary,),
             converted=False,
             summary=f"Switch passthrough ({primary.name})",
+        )
+
+
+_SWITCH2_TAG_STRIP_RE = re.compile(
+    r"\s*[\[\(]\s*(?:(?:01|04)[0-9A-Fa-f]{14}|v\d+(?:\.\d+)*|DLCs?|UPD(?:ATE)?|PATCH|BASE|MERGED)\s*[\]\)]",
+    re.IGNORECASE,
+)
+
+
+def _clean_switch2_base_title(raw_name: str) -> str:
+    """Strip Switch 2 TitleID/version/DLC bracket tags from a game title stem."""
+    cleaned = _SWITCH2_TAG_STRIP_RE.sub("", raw_name).strip(" .-_")
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned or sanitize_rom_stem(raw_name) or raw_name
+
+
+def _format_switch2_nup_stem(
+    base_title: str,
+    family_id: str | None = None,
+    update_version: int = 0,
+    has_dlc: bool = False,
+) -> str:
+    """Build a clean, deterministic `.nup` output stem (e.g. `Game [0400...][v655360][DLC]`)."""
+    parts = [base_title]
+    tags = ""
+    if family_id:
+        tags += f"[{family_id}]"
+    if update_version > 0:
+        tags += f"[v{update_version}]"
+    if has_dlc:
+        tags += "[DLC]"
+    if tags:
+        parts.append(tags)
+    return " ".join(parts)
+
+
+class Switch2Strategy(ConversionStrategy):
+    """Strategy for Nintendo Switch 2 (`switch2`: Pure-Python `.nup` merge/verify & plaintext `.nsp` bundling)."""
+
+    def matches(self, item: IdentificationResult, config: PipelineConfig) -> bool:
+        if item.system_id == "switch2" and "switch2" in config.systems:
+            return True
+        if item.system_id == "switch" and "switch" in config.systems:
+            all_files = (item.primary_file, *item.companion_files)
+            return any(p.suffix.lower() == ".nup" for p in all_files)
+        return False
+
+    @staticmethod
+    def _is_mergeable_source(p: Path) -> bool:
+        if p.is_dir():
+            return True
+        ext = p.suffix.lower()
+        if ext == ".nup":
+            return True
+        if ext == ".nsp":
+            return inspect_plaintext_nsp(p).is_plaintext
+        return False
+
+    def plan(
+        self,
+        item: IdentificationResult,
+        job_dir: Path,
+        config: PipelineConfig,
+        from_archive: bool = False,
+        archive_ext: str = "",
+        psx_multidisc_peers: int = 1,
+    ) -> ConversionPlan:
+        assert item.system_id is not None
+        sys_id = item.system_id
+        primary = item.primary_file
+        ext = primary.suffix.lower()
+        base_title = _clean_switch2_base_title(primary.name if primary.is_dir() else primary.stem)
+        dest_dir = config.system_dest_dir(sys_id)
+        prefix = _archive_prefix(item, config, from_archive)
+
+        if item.is_multifile_switch or primary.is_dir():
+            out_nup = job_dir / f"{base_title} [Merged].nup"
+            total = 1 + len(item.companion_files)
+            desc = (
+                f"{prefix}Pack Switch 2 folder -> .nup -> {dest_dir}"
+                if primary.is_dir() and total == 1
+                else f"{prefix}Merge {total} Switch 2 package(s) -> .nup (pure-Python) -> {dest_dir}"
+            )
+            return ConversionPlan(
+                artifact=ConversionArtifact(
+                    system_id=sys_id,
+                    output_files=(out_nup,),
+                    converted=True,
+                    tool_used="nup (pure-Python)",
+                    summary=f"Merge {total} Switch 2 package(s) -> `{out_nup.name}`",
+                ),
+                action_description=desc,
+            )
+
+        if ext == ".nup":
+            return ConversionPlan(
+                artifact=ConversionArtifact(
+                    system_id=sys_id,
+                    output_files=(primary,),
+                    converted=False,
+                    summary=f"Verified Switch 2 `.nup` ({primary.name})",
+                ),
+                action_description=f"{prefix}Verify & route .nup -> {dest_dir}",
+            )
+
+        return ConversionPlan(
+            artifact=ConversionArtifact(
+                system_id=sys_id,
+                output_files=(primary,),
+                converted=False,
+                summary=f"Switch 2 passthrough ({primary.name})",
+            ),
+            action_description=f"{prefix}Route {ext} as-is -> {dest_dir}",
+        )
+
+    def execute(
+        self,
+        item: IdentificationResult,
+        job_dir: Path,
+        config: PipelineConfig,
+        *,
+        strip_existing_updates_from_first: bool = False,
+    ) -> ConversionArtifact:
+        assert item.system_id is not None
+        sys_id = item.system_id
+        primary = item.primary_file
+        ext = primary.suffix.lower()
+
+        if item.is_multifile_switch or primary.is_dir():
+            sources = [primary, *item.companion_files]
+            non_mergeable = [p.name for p in sources if not self._is_mergeable_source(p)]
+            if non_mergeable:
+                raise ConversionError(
+                    f"Cannot merge encrypted Switch 2 file(s) into `.nup`: {', '.join(non_mergeable)}. "
+                    "Only `.nup`, unencrypted plaintext `.nsp`, and extracted `exefs/`+`romfs/` dumps "
+                    "can be merged without Switch 2 decryption keys."
+                )
+
+            job_dir.mkdir(parents=True, exist_ok=True)
+            base_title = _clean_switch2_base_title(primary.name if primary.is_dir() else primary.stem)
+            tmp_nup = _unique_staging_output(job_dir, f"_merging_{base_title}", ".nup")
+            try:
+                merged_info = merge_to_nup(
+                    sources,
+                    tmp_nup,
+                    compression_level=config.conversion.switch2_nup_compression_level,
+                    strip_existing_updates_from_first=strip_existing_updates_from_first,
+                )
+            except NupError as exc:
+                tmp_nup.unlink(missing_ok=True)
+                raise ConversionError(f"Switch 2 `.nup` merge failed: {exc}") from exc
+
+            fam_id = merged_info.family_ids[0] if merged_info.family_ids else None
+            final_stem = _format_switch2_nup_stem(
+                base_title,
+                family_id=fam_id,
+                update_version=merged_info.highest_update_version,
+                has_dlc=merged_info.has_addon,
+            )
+            out_nup = _unique_staging_output(job_dir, final_stem, ".nup")
+            tmp_nup.replace(out_nup)
+            _verify_nonzero_output(out_nup, "nup")
+            return ConversionArtifact(
+                system_id=sys_id,
+                output_files=(out_nup,),
+                converted=True,
+                tool_used="nup (pure-Python)",
+                summary=(
+                    f"Merged {len(sources)} Switch 2 package(s) -> `{out_nup.name}` "
+                    f"({len(merged_info.packages)} record(s), TOC SHA-256 verified)"
+                ),
+            )
+
+        if ext == ".nup":
+            try:
+                nup_info = inspect_nup_file(primary, verify_toc_hash=True)
+            except NupError as exc:
+                raise ConversionError(f"Switch 2 `.nup` integrity check failed for `{primary.name}`: {exc}") from exc
+            return ConversionArtifact(
+                system_id=sys_id,
+                output_files=(primary,),
+                converted=False,
+                summary=f"Verified Switch 2 `.nup` ({primary.name}, {len(nup_info.packages)} package(s))",
+            )
+
+        return ConversionArtifact(
+            system_id=sys_id,
+            output_files=(primary,),
+            converted=False,
+            summary=f"Switch 2 passthrough ({primary.name})",
         )
 
 
@@ -3584,6 +3783,7 @@ CONVERSION_STRATEGIES: tuple[ConversionStrategy, ...] = (
     PspChdStrategy(),
     DolphinRvzStrategy(),
     SwitchStrategy(),
+    Switch2Strategy(),
     Ctr3dsStrategy(),
     WiiUStrategy(),
     PsVitaStrategy(),
