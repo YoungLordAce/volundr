@@ -3,6 +3,13 @@
 All notable changes to Völundr are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [1.2.1] - 2026-12-28
+
+### Fixed
+- **Merged Switch 2 `.nup` Missing `exefs_dir`/`romfs_dir` & Package Metadata (`src/nup_format.py`, `tests/test_switch2_nup.py`):**
+  - Fixed a pre-order vs. post-order directory index mismatch in `_flatten_dir()` that shifted `children_links[]` during multi-package `.nup` merges, causing `exefs_dir` and `romfs_dir` to be written as `0xFFFFFFFF` (`NUP_NO_DIR`) so Switch 2 emulators (such as Banana) reported missing executable code on merged Base + Update + DLC `.nup` files.
+  - Preserved per-package `meta_offset`/`meta_size` TLV metadata blocks (title name, publisher, display version, and icons) and detached `exefs_dir`/`romfs_dir` trees when merging `.nup` containers.
+
 ## [1.2.0] - 2026-12-28
 
 ### Added

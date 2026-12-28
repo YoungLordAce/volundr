@@ -134,6 +134,8 @@ class NupPackageInfo:
     root_dir: int
     exefs_dir: int
     romfs_dir: int
+    meta_offset: int = 0
+    meta_size: int = 0
 
     @property
     def is_base(self) -> bool:
@@ -331,6 +333,8 @@ def inspect_nup_stream(
                 root_dir=root_dir,
                 exefs_dir=exefs_dir,
                 romfs_dir=romfs_dir,
+                meta_offset=_meta_off,
+                meta_size=_meta_sz,
             )
         )
 
@@ -404,6 +408,7 @@ class _PackageSpec:
     root: _DirNode
     has_exefs: bool = False
     has_romfs: bool = False
+    meta_bytes: bytes = b""
 
 
 def _make_dir(name: str = "") -> _DirNode:
@@ -509,19 +514,33 @@ def _read_nup_packages(nup_path: Path) -> list[_PackageSpec]:
         return node
 
     specs: list[_PackageSpec] = []
-    for pkg in info.packages:
-        root_node = _build_dir(pkg.root_dir)
-        specs.append(
-            _PackageSpec(
-                title_id=int(pkg.title_id, 16),
-                version=pkg.version,
-                kind=pkg.kind,
-                flags=pkg.flags,
-                root=root_node,
-                has_exefs=(pkg.exefs_dir != NUP_NO_DIR) or ("exefs" in root_node.subdirs),
-                has_romfs=(pkg.romfs_dir != NUP_NO_DIR) or ("romfs" in root_node.subdirs),
+    with nup_path.open("rb") as fh_meta:
+        for pkg in info.packages:
+            root_node = _build_dir(pkg.root_dir)
+            if pkg.exefs_dir != NUP_NO_DIR and "exefs" not in root_node.subdirs:
+                exefs_sub = _build_dir(pkg.exefs_dir)
+                exefs_sub.name = "exefs"
+                root_node.subdirs["exefs"] = exefs_sub
+            if pkg.romfs_dir != NUP_NO_DIR and "romfs" not in root_node.subdirs:
+                romfs_sub = _build_dir(pkg.romfs_dir)
+                romfs_sub.name = "romfs"
+                root_node.subdirs["romfs"] = romfs_sub
+            meta_bytes = b""
+            if pkg.meta_offset > 0 and pkg.meta_size > 0 and pkg.meta_offset + pkg.meta_size <= file_size:
+                fh_meta.seek(pkg.meta_offset)
+                meta_bytes = fh_meta.read(pkg.meta_size)
+            specs.append(
+                _PackageSpec(
+                    title_id=int(pkg.title_id, 16),
+                    version=pkg.version,
+                    kind=pkg.kind,
+                    flags=pkg.flags,
+                    root=root_node,
+                    has_exefs=(pkg.exefs_dir != NUP_NO_DIR) or ("exefs" in root_node.subdirs),
+                    has_romfs=(pkg.romfs_dir != NUP_NO_DIR) or ("romfs" in root_node.subdirs),
+                    meta_bytes=meta_bytes,
+                )
             )
-        )
     return specs
 
 
@@ -1110,6 +1129,9 @@ def _write_nup_packages(
         dir_idx = len(dirs_meta)
         n_off, n_len = _intern_str(node.name)
         dirs_meta.append((n_off, n_len, 0, 0))
+        # Pre-allocate slot in lockstep with `dirs_meta` so `children_links[dir_idx]`
+        # ALWAYS matches `dirs_meta[dir_idx]` regardless of recursive depth!
+        children_links.append([])
         entries: list[tuple[bytes, bool, int]] = []
 
         for dname, sub in node.subdirs.items():
@@ -1124,7 +1146,7 @@ def _write_nup_packages(
 
         # Bytewise UTF-8 lexicographic sort required by NUP v1 SPEC.md
         entries.sort(key=lambda item: item[0])
-        children_links.append(entries)
+        children_links[dir_idx] = entries
         return dir_idx
 
     pkg_dir_indices: list[tuple[int, int, int]] = []  # (root_dir, exefs_dir, romfs_dir)
@@ -1254,6 +1276,18 @@ def _write_nup_packages(
                     (fn_off, fn_len, len(raw_data), e_off, e_sz, sha_bytes, e_codec)
                 )
 
+            # Write optional per-package TLV metadata blocks (title, publisher, version, icon)
+            pkg_meta_spans: list[tuple[int, int]] = []
+            for pkg in packages:
+                if pkg.meta_bytes:
+                    cur_pos = _align16(fout.tell())
+                    if cur_pos > fout.tell():
+                        fout.write(b"\x00" * (cur_pos - fout.tell()))
+                    fout.write(pkg.meta_bytes)
+                    pkg_meta_spans.append((cur_pos, len(pkg.meta_bytes)))
+                else:
+                    pkg_meta_spans.append((0, 0))
+
             total_file_size = fout.tell()
 
             # Build TOC buffer
@@ -1270,7 +1304,7 @@ def _write_nup_packages(
                 0,
             )
             cursor = NUP_TOC_HEADER_SIZE
-            for pkg, (r_idx, e_idx, rm_idx) in zip(packages, pkg_dir_indices):
+            for pkg, (r_idx, e_idx, rm_idx), (m_off, m_sz) in zip(packages, pkg_dir_indices, pkg_meta_spans):
                 _PACKAGE_STRUCT.pack_into(
                     toc_buf,
                     cursor,
@@ -1283,8 +1317,8 @@ def _write_nup_packages(
                     pkg.flags,
                     0,
                     0,
-                    0,
-                    0,
+                    m_off,
+                    m_sz,
                     b"\x00" * 20,
                 )
                 cursor += NUP_PACKAGE_SIZE

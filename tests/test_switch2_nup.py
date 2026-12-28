@@ -17,10 +17,12 @@ from src.nup_format import (
     NUP_KIND_BASE,
     NUP_KIND_UPDATE,
     NUP_FLAG_STANDALONE_UPDATE,
+    NUP_NO_DIR,
     NupError,
     _DirNode,
     _FileSource,
     _PackageSpec,
+    _read_nup_packages,
     _write_nup_packages,
     inspect_nup_file,
     inspect_plaintext_nsp,
@@ -329,8 +331,27 @@ class TestSwitch2NupSupport(unittest.TestCase):
             self.assertTrue(merged.has_addon)
             self.assertIn("0400A3A01EE4D001", merged.title_ids)
             # Standalone update flag must be cleared when Base is present
+            base_rec = next(p for p in merged.packages if p.is_base)
             upd_rec = next(p for p in merged.packages if p.is_update)
+            dlc_rec = next(p for p in merged.packages if p.is_addon)
             self.assertFalse(upd_rec.is_standalone_update)
+            # Regression: exefs_dir / romfs_dir MUST point to valid directory indices (never NUP_NO_DIR)
+            # so Switch 2 emulators (e.g. Banana) locate ExeFS code and RomFS assets cleanly!
+            self.assertNotEqual(base_rec.exefs_dir, NUP_NO_DIR)
+            self.assertNotEqual(base_rec.romfs_dir, NUP_NO_DIR)
+            self.assertNotEqual(upd_rec.exefs_dir, NUP_NO_DIR)
+            self.assertNotEqual(upd_rec.romfs_dir, NUP_NO_DIR)
+            self.assertNotEqual(dlc_rec.romfs_dir, NUP_NO_DIR)
+            # Full tree readback verification
+            readback = _read_nup_packages(routed)
+            rb_base = next(p for p in readback if p.kind == NUP_KIND_BASE)
+            rb_upd = next(p for p in readback if p.kind == NUP_KIND_UPDATE)
+            rb_dlc = next(p for p in readback if p.kind == NUP_KIND_ADDON)
+            self.assertIn("main", rb_base.root.subdirs["exefs"].files)
+            self.assertIn("world.dat", rb_base.root.subdirs["romfs"].files)
+            self.assertIn("main", rb_upd.root.subdirs["exefs"].files)
+            self.assertIn("patch.dat", rb_upd.root.subdirs["romfs"].files)
+            self.assertIn("bonus_outfit.bin", rb_dlc.root.subdirs["romfs"].files)
 
     def test_orphan_update_deferred_then_nas_donor_upgraded_and_downgrade_guarded(self) -> None:
         with tempfile.TemporaryDirectory() as td:
